@@ -17,6 +17,9 @@ import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { assertIndependentWorkspace, installedCursor, prepareCursorSession } from "./cursor-session.mjs";
 
+import { restrictedCursorCommand } from "./cursor-sandbox.mjs";
+import { stageValidationLogs } from "./cursor-validation-logs.mjs";
+import { findExecutable } from "./provider-launch.mjs";
 import { resolveCursorOptions } from "./review-options.mjs";
 import {
   buildReviewPrompt,
@@ -257,24 +260,30 @@ async function runCursorReview(options, dependencies = {}) {
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
     if (dependencies.parseReport) evidence.requireComplete(context);
-    const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (dependencies.promptSuffix ?? "");
+    const logs = stageValidationLogs(options.readPaths, promptDirectory);
+    const suffix = dependencies.promptForLogs ? dependencies.promptForLogs(logs) : dependencies.promptSuffix;
+    const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
     const override = dependencies.cursorBin ?? process.env.JIG_CURSOR_BIN;
-    const cursorBin = override ?? installedCursor(scope.repoRoot);
-    const session = prepareCursorSession(evidence.root, promptDirectory, scope.repoRoot, options.fileAccess,
-      process.env, !override);
+    const cursorBin = override ? findExecutable(override, scope.repoRoot) : installedCursor(scope.repoRoot);
+    if (!cursorBin) throw new Error("ENOENT: Cursor executable unavailable.");
+    const session = await prepareCursorSession(evidence.root, promptDirectory, scope.repoRoot, options.fileAccess,
+      process.env, !override, { deadlineAt, signal });
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const transcript = new CursorTranscript();
     const metaFile = dependencies.metaFile ?? metaDestination(options.metaFile, scope.repoRoot);
     const metaFd = openSync(metaFile, "wx", 0o600);
     const metadata = { provider: "Cursor", requestedModel: options.model ?? resolveCursorOptions(options, "--").model,
       approvalMode: session.approvalMode, sandboxMode: session.sandboxMode, confinement: session.confinement,
-      policySource: "adapter configuration and CLI sandbox flag", status: "not reviewed", coverage: "none" };
+      policySource: session.confinement === "restricted" ? "OS filesystem sandbox and private CLI profile" : "borrowed CLI profile", status: "not reviewed", coverage: "none" };
     const reportHeader = () => `Cursor reviewer: ${metadata.confinement} | model: ${transcript.model ?? "unreported"} | approval: ${metadata.approvalMode} | sandbox: ${metadata.sandboxMode}`;
     try {
+      const args = buildCursorArgs(options, scope, promptDirectory, promptPath, session.sandboxMode);
+      const launch = session.confinement === "restricted"
+        ? restrictedCursorCommand(cursorBin, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
+        : { command: cursorBin, args };
       await runCommand(
-        cursorBin,
-        buildCursorArgs(options, scope, promptDirectory, promptPath, session.sandboxMode),
+        launch.command, launch.args,
         {
           cwd: promptDirectory,
           env: gitEnvironment(session.environment),
@@ -292,9 +301,10 @@ async function runCursorReview(options, dependencies = {}) {
       session.verifyPolicy();
       const { report } = transcript.finish();
       if (dependencies.parseReport) {
-        const parsed = dependencies.parseReport(evidence.structuredReport(report, context));
-        metadata.coverage = "reviewer-attested";
-        metadata.status = "reviewed";
+        const body = evidence.structuredReport(report, context);
+        metadata.coverage = evidence.coverage;
+        const parsed = dependencies.parseReport(body);
+        metadata.status = parsed?.error !== undefined ? "not reviewed" : "reviewed";
         return parsed;
       }
       const annotated = evidence.annotateReport(report, context, { requireReviewedPage: true });

@@ -1,6 +1,7 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
@@ -44,11 +45,11 @@ function fixture(t, scenario) {
   writeFileSync(path.join(repo, "sum.js"), "module.exports = (a, b) => a - b;\n");
 
   const cursorBin = path.join(directory, "fixture-cursor.mjs");
-  const marker = path.join(directory, "submitted");
+
   writeFileSync(cursorBin, `#!${process.execPath}
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(import.meta.resolve("./fixtures/provider-evidence.mjs"))};
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 const args = process.argv.slice(2);
 const value = key => args[args.indexOf(key) + 1];
 const roots = args.flatMap((arg, i) => ["--workspace", "--add-dir"].includes(arg) ? [args[i + 1]] : []);
@@ -61,9 +62,9 @@ if (scenario === "partial") {
     : { text: readFileSync(path.join(directory, "review-prompt.md"), "utf8") };
   if (!text.includes("a - b")) throw new Error("Fixture did not receive the changed line");
   result = ${JSON.stringify(finding)};
-  if (manifest) result = withCoverage(result, reviewed);
+  if (manifest) result = withCoverage(result, reviewed, "findings");
 } else if (scenario === "refusal-with-receipts" && existsSync(path.join(directory, "manifest.json"))) {
-  result = withCoverage(result, readEvidence(directory).reviewed);
+  result = withCoverage(result, readEvidence(directory).reviewed, "refused");
 } else if (scenario === "unattested") {
   const prompt = readFileSync(path.join(directory, "review-prompt.md"), "utf8");
   const assignment = JSON.parse(prompt.split("\\n").findLast(line => line.startsWith('{"') && line.includes('"resultSchema"')));
@@ -71,7 +72,6 @@ if (scenario === "partial") {
     complete: true, findings: [], acceptance: [{ criterionId: "sum", status: "satisfied",
       evidence: "The sum function adds its arguments.", validationIds: ["unit"] }] });
 }
-writeFileSync(${JSON.stringify(marker)}, "submitted");
 if (value("--output-format") === "stream-json") {
   sendReport("cursor", result);
 } else {
@@ -79,7 +79,7 @@ if (value("--output-format") === "stream-json") {
 }
 `, { mode: 0o700 });
   fixtureCursorKey(t);
-  return { repo, cursorBin, marker };
+  return { repo, cursorBin };
 }
 
 async function panel({ repo, cursorBin }) {
@@ -94,7 +94,7 @@ for (const scenario of ["refusal", "refusal-with-receipts"]) {
   test(`Cursor panel rejects exit-zero ${scenario}`, async t => {
     const f = fixture(t, scenario);
     await assert.rejects(panel(f), /no review|coverage|receipts?|attest|review report/i);
-    assert.ok(existsSync(f.marker), "the fixture returned its refusal");
+    assert.equal(JSON.parse(readFileSync(path.join(path.dirname(f.repo), "cursor-meta.json"))).model, model);
   });
 }
 
@@ -124,7 +124,7 @@ for (const scenario of ["refusal", "unattested"]) {
       complete: true, findings: [], acceptance: [{ criterionId: "sum", status: "unsatisfied",
         evidence: "sum(3, 2) now evaluates to 1.", validationIds: ["unit"] }] });
     const terminal = await runUntilBoundary(run.directory);
-    assert.ok(existsSync(f.marker), `fixture did not submit a result: ${terminal.outcome?.reason}`);
+    assert.ok(terminal.attempts.some(attempt => attempt.provider === "cursor"));
     assert.equal(terminal.phase, "REVIEW_INCOMPLETE");
     assert.match(terminal.outcome.reason, scenario === "unattested" ? /receipts?|coverage/i : /receipts?|coverage|not JSON/i);
     assert.deepEqual(status(terminal).providerCoverage.completed, ["codex"]);

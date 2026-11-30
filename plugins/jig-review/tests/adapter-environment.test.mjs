@@ -1,6 +1,7 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -28,11 +29,9 @@ for (const provider of ["claude", "cursor", "antigravity"]) for (const redirect 
     const alternate = path.join(directory, "alternate-index");
     execFileSync("git", ["read-tree", "HEAD"], { cwd: requested, env: { ...process.env, GIT_INDEX_FILE: alternate } });
     const fake = path.join(directory, "provider.mjs"), capture = path.join(directory, "capture.json");
-    const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
     writeFileSync(fake, `#!${process.execPath}
-import { writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 process.stdin.resume();
 const args = process.argv.slice(2);
 const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : null;
@@ -41,26 +40,26 @@ const evidence = readEvidence(directory);
 const repoArgs = settings ? ['-C', settings.permissions.allow[0].slice('read_file('.length, -1)] : [];
 const git = (...args) => spawnSync('git', [...repoArgs, ...args], { encoding: 'utf8' });
 const root = git('rev-parse', '--show-toplevel');
-writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
+const observation = JSON.stringify({
   evidence: evidence.text, root: root.status === 0 ? root.stdout.trim() : null,
   staged: git('diff', '--cached').stdout, gitDir: process.env.GIT_DIR,
   index: process.env.GIT_INDEX_FILE, configCount: process.env.GIT_CONFIG_COUNT,
   claudeKey: process.env.ANTHROPIC_API_KEY, cursorKey: process.env.CURSOR_API_KEY,
   googleKey: process.env.GEMINI_API_KEY, fixtureVariable: process.env.JIG_TEST_CAPTURE, unknownCredential: process.env.FIXTURE_DATABASE_TOKEN
-}));
-sendReport(${JSON.stringify(provider)}, withCoverage('No findings.', evidence.reviewed));
+});
+sendReport(${JSON.stringify(provider)}, withCoverage(observation, evidence.reviewed));
 `);
     chmodSync(fake, 0o755);
     const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
     const result = spawnSync(process.execPath, [cli, "--cwd", requested, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "15000", ...excludePaths.flatMap(p => ["--exclude-path", p])], {
-      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key",
+      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
         ...(redirect === "pathspecs" ? { GIT_LITERAL_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" } : { GIT_INDEX_FILE: redirect === "index" ? alternate : path.join(other, ".git/index") }),
         ...(redirect === "repository" ? { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other } : {}),
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.filemode", GIT_CONFIG_VALUE_0: "false" },
       encoding: "utf8", timeout: 20000,
     });
     assert.equal(result.status, 0, result.stderr);
-    const observed = JSON.parse(readFileSync(capture, "utf8"));
+    const observed = JSON.parse(result.stdout.split("\n").find(line => line.startsWith("{")));
     assert.equal(observed.unknownCredential, undefined, "unrelated database credential reached provider");
     if (provider === "cursor") {
       assert.equal(observed.root, null);

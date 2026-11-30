@@ -1,4 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
+import { runCommand } from "./review-context.mjs";
+import { remainingAdapterTime } from "./adapter-runtime.mjs";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { childEnvironment } from "./provider-launch.mjs";
@@ -12,27 +14,37 @@ function readProfile(file) {
   } finally { closeSync(fd); }
 }
 
-function authentication(env, useInstalledLogin) {
-  if (env.CURSOR_API_KEY) return { CURSOR_API_KEY: env.CURSOR_API_KEY };
+export async function cursorAuthentication(env, useInstalledLogin, { deadlineAt, signal, lookup = runCommand, platform = process.platform } = {}) {
   if (env.CURSOR_AUTH_TOKEN) return { CURSOR_AUTH_TOKEN: env.CURSOR_AUTH_TOKEN };
-  if (useInstalledLogin) {
-    // Read one Cursor grant. Never export a refresh token, a cloud-provider
-    // credential, the whole Keychain, or the user's mutable credential store.
-    if (process.platform === "darwin") {
-      const lookup = spawnSync("/usr/bin/security", ["find-generic-password", "-a", "cursor-user",
-        "-s", "cursor-access-token", "-w"], { timeout: 5000, maxBuffer: 32768, encoding: "utf8",
-        env: { HOME: env.HOME, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "ignore"] });
-      if (lookup.status === 0 && lookup.stdout.trim()) return { CURSOR_AUTH_TOKEN: lookup.stdout.trim() };
+  if (env.CURSOR_API_KEY) return { CURSOR_API_KEY: env.CURSOR_API_KEY };
+  const store = env.AGENT_CLI_CREDENTIAL_STORE;
+  if (useInstalledLogin && store !== "memory") {
+    if (platform === "darwin" && store !== "file") {
+      let token;
+      try {
+        const remaining = deadlineAt == null ? 5000 : remainingAdapterTime(deadlineAt);
+        const result = await lookup("/usr/bin/security", ["find-generic-password", "-a", "cursor-user",
+          "-s", "cursor-access-token", "-w"], { timeoutMs: Math.min(5000, remaining), signal,
+          killGraceMs: 0, stdioDrainMs: 0, maxBuffer: 32768,
+          env: { HOME: env.HOME, PATH: "/usr/bin:/bin" } });
+        token = result.stdout.toString("utf8").trim();
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        if (error.timedOut) throw error;
+        // errSecItemNotFound is the only reason to consult the file fallback.
+        if (error.exitCode !== 44) throw new Error("Cannot read Cursor sign-in from Keychain.");
+      }
+      if (token) return { CURSOR_AUTH_TOKEN: token };
     }
-    const file = process.platform === "darwin" ? path.join(env.HOME, ".cursor", "auth.json")
+    const file = platform === "darwin" ? path.join(env.HOME, ".cursor", "auth.json")
       : path.join(env.XDG_CONFIG_HOME || path.join(env.HOME, ".config"), "cursor", "auth.json");
     try {
       const data = readProfile(file);
-      if (!data.signedOut && typeof data.apiKey === "string" && data.apiKey) return { CURSOR_API_KEY: data.apiKey };
       if (!data.signedOut && typeof data.accessToken === "string" && data.accessToken) return { CURSOR_AUTH_TOKEN: data.accessToken };
+      if (!data.signedOut && typeof data.apiKey === "string" && data.apiKey) return { CURSOR_API_KEY: data.apiKey };
     } catch (error) { if (error.code !== "ENOENT") throw new Error("Cannot read Cursor sign-in from its credential file."); }
   }
-  throw new Error("Cursor authentication required for private configuration. Supply CURSOR_API_KEY or renew the Cursor sign-in.");
+  throw new Error("Cursor authentication required for private configuration. Supply an explicit Cursor credential or renew the Cursor sign-in.");
 }
 
 // Resolve the standard executable before changing cwd or reading native
@@ -66,7 +78,7 @@ export function assertIndependentWorkspace(directory, repository) {
   }
 }
 
-export function prepareCursorSession(root, workspace, repository, fileAccess = "restricted", env = process.env, useInstalledLogin = true) {
+export async function prepareCursorSession(root, workspace, repository, fileAccess = "restricted", env = process.env, useInstalledLogin = true, runtime = {}) {
   assertIndependentWorkspace(workspace, repository);
   if (!["restricted", "host"].includes(fileAccess)) throw new Error("Unsupported Cursor file access.");
   const home = path.join(root, "home"), config = path.join(home, ".cursor"), tmp = path.join(root, "tmp");
@@ -75,7 +87,8 @@ export function prepareCursorSession(root, workspace, repository, fileAccess = "
   const host = fileAccess === "host";
   // Even the opt-out borrows only policy. Never register an external MCP
   // configuration, plugin, workspace approval store or hook directory.
-  const source = env.CURSOR_CONFIG_DIR || path.join(env.HOME, ".cursor");
+  const source = env.CURSOR_CONFIG_DIR?.trim() ? env.CURSOR_CONFIG_DIR
+    : env.XDG_CONFIG_HOME?.trim() ? path.join(env.XDG_CONFIG_HOME, "cursor") : path.join(env.HOME, ".cursor");
   let policy = {};
   if (host) policy = readProfile(path.join(source, "cli-config.json"));
   const mode = host ? policy.approvalMode ?? "allowlist" : "allowlist";
@@ -105,19 +118,32 @@ export function prepareCursorSession(root, workspace, repository, fileAccess = "
     : { allow: [], deny: [...new Set(denied)] };
   const readBoundary = host ? policy.sandbox?.readBoundary ?? "system" : "workspace";
   if (!["workspace", "system"].includes(readBoundary)) throw new Error("Invalid Cursor read boundary.");
-  const settings = { version: 1, editor: { vimMode: false }, approvalMode: mode, sandbox: { mode: sandbox,
-    readBoundary }, permissions };
+  const sandboxPolicy = { mode: sandbox, readBoundary };
+  if (host && policy.sandbox?.networkAccess !== undefined) {
+    const configured = policy.sandbox.networkAccess;
+    const networkAccess = configured === "allowlist" ? "user_config_with_defaults" : configured === "enabled" ? "allow_all" : configured;
+    if (!["user_config_only", "user_config_with_defaults", "allow_all"].includes(networkAccess)) {
+      throw new Error("Unsupported Cursor sandbox network policy.");
+    }
+    sandboxPolicy.networkAccess = networkAccess;
+  }
+  if (host && policy.sandbox?.networkAllowlist !== undefined) {
+    if (!Array.isArray(policy.sandbox.networkAllowlist) || !policy.sandbox.networkAllowlist.every(rule => typeof rule === "string")) {
+      throw new Error("Invalid Cursor sandbox network allowlist.");
+    }
+    sandboxPolicy.networkAllowlist = policy.sandbox.networkAllowlist;
+  }
+  const settings = { version: 1, editor: { vimMode: false }, approvalMode: mode, sandbox: sandboxPolicy, permissions };
   writeFileSync(path.join(config, "cli-config.json"), JSON.stringify(settings), { flag: "wx", mode: 0o600 });
   writeFileSync(path.join(config, "mcp.json"), '{"mcpServers":{}}\n', { flag: "wx", mode: 0o600 });
   const environment = childEnvironment(env, {
     PATH: [path.dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(path.delimiter), HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
     CURSOR_DATA_DIR: config, CURSOR_CONFIG_DIR: config, AGENT_CLI_CREDENTIAL_STORE: "memory",
-    ...authentication(env, useInstalledLogin) });
+    ...await cursorAuthentication(env, useInstalledLogin, runtime) });
   function verifyPolicy() {
     const actual = readProfile(path.join(config, "cli-config.json"));
-    if (actual.approvalMode !== mode || actual.sandbox?.mode !== sandbox || actual.sandbox?.readBoundary !== readBoundary
-        || !permissions.deny.every(rule => actual.permissions?.deny?.includes(rule))
-        || (!host && actual.permissions?.allow?.length !== 0)) throw new Error("Cursor changed the pinned review policy.");
+    if (actual.approvalMode !== mode || Object.entries(sandboxPolicy).some(([key, value]) => !isDeepStrictEqual(actual.sandbox?.[key], value))
+        || !isDeepStrictEqual(actual.permissions, permissions)) throw new Error("Cursor changed the pinned review policy.");
   }
   return { environment, verifyPolicy, approvalMode: mode, sandboxMode: sandbox, confinement: host ? "unconfined" : "restricted" };
 }

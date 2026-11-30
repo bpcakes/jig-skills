@@ -1,17 +1,20 @@
 const MAX_FILE_PATCH_BYTES = 2 * 1024 * 1024;
 const HEADERS = ["diff --git ", "diff --cc ", "diff --combined "].map((text) => Buffer.from(text));
-const PREFIX_BYTES = Math.max(...HEADERS.map((header) => header.length));
+const PATCH_METADATA = ["index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ",
+  "similarity index ", "dissimilarity index ", "rename from ", "rename to ", "copy from ", "copy to ", "Binary files "];
+const PREFIX_BYTES = Math.max(...[...HEADERS, ...PATCH_METADATA].map(prefix => prefix.length));
 
 // Frame Git's patch stream without buffering entire lines: generated files may
 // contain a single line larger than the evidence budget. Diff content lines
 // carry a context/addition/deletion prefix, so they cannot impersonate headers.
-function captureDiff({ checkTime, accept, omit }) {
+function captureDiff({ checkTime, accept, omit, strictFraming = false }) {
   let prefix = Buffer.alloc(0);
   let lineStart = true;
   let chunks = [];
   let bytes = 0;
   let header = Buffer.alloc(0);
   let readingHeader = true;
+  let recognized = false;
 
   const append = (chunk) => {
     if (readingHeader) {
@@ -28,7 +31,8 @@ function captureDiff({ checkTime, accept, omit }) {
   const finishPatch = () => {
     if (!bytes) return;
     const label = JSON.stringify(header.toString("utf8"));
-    if (chunks) accept(Buffer.concat(chunks, bytes), label);
+    if (strictFraming && !recognized) omit("unrecognized Git patch framing; content omitted");
+    else if (chunks) accept(Buffer.concat(chunks, bytes), label);
     else omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
     chunks = [];
     bytes = 0;
@@ -37,7 +41,13 @@ function captureDiff({ checkTime, accept, omit }) {
   };
 
   const flushPrefix = () => {
-    if (HEADERS.some((header) => prefix.subarray(0, header.length).equals(header))) finishPatch();
+    const line = prefix.toString("utf8");
+    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (strictFraming && line.startsWith("Submodule "))) {
+      finishPatch();
+      recognized = true;
+    } else if (strictFraming && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
+      recognized = false;
+    }
     append(prefix);
     prefix = Buffer.alloc(0);
     lineStart = false;

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { captureDiff } from "./diff-evidence.mjs";
@@ -8,11 +8,27 @@ const PAGE_BYTES = 16 * 1024;
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVIDENCE_PAGES = 2048;
 
+// Provider formatting failures may improve on the controller's next attempt.
+// Keep quoted model text and metadata out of provider error classification.
+function responseError(message) {
+  return Object.assign(new Error(message), { providerError: "", reportError: true });
+}
+
+// Anchor the trailer at the last opening tag. Findings may quote the prompt
+// or a repository file containing an earlier example of the same protocol.
+function coverageFooter(report) {
+  const end = report.trimEnd();
+  const start = end.lastIndexOf("<review-coverage>");
+  if (start < 0 || !end.endsWith("</review-coverage>")) return null;
+  return { start, json: end.slice(start + "<review-coverage>".length, -"</review-coverage>".length) };
+}
+
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
   constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, requireReceipts = false, isolatedWorkspace = false, omitEnvFiles = false } = {}) {
     this.root = mkdtempSync(path.join(os.tmpdir(), "jig-review-evidence-"));
+    if (isolatedWorkspace) this.root = realpathSync(this.root);
     this.directory = isolatedWorkspace ? path.join(this.root, "workspace") : this.root;
     if (isolatedWorkspace) mkdirSync(this.directory, { mode: 0o700 });
     this.deadlineAt = deadlineAt;
@@ -113,6 +129,7 @@ class ReviewEvidence {
       this.limitations.add(`${section}: ${reason}`);
     };
     const diff = captureDiff({
+      strictFraming: this.omitEnvFiles,
       checkTime: () => this.checkTime(),
       omit,
       accept: (patch, label) => {
@@ -122,6 +139,11 @@ class ReviewEvidence {
         if (this.omitEnvFiles) {
           const nl = patch.indexOf(10);
           const header = patch.subarray(0, nl < 0 ? patch.length : nl).toString("utf8");
+          const submoduleSummary = header.startsWith("Submodule ") && nl === patch.length - 1;
+          if (!submoduleSummary && !/^(?:diff --git "?a\/.+ "?b\/.+|diff --(?:combined|cc) .+)$/.test(header)) {
+            omit("unrecognized Git patch header; content omitted");
+            return;
+          }
           if (/(?:^|[/" ])\.env/.test(header)) {
             omit(`${label}: credential-file patch excluded`);
             return;
@@ -192,18 +214,21 @@ class ReviewEvidence {
     this.requireComplete(context);
     if (!context.evidence) throw new Error("Structured review requires evidence coverage receipts.");
     this.annotateReport(report, context, { requireComplete: true });
-    return report.replace(/<review-coverage>\s*[\s\S]*?<\/review-coverage>\s*$/, "").trim();
+    return report.slice(0, coverageFooter(report).start).trim();
   }
 
   annotateReport(report, context, { requireComplete = false, requireReviewedPage = false } = {}) {
     if (!context.evidence) return context.incomplete
       ? `${report}\n\nEvidence coverage: limited. ${(context.limitations ?? []).join(" ")}` : report;
-    const match = report.match(/<review-coverage>\s*([\s\S]*?)\s*<\/review-coverage>\s*$/);
+    const match = coverageFooter(report);
     const reviewed = new Set();
+    let verdict;
     let invalid = !match;
     if (match) {
       try {
-        const entries = JSON.parse(match[1]).reviewed;
+        const footer = JSON.parse(match.json);
+        verdict = footer.verdict;
+        const entries = footer.reviewed;
         if (!Array.isArray(entries)) throw new Error("Missing reviewed pages");
         for (const entry of entries) {
           if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
@@ -212,31 +237,18 @@ class ReviewEvidence {
           } else reviewed.add(entry.id);
         }
       } catch { invalid = true; }
-      report = report.slice(0, match.index).trim();
+      report = report.slice(0, match.start).trim();
     }
-    if (!report) throw new Error("Reviewer returned coverage without a review report.");
+    if (!report) throw responseError("Reviewer returned coverage without a review report.");
     const missing = [...this.receipts.keys()].filter((id) => !reviewed.has(id));
     const limited = invalid || reviewed.size === 0 || missing.length > 0 || context.incomplete;
     if (requireReviewedPage && reviewed.size === 0) {
-      throw Object.assign(new Error(`No review: evidence coverage limited; 0/${this.receipts.size} pages verified.`),
-        { code: "INCOMPLETE_REVIEW_EVIDENCE" });
+      throw responseError(`No review: evidence coverage limited; 0/${this.receipts.size} pages verified.`);
     }
-    // Use the existing panel report contract as positive evidence. A model
-    // can open every page, quote its receipts, and still decline to review.
-    if (requireReviewedPage) {
-      const body = report.replaceAll("**", "");
-      // Cursor's result can join progress text directly to the final bullet.
-      const finding = /(?:[-*]|\d+[.)])\s+\[(?:critical|high|medium|low)\]\s+\[[^\]\n]+\]\s+\S/i;
-      const clean = /(?:^|[.!?\n])\s*(?:[-*#]+\s*)?(?:(?:I (?:found|identified) |there (?:are|were) )?no (?:actionable |substantive )?(?:findings|issues|defects)\b|findings:\s*none\b)/i;
-      if (!finding.test(body) && !clean.test(body)) throw Object.assign(
-        new Error("No review: evidence was accessed without a finding or an explicit no-findings conclusion."),
-        { code: "INCOMPLETE_REVIEW_EVIDENCE" },
-      );
+    if (requireReviewedPage && !["clean", "findings"].includes(verdict)) {
+      throw responseError("No review: missing completion verdict or reviewer refused the assignment.");
     }
-    if (requireComplete && limited) throw Object.assign(
-      new Error("No review: structured review requires complete valid coverage receipts."),
-      { code: "INCOMPLETE_REVIEW_EVIDENCE" },
-    );
+    if (requireComplete && limited) throw responseError("No review: structured review requires complete valid coverage receipts.");
     this.coverage = limited ? "limited" : "reviewer-attested";
     const notes = [
       `Evidence coverage: ${this.coverage}; ${reviewed.size}/${this.receipts.size} pages reported reviewed with valid receipts.`,

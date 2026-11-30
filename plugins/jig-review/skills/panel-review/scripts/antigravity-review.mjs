@@ -3,13 +3,10 @@
 import { readBrief } from "./review-brief.mjs";
 
 import {
-  accessSync,
-  constants,
   mkdirSync,
   readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -18,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { ReviewEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
-import { childEnvironment } from "./provider-launch.mjs";
+import { childEnvironment, findExecutable } from "./provider-launch.mjs";
 
 import { resolveAntigravityOptions } from "./review-options.mjs";
 import {
@@ -212,25 +209,6 @@ async function assertOutsideWorkTrees(directory, options) {
       `The temporary directory ${JSON.stringify(path.dirname(directory))} is inside the Git work tree ${JSON.stringify(toplevel)}, so Antigravity would load that checkout's configuration. Set TMPDIR outside every checkout.`,
     );
   }
-}
-
-// Capability preflight resolves a relative executable, and a relative PATH
-// entry, against the reviewed repository, where the other adapters run.
-// Antigravity starts in the private directory instead, so such a file is named
-// absolutely; anything else is left to the ordinary PATH search.
-function resolveExecutable(executable, repoRoot, environment = process.env) {
-  if (executable.includes("/")) return path.resolve(repoRoot, executable);
-  for (const directory of (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter)) {
-    const candidate = path.resolve(repoRoot, directory, executable);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (!statSync(candidate).isFile()) continue;
-    } catch {
-      continue;
-    }
-    return path.isAbsolute(directory) ? executable : candidate;
-  }
-  return executable;
 }
 
 // Whatever the write rules say, the terminal sandbox lets commands write to
@@ -463,10 +441,11 @@ async function runAntigravityReview(options, dependencies = {}) {
       toolingNotes: toolingNotes(options, scope, workspace, listing, readPaths),
     }) + (dependencies.promptSuffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    const antigravityBin = resolveExecutable(
+    const antigravityBin = findExecutable(
       dependencies.antigravityBin ?? process.env.JIG_ANTIGRAVITY_BIN ?? "agy",
       scope.repoRoot,
     );
+    if (!antigravityBin) throw new Error("ENOENT: Antigravity executable unavailable.");
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const result = await runCommand(
       antigravityBin,

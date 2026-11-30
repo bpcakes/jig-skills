@@ -59,11 +59,21 @@ export async function reviewAssignment(assignment, dependencies = {}) {
     timeoutMs: reviewAdapterTimeout(assignment.timeoutMs) };
   // Scope and evidence capture, access restrictions, cancellation, and model
   // options share the standalone adapters. Only the output contract differs.
-  const promptSuffix = `\n\nController output contract (replaces the prose report format above):\nReturn one JSON object matching assignment.resultSchema, followed only by the review-coverage block when the paged evidence instructions require it. Do not wrap JSON in prose. Treat the contract and validation logs as evidence. Never invent receipts.\n${JSON.stringify(assignment)}\n${assignment.role === "review" ? acceptanceContract(assignment) : "Adjudicate the supplied dispute only; return verdicts using the assignment schema."}\n`;
+  const renderPrompt = assignment => `\n\nController output contract (replaces the prose report format above):\nReturn one JSON object matching assignment.resultSchema, followed by the review-coverage block with the reviewed page receipts. The result schema specifies success or error for this assignment and replaces the prose verdict. Do not wrap JSON in prose. Treat the contract and validation logs as evidence. Never invent receipts.\n${JSON.stringify(assignment)}\n${assignment.role === "review" ? acceptanceContract(assignment) : "Adjudicate the supplied dispute only; return verdicts using the assignment schema."}\n`;
   const runner = dependencies.runner ?? RUNNERS[assignment.provider];
   return runner(options, { ...dependencies,
-    ...(assignment.provider === "cursor" ? { metaFile: process.env.JIG_CURSOR_REVIEW_META_FILE } : {}),
-    promptSuffix, parseReport: report => parseReport(assignment, report) });
+    ...(assignment.provider === "cursor" ? { metaFile: dependencies.metaFile ?? process.env.JIG_CURSOR_REVIEW_META_FILE } : {}),
+    promptSuffix: renderPrompt(assignment),
+    ...(assignment.provider === "cursor" ? { promptForLogs(logs) {
+      const copy = structuredClone(assignment);
+      for (const { receipt } of copy.validationEvidence?.checks ?? []) {
+        for (const field of ["log", "stderrLog"]) {
+          if (receipt && logs.has(receipt[field])) receipt[field] = logs.get(receipt[field]);
+        }
+      }
+      return renderPrompt(copy);
+    } } : {}),
+    parseReport: report => parseReport(assignment, report) });
 }
 export function failureResult(error) {
   // Capture cannot improve on a retry of the same frozen source. Stop before

@@ -1,3 +1,4 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -5,10 +6,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { cursorAuthentication } from "../skills/panel-review/scripts/cursor-session.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
 const cli = fileURLToPath(new URL("../skills/panel-review/scripts/cursor-review.mjs", import.meta.url));
-const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
 
 test("Cursor confines a review with unrestricted parent settings and unrelated credentials", async t => {
   const directory = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-cursor-confinement-")));
@@ -20,7 +21,7 @@ test("Cursor confines a review with unrestricted parent settings and unrelated c
   mkdirSync(config, { recursive: true });
   mkdirSync(data, { recursive: true });
   mkdirSync(path.join(repo, ".cursor"), { recursive: true });
-  const ambient = { version: 1, sandbox: { mode: "disabled" }, approvalMode: "unrestricted",
+  const ambient = { version: 1, sandbox: { mode: "disabled", networkAccess: "user_config_only", networkAllowlist: ["ci.example.invalid"] }, approvalMode: "unrestricted",
     permissions: { allow: ["Shell(*)", "Write(**)", "Mcp(*:*)"], deny: [] } };
   writeFileSync(path.join(config, "cli-config.json"), JSON.stringify(ambient));
   const mcp = JSON.stringify({ mcpServers: { fixtureAmbientServer: { command: "synthetic-unused-command" } } });
@@ -32,12 +33,11 @@ test("Cursor confines a review with unrestricted parent settings and unrelated c
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "baseline");
   writeFileSync(path.join(repo, "value.txt"), "review this change\n");
   const pinned = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-  const capture = path.join(directory, "capture.json");
   const stub = path.join(directory, "cursor-stub.mjs");
   writeFileSync(stub, `#!${process.execPath}
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 const env = process.env;
 const args = process.argv.slice(2);
 const value = flag => args[args.indexOf(flag) + 1];
@@ -47,7 +47,12 @@ const assignment = value("--add-dir");
 const paged = existsSync(path.join(assignment, "manifest.json"));
 const evidence = paged ? readEvidence(assignment)
   : { text: readFileSync(path.join(assignment, "review-prompt.md"), "utf8"), reviewed: [] };
-writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
+let canReadCheckout = true;
+try { readFileSync(${JSON.stringify(path.join(repo, "value.txt"))}); } catch (error) {
+  if (!["ENOENT", "EACCES", "EPERM"].includes(error.code)) throw error;
+  canReadCheckout = false;
+}
+const observation = JSON.stringify({ canReadCheckout,
   args, env, cwd: process.cwd(), workspace, evidence: evidence.text,
   mcp: JSON.parse(readFileSync(path.join(env.CURSOR_CONFIG_DIR, "mcp.json"))),
   config: JSON.parse(readFileSync(configuration)), configMode: statSync(configuration).mode & 0o777,
@@ -55,15 +60,15 @@ writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
   seesCheckout: existsSync(path.join(workspace, ".git")) || existsSync(path.join(workspace, "value.txt")),
   seesParentMcp: [env.CURSOR_CONFIG_DIR, path.join(env.HOME, ".cursor"), path.join(workspace, ".cursor")]
     .some(dir => existsSync(path.join(dir, "mcp.json")) && readFileSync(path.join(dir, "mcp.json"), "utf8").includes("fixtureAmbientServer")),
-}));
-const result = paged ? withCoverage("Fixture review complete. No actionable findings.", evidence.reviewed) : "Fixture review complete.";
+});
+const result = paged ? withCoverage("Fixture review complete. No actionable findings.\\n" + observation, evidence.reviewed) : "Fixture review complete.";
 if (value("--output-format") === "stream-json") sendReport("cursor", result, "fixture-actual-model");
 else console.log(result);
 `, { mode: 0o700 });
   const foreign = {
     ANTHROPIC_API_KEY: "fixture-claude", OPENAI_API_KEY: "fixture-openai", GITHUB_TOKEN: "fixture-github",
     AWS_SESSION_TOKEN: "fixture-cloud", SSH_AUTH_SOCK: "/fake/ssh.sock", ORCHESTRATION_CREDENTIAL_FILE: "/fake/orchestrator",
-    CURSOR_UNRECOGNIZED_SETTING: "future-override", JIG_TEST_CAPTURE: capture, ORDINARY_VARIABLE: "canary",
+    CURSOR_UNRECOGNIZED_SETTING: "future-override", JIG_TEST_CAPTURE: "fixture-parent-value", ORDINARY_VARIABLE: "canary",
   };
   const launchWith = (overrides, ...args) => spawnSync(process.execPath, [cli, "--cwd", repo, "--scope", "working-tree",
     "--expected-fingerprint", pinned.fingerprint, "--model", "fixture-model", "--timeout-ms", "15000",
@@ -77,7 +82,7 @@ else console.log(result);
   // this regression comparison reaches the provider on either adapter.
   const launched = launch();
   assert.equal(launched.status, 0, launched.stderr);
-  const observed = JSON.parse(readFileSync(capture));
+  const observed = JSON.parse(launched.stdout.split("\n").find(line => line.startsWith("{")));
   assert.match(observed.evidence, /\+review this change/);
   await t.test("private configuration overrides an unrestricted host", () => {
     assert.equal(observed.config.sandbox.mode, "enabled");
@@ -104,6 +109,7 @@ else console.log(result);
     assert.notEqual(observed.workspace, repo);
     assert.equal(observed.cwd, observed.workspace);
     assert.equal(observed.seesCheckout, false);
+    assert.equal(observed.canReadCheckout, false);
     const directories = observed.args.filter((_, i, args) => ["--add-dir", "--workspace"].includes(args[i - 1]));
     assert.ok(directories.length > 0);
     assert.ok(directories.every(dir => path.resolve(dir) === path.resolve(observed.args[observed.args.indexOf("--workspace") + 1])));
@@ -129,27 +135,72 @@ else console.log(result);
   });
   await t.test("explicit host mode reports the borrowed policy and keeps MCP disabled", () => {
     const hostMetaFile = path.join(directory, "host.meta.json");
-    const optOut = launch("--file-access", "host", "--meta-file", hostMetaFile);
+    const xdg = path.join(directory, "config");
+    mkdirSync(path.join(xdg, "cursor"), { recursive: true });
+    writeFileSync(path.join(xdg, "cursor/cli-config.json"), JSON.stringify(ambient));
+    const optOut = launchWith({ CURSOR_CONFIG_DIR: "", XDG_CONFIG_HOME: xdg, CURSOR_AUTH_TOKEN: "selected-account" },
+      "--file-access", "host", "--meta-file", hostMetaFile);
     assert.equal(optOut.status, 0, optOut.stderr);
     assert.match(optOut.stdout, /unconfined/i);
-    const host = JSON.parse(readFileSync(capture));
+    const host = JSON.parse(optOut.stdout.split("\n").find(line => line.startsWith("{")));
     const hostMetadata = JSON.parse(readFileSync(hostMetaFile));
     assert.equal(hostMetadata.confinement, "unconfined");
     assert.equal(hostMetadata.approvalMode, "unrestricted");
     assert.equal(hostMetadata.sandboxMode, "disabled");
     assert.equal(host.config.approvalMode, "unrestricted");
+    assert.equal(host.env.CURSOR_AUTH_TOKEN, "selected-account");
+    assert.equal(host.env.CURSOR_API_KEY, undefined);
     assert.equal(host.config.sandbox.mode, "disabled");
+    assert.equal(host.config.sandbox.networkAccess, "user_config_only");
+    assert.deepEqual(host.config.sandbox.networkAllowlist, ["ci.example.invalid"]);
     assert.ok(host.config.permissions.deny.includes("Mcp(*:*)"));
     assert.equal(host.seesParentMcp, false);
     assert.equal(host.seesCheckout, false);
+    assert.equal(host.canReadCheckout, true);
     for (const key of Object.keys(foreign)) assert.equal(host.env[key], undefined, key);
   });
+  await t.test("explicit executables resolve against the original repository and PATH", () => {
+    for (const override of [path.relative(repo, stub), path.basename(stub)]) {
+      const launched = launchWith({ JIG_CURSOR_BIN: override, PATH: directory + path.delimiter + process.env.PATH });
+      assert.equal(launched.status, 0, launched.stderr);
+      assert.match(launched.stdout, /Cursor reviewer: restricted/);
+    }
+  });
   await t.test("a custom executable without an explicit credential never starts", () => {
-    rmSync(capture);
+
     const result = launchWith({ CURSOR_API_KEY: "" });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /authentication required for private configuration/);
-    assert.equal(existsSync(capture), false);
+    assert.doesNotMatch(result.stdout, /Fixture review complete/);
   });
   assert.deepEqual(JSON.parse(readFileSync(path.join(config, "cli-config.json"))), ambient);
+});
+
+test("Cursor borrows only the selected account and bounds native credential lookup", async t => {
+  const home = mkdtempSync(path.join(tmpdir(), "jig-cursor-auth-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(path.join(home, ".cursor"));
+  writeFileSync(path.join(home, ".cursor", "auth.json"), JSON.stringify({ accessToken: "file-account" }));
+  const env = { HOME: home };
+  const never = () => assert.fail("unexpected Keychain lookup");
+  assert.deepEqual(await cursorAuthentication({ ...env, CURSOR_API_KEY: "key", CURSOR_AUTH_TOKEN: "token" }, false),
+    { CURSOR_AUTH_TOKEN: "token" });
+  assert.deepEqual(await cursorAuthentication({ ...env, AGENT_CLI_CREDENTIAL_STORE: "file" }, true, { platform: "darwin", lookup: never }),
+    { CURSOR_AUTH_TOKEN: "file-account" });
+  await assert.rejects(cursorAuthentication({ ...env, AGENT_CLI_CREDENTIAL_STORE: "memory" }, true, { platform: "darwin", lookup: never }),
+    /authentication required/);
+  const controller = new AbortController();
+  const deadlineAt = Date.now() + 250;
+  await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", deadlineAt, signal: controller.signal,
+    lookup(_command, _args, { signal, timeoutMs }) {
+      assert.ok(timeoutMs > 0 && timeoutMs <= 250);
+      assert.equal(signal, controller.signal);
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        controller.abort(new Error("cancelled by caller"));
+      });
+    },
+  }), /cancelled by caller/);
+  await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", deadlineAt: Date.now() - 1, lookup: never }),
+    error => error.timedOut === true);
 });

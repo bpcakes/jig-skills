@@ -1,3 +1,4 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import "./fixtures/no-default-launcher.mjs";
 import assert from "node:assert/strict";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
@@ -124,21 +125,20 @@ for (const acceptance of ["satisfied", "uncertain"]) test(`default per-round pre
 
 function fakeCli(t, f, provider, slow = false) {
   if (provider === "cursor") fixtureCursorKey(t);
-  const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
   const bin = mkdtempSync(path.join(os.tmpdir(), "jig-provider-bin-"));
   t.after(() => rmSync(bin, { recursive: true, force: true }));
   const cli = path.join(bin, { claude: "claude", antigravity: "agy" }[provider] ?? "cursor-agent");
   const module = path.join(bin, "fake-cli.mjs");
   writeFileSync(module, `#!${process.execPath}
 import fs from 'node:fs';
-import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 let prompt='';
 if(${JSON.stringify(provider)}==='claude'){for await(const chunk of process.stdin)prompt+=chunk;}
 else {prompt=fs.readFileSync(process.argv.find(argument=>/from .+\\. Follow/.test(argument)).match(/from (.+)\\. Follow/)[1],'utf8');}
 const a=JSON.parse(prompt.split('\\n').findLast(line=>line.startsWith('{')));
-fs.writeFileSync(${JSON.stringify(path.join(f.root, ".git/bridge-input.json"))},JSON.stringify(a));
+if(a.commitRange.base!==${JSON.stringify(f.base)} || a.scope.scope!=='branch' || a.scope.includeWorkingTree!==false) throw new Error('Incorrect scope in assignment');
 ${slow ? "await new Promise(resolve=>setTimeout(resolve,60000));" : ""}
-const report=JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Export assertion and source inspected',validationIds:['unit']}]});
+const report=JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:a.commitRange.tip,validationIds:['unit']}]});
 const evidence = readEvidence(process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd());
 sendReport(${JSON.stringify(provider)}, withCoverage(report, evidence.reviewed));
 `);
@@ -162,9 +162,7 @@ for (const provider of ["claude", "cursor", "antigravity"]) for (const timeoutMs
     const request = JSON.parse(readFileSync(path.join(assignmentDirectory, "request.json")));
     assert.equal(request.timeoutMs, timeoutMs ?? 29 * 60 * 1000);
     assert.equal(request.assignment.timeoutMs, request.timeoutMs);
-    const seen = JSON.parse(readFileSync(path.join(f.root, ".git/bridge-input.json")));
-    assert.equal(seen.commitRange.base, f.base); assert.equal(seen.commitRange.tip, f.git("rev-parse", "HEAD"));
-    assert.equal(seen.scope.scope, "branch"); assert.equal(seen.scope.includeWorkingTree, false);
+    assert.equal(run.reports[0].acceptance[0].evidence, f.git("rev-parse", "HEAD"));
     if (provider === "cursor") {
       const metadata = JSON.parse(readFileSync(path.join(assignmentDirectory, "cursor-meta.json")));
       assert.equal(metadata.model, request.assignment.providerOptions.model);

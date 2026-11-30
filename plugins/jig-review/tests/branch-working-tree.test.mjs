@@ -1,3 +1,4 @@
+import { fixtureHostProfile } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import { execFileSync } from "node:child_process";
@@ -220,7 +221,7 @@ test("combined scope preserves coverage limitations", async (t) => {
 test("the adapters transport the combined scope and reject checkout drift", async (t) => {
   for (const provider of ["claude", "cursor", "antigravity"]) {
     await t.test(provider, async (subtest) => {
-      if (provider === "cursor") fixtureCursorKey(subtest);
+      if (provider === "cursor") { fixtureCursorKey(subtest); fixtureHostProfile(subtest); }
       const options = repository(subtest);
       branchAndRepairs(options);
       const captureDir = mkdtempSync(path.join(os.tmpdir(), "jig-branch-provider-"));
@@ -250,7 +251,7 @@ test("the adapters transport the combined scope and reject checkout drift", asyn
       const parsed = { claude: parseClaude, cursor: parseCursor, antigravity: parseAntigravity }[provider](args);
       const runner = { claude: runClaudeReview, cursor: runCursorReview, antigravity: runAntigravityReview }[provider];
       const run = (metaName) => runner(
-        provider === "cursor" ? { ...parsed, metaFile: path.join(captureDir, metaName) } : parsed,
+        provider === "cursor" ? { ...parsed, fileAccess: "host", metaFile: path.join(captureDir, metaName) } : parsed,
         { [`${provider}Bin`]: binary },
       );
       const report = await run("first.json");

@@ -1,3 +1,4 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -428,22 +429,38 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} bu
     : provider === "antigravity" ? { model: "gemini-4-neon-high", shell: "none" }
     : { effort: "high", speed: "standard" } };
   a.resultSchema = resultSchema(a);
+  const log = path.join(f.root, ".git", "validation-output.log");
+  if (provider === "cursor") {
+    writeFileSync(log, "unit check passed");
+    a.validationEvidence = { checks: [{ checkId: "unit", receipt: { log } }] };
+  }
   const executable = path.join(f.root, ".git", "fake-cli.mjs");
   writeFileSync(executable, `#!${process.execPath}
 import fs from 'node:fs';
-import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(import.meta.resolve("./fixtures/provider-evidence.mjs"))};
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 let prompt='';
 if(${JSON.stringify(provider)}==='claude'){ for await(const chunk of process.stdin) prompt+=chunk; }
 else {const arg=process.argv.find(argument=>/from .+\\. Follow/.test(argument));const file=arg.match(/from (.+)\\. Follow/)[1];prompt=fs.readFileSync(file,'utf8');}
 const assignment=JSON.parse(prompt.split('\\n').findLast(line=>line.startsWith('{')));
+${provider === "cursor" ? `const log = assignment.validationEvidence.checks[0].receipt.log;
+if (log === ${JSON.stringify(log)} || fs.readFileSync(log, 'utf8') !== 'unit check passed') throw new Error('Missing staged validation log');` : ""}
 if(!assignment.instructions.includes('read-only')) throw new Error('Role omitted');
-const report=JSON.stringify({assignmentId:assignment.id,fingerprint:assignment.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Checked source',validationIds:['unit']}]});
+const report=JSON.stringify(assignment.id === "error-case" ? {error: "validation could not be assessed"} : {assignmentId:assignment.id,fingerprint:assignment.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Checked source',validationIds:['unit']}]});
 const directory = process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd();
 sendReport(${JSON.stringify(provider)}, withCoverage(report, readEvidence(directory).reviewed));
 `);
   chmodSync(executable, 0o755);
   const result = await reviewAssignment(a, { [`${provider}Bin`]: executable });
   assert.equal(result.assignmentId, a.id); assert.equal(result.fingerprint, a.fingerprint); assert.equal(result.complete, true);
+  if (provider === "cursor") {
+    const metaFile = path.join(f.root, ".git", "error-meta.json");
+    const failed = await reviewAssignment({ ...a, id: "error-case" }, { cursorBin: executable, metaFile });
+    assert.equal(failed.error, "validation could not be assessed");
+    const metadata = JSON.parse(readFileSync(metaFile, "utf8"));
+    assert.equal(metadata.status, "not reviewed");
+    assert.equal(metadata.coverage, "reviewer-attested");
+    assert.equal(a.validationEvidence.checks[0].receipt.log, log);
+  }
   // Settle the controller's actual assignments independently of the bridge probe.
   assert.equal((await finish(run)).phase, "CONVERGED");
 });

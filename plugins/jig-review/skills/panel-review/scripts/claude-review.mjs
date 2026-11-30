@@ -274,6 +274,7 @@ async function runClaudeReview(options, dependencies = {}) {
       signal,
       env: gitEnvironment(childEnvironment(process.env, {
         ...channelEnvironment(options.orchestrationChannel),
+        ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
         ...(options.configDir == null ? {} : { CLAUDE_CONFIG_DIR: options.configDir }),
         ...(options.launcher !== "none" || options.configDir != null
           // Inherited credentials or provider routing must not bypass the selected subscription.

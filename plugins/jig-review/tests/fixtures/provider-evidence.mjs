@@ -3,8 +3,11 @@ import path from "node:path";
 
 export function fixtureCursorKey(t) {
   const previous = process.env.CURSOR_API_KEY;
+  const token = process.env.CURSOR_AUTH_TOKEN;
+  delete process.env.CURSOR_AUTH_TOKEN;
   process.env.CURSOR_API_KEY = "fixture-cursor-key";
   t.after(() => {
+    if (token !== undefined) process.env.CURSOR_AUTH_TOKEN = token;
     if (previous === undefined) delete process.env.CURSOR_API_KEY;
     else process.env.CURSOR_API_KEY = previous;
   });
@@ -23,8 +26,8 @@ export function readEvidence(directory) {
   return { text: sections.join("\n"), reviewed };
 }
 
-export function withCoverage(report, reviewed) {
-  return `${report}\n<review-coverage>${JSON.stringify({ reviewed })}</review-coverage>`;
+export function withCoverage(report, reviewed, verdict = "clean") {
+  return `${report}\n<review-coverage>${JSON.stringify({ reviewed, verdict })}</review-coverage>`;
 }
 
 export function sendReport(provider, report, model = process.argv[process.argv.indexOf("--model") + 1]) {

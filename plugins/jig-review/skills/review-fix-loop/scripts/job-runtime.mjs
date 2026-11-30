@@ -1,9 +1,10 @@
-import { accessSync, constants, closeSync, existsSync, fsyncSync, linkSync, openSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, openSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { json, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
+import { findExecutable } from "../../panel-review/scripts/provider-launch.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
 // The same cwd/PATH rules are used for capability checks and actual spawn.
@@ -11,9 +12,7 @@ export function executableCommand(request, inherited = process.env) {
   const executable = request.command?.[0];
   if (!executable) return false;
   const environment = commandEnvironment(request, inherited);
-  const candidates = executable.includes("/") ? [path.resolve(request.cwd, executable)]
-    : (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter).map(directory => path.resolve(request.cwd, directory, executable));
-  return candidates.some(file => { try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; } });
+  return Boolean(findExecutable(executable, request.cwd, environment));
 }
 
 // Publish a fully written claim with exclusive creation. Cancellation and
@@ -109,7 +108,7 @@ const localEnvironment = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "L
 // again when a launcher or explicit home selects a different account.
 // JIG_LAUNCHER_BIN names the Jig executable for launcher-selected homes.
 const providerEnvironment = { claude: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "JIG_LAUNCHER_BIN"],
-  codex: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "JIG_LAUNCHER_BIN"], cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"],
+  codex: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "JIG_LAUNCHER_BIN"], cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "AGENT_CLI_CREDENTIAL_STORE", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"],
   antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"] };
 export function commandEnvironment(request, inherited = process.env) {

@@ -4,6 +4,24 @@
 // capability preflight, so the controller checks the executable that will run.
 import { spawnSync } from "node:child_process";
 
+import { accessSync, constants, statSync } from "node:fs";
+import path from "node:path";
+
+// Resolve against the assignment's cwd and PATH before an adapter detaches.
+export function findExecutable(executable, cwd, environment = process.env) {
+  const dirs = executable.includes("/") ? [""] : (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter);
+  for (const dir of dirs) {
+    const file = path.resolve(cwd, dir, executable);
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) throw error;
+    }
+  }
+  return null;
+}
+
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
 const LAUNCHER_COMMANDS = Object.freeze({ claude: "claude", codex: "codex" });
 const DEFAULT_LAUNCHER_BIN = "jig";

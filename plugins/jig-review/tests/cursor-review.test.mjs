@@ -1,3 +1,4 @@
+import { providerFixtureUrl, fixtureHostProfile } from "./fixtures/cursor-process.mjs";
 import { readBrief, reviewGuidance } from "../skills/panel-review/scripts/review-brief.mjs";
 import assert from "node:assert/strict";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
@@ -25,7 +26,6 @@ import {
 import { parseArgs as parseReviewOptions } from "../skills/panel-review/scripts/review-options.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
-const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
 
 test.beforeEach(fixtureCursorKey);
 
@@ -193,10 +193,10 @@ test("Cursor receives a temporary bounded prompt and returns a review with cover
       "}",
       'const promptDirectory = argv[argv.indexOf("--add-dir") + 1];',
       'const prompt = readFileSync(path.join(promptDirectory, "review-prompt.md"), "utf8");',
-      `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+      `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};`,
       "const evidence = readEvidence(promptDirectory);",
-      `writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv, prompt, evidence: evidence.text, promptDirectory }));`,
-      "sendReport('cursor', withCoverage('No actionable findings from Cursor.', evidence.reviewed));",
+      `const observation = JSON.stringify({ argv, prompt, evidence: evidence.text, promptDirectory });`,
+      "sendReport('cursor', withCoverage('No actionable findings from Cursor.\\n' + observation, evidence.reviewed));",
       "",
     ].join("\n"),
   );
@@ -221,7 +221,7 @@ test("Cursor receives a temporary bounded prompt and returns a review with cover
   assert.equal(existsSync(capturePath), false, 'provider must not launch with a changed brief');
   writeFileSync(taskBrief, originalBrief);
   const report = await runCursorReview(options, { cursorBin: fakeCursor });
-  const captured = JSON.parse(readFileSync(capturePath, "utf8"));
+  const captured = JSON.parse(report.split("\n").find(line => line.startsWith("{")));
   assert.ok(captured.prompt.includes(reviewGuidance(pinnedBrief)));
 
   assert.match(report, /^No actionable findings from Cursor\./m);
@@ -235,6 +235,7 @@ test("Cursor receives a temporary bounded prompt and returns a review with cover
 });
 
 test("Cursor adapter rejects a report whose stdout never finishes", async (t) => {
+  fixtureHostProfile(t);
   const repo = makeRepository();
   const temporaryDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-cursor-stdio-"));
   t.after(() => {
@@ -262,7 +263,7 @@ test("Cursor adapter rejects a report whose stdout never finishes", async (t) =>
   await assert.rejects(
     runCursorReview(
       {
-        cwd: repo,
+        fileAccess: "host", cwd: repo,
         scope: "working-tree",
         base: null,
         effort: "high",
@@ -302,6 +303,7 @@ test("Cursor extracts the model and terminal report from stream-json", () => {
 });
 
 test("Cursor process is terminated at the adapter deadline and its prompt is removed", async (t) => {
+  fixtureHostProfile(t);
   const repo = makeRepository();
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const capturePath = path.join(repo, "timeout-capture.txt");
@@ -323,7 +325,7 @@ test("Cursor process is terminated at the adapter deadline and its prompt is rem
   await assert.rejects(
     runCursorReview(
       {
-        cwd: repo,
+        fileAccess: "host", cwd: repo,
         scope: "working-tree",
         base: null,
         effort: "high",
@@ -338,6 +340,7 @@ test("Cursor process is terminated at the adapter deadline and its prompt is rem
 });
 
 test("Cursor prompt is removed when the adapter receives SIGTERM", async (t) => {
+  fixtureHostProfile(t);
   const repo = makeRepository();
   const temporaryDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-cursor-signal-"));
   t.after(() => {
@@ -371,7 +374,7 @@ test("Cursor prompt is removed when the adapter receives SIGTERM", async (t) => 
   const expectedFingerprint = await workingTreeFingerprint(repo);
 
   const child = spawn(process.execPath, [
-    cursorScript,
+    cursorScript, "--file-access", "host",
     "--cwd",
     repo,
     "--scope",

@@ -568,6 +568,7 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
   assert.match(report, /^No actionable findings from Claude\./m);
   assert.match(report, /Evidence coverage: reviewer-attested/);
   let captured = JSON.parse(readFileSync(capturePath, "utf8"));
+  assert.equal(captured.env.JIG_CLAUDE_BIN, "/definitely/not/invoked");
   assert.deepEqual(captured.argv.slice(0, 5), ["claude", "launch", "--auto", "--", "-p"]);
   assert.deepEqual(captured.argv.slice(captured.argv.indexOf("--model"), captured.argv.indexOf("--model") + 2), ["--model", "opus"]);
   assert.ok(captured.argv.includes("--restricted"));
@@ -583,6 +584,7 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
   process.env.JIG_LAUNCHER_BIN = fakeJig;
   await runClaudeReview(parse(["--launcher", "home:work"]), { claudeBin: "/definitely/not/invoked" });
   captured = JSON.parse(readFileSync(capturePath, "utf8"));
+  assert.equal(captured.env.JIG_CLAUDE_BIN, "/definitely/not/invoked");
   assert.deepEqual(captured.argv.slice(0, 5), ["claude", "launch", "work", "--", "-p"]);
   assert.equal(captured.env.CLAUDE_CONFIG_DIR, undefined, "the launcher, not the adapter, selects the home");
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], undefined, `${name} must not override the named home`);
