@@ -7,21 +7,16 @@ function within(file, directory) {
   return file === directory || file.startsWith(directory + path.sep);
 }
 
-export function restrictedCursorCommand(binary, args, { root, repository, callerHome }) {
-  binary = realpathSync(binary);
+export function restrictedCursorCommand({ executable, distribution }, args, { root, repository, callerHome }) {
+  const binary = distribution ? path.join(distribution, "cursor-agent") : realpathSync(executable);
   const execPath = realpathSync(process.execPath);
   const repo = realpathSync(repository);
   const home = realpathSync(callerHome);
-  const versionDir = path.dirname(binary);
-  // Grant the installed, versioned Cursor distribution, never an arbitrary
-  // override's parent (which may be the checkout or the user's home).
-  const distribution = path.dirname(versionDir) === path.join(home, ".local/share/cursor-agent/versions")
-    && path.basename(binary) === "cursor-agent" ? [versionDir] : [];
   const mac = process.platform === "darwin";
   const runtimeDirs = mac
     ? ["/System/Library", "/usr/lib", "/usr/bin", "/bin", "/usr/share/icu", "/Library/Apple/System/Library"]
     : ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share/zoneinfo", "/usr/share/ca-certificates", "/etc/ssl/certs"];
-  const directories = [...runtimeDirs.filter(existsSync), ...distribution];
+  const directories = [...runtimeDirs.filter(existsSync), ...(distribution ? [distribution] : [])];
   if (directories.some(dir => within(repo, dir) || within(home, dir) || within(dir, repo))) {
     throw new Error("Cursor isolation incomplete: checkout or home overlaps a runtime directory.");
   }

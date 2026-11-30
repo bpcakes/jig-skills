@@ -448,10 +448,12 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} bu
     : provider === "antigravity" ? { model: "gemini-4-neon-high", shell: "none" }
     : { effort: "high", speed: "standard" } };
   a.resultSchema = resultSchema(a);
-  const log = path.join(f.root, ".git", "validation-output.log");
+  const log = path.join(f.root, ".git", "validation-output.log"), stderrLog = path.join(f.root, ".git", "validation-stderr.log");
+  const originalReceipt = { log, stdoutBytes: 2 * 1024 * 1024, logTruncated: false, stderrLog, stderrTruncated: true };
   if (provider === "cursor") {
-    writeFileSync(log, "unit check passed");
-    a.validationEvidence = { checks: [{ checkId: "unit", receipt: { log } }] };
+    writeFileSync(log, Buffer.alloc(originalReceipt.stdoutBytes, "x"));
+    writeFileSync(stderrLog, "retained stderr");
+    a.validationEvidence = { checks: [{ checkId: "unit", receipt: structuredClone(originalReceipt) }] };
   }
   const executable = path.join(f.root, ".git", "fake-cli.mjs");
   writeFileSync(executable, `#!${process.execPath}
@@ -461,8 +463,19 @@ let prompt='';
 if(${JSON.stringify(provider)}==='claude'){ for await(const chunk of process.stdin) prompt+=chunk; }
 else {const arg=process.argv.find(argument=>/from .+\\. Follow/.test(argument));const file=arg.match(/from (.+)\\. Follow/)[1];prompt=fs.readFileSync(file,'utf8');}
 const assignment=JSON.parse(prompt.split('\\n').findLast(line=>line.startsWith('{')));
-${provider === "cursor" ? `const log = assignment.validationEvidence.checks[0].receipt.log;
-if (log === ${JSON.stringify(log)} || fs.readFileSync(log, 'utf8') !== 'unit check passed') throw new Error('Missing staged validation log');` : ""}
+${provider === "cursor" ? `const { default: assert } = await import("node:assert/strict");
+const receipt = assignment.validationEvidence.checks[0].receipt;
+assert.notEqual(receipt.log, ${JSON.stringify(log)});
+assert.notEqual(receipt.stderrLog, ${JSON.stringify(stderrLog)});
+assert.deepEqual(receipt.stagedLogs, {
+  log: { retainedBytes: 1024 * 1024, truncated: true },
+  stderrLog: { retainedBytes: 15, truncated: false },
+});
+assert.equal(fs.statSync(receipt.log).size, receipt.stagedLogs.log.retainedBytes);
+assert.equal(fs.readFileSync(receipt.stderrLog, "utf8"), "retained stderr");
+assert.equal(receipt.logTruncated, false);
+assert.equal(receipt.stderrTruncated, true);
+assert.equal(receipt.stdoutBytes, 2 * 1024 * 1024);` : ""}
 if(!assignment.instructions.includes('read-only')) throw new Error('Role omitted');
 const report=JSON.stringify(assignment.id === "error-case" ? {error: "validation could not be assessed"} : {assignmentId:assignment.id,fingerprint:assignment.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Checked source',validationIds:['unit']}]});
 const directory = process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd();
@@ -478,7 +491,7 @@ sendReport(${JSON.stringify(provider)}, withCoverage(report, readEvidence(direct
     const metadata = JSON.parse(readFileSync(metaFile, "utf8"));
     assert.equal(metadata.status, "not reviewed");
     assert.equal(metadata.coverage, "reviewer-attested");
-    assert.equal(a.validationEvidence.checks[0].receipt.log, log);
+    assert.deepEqual(a.validationEvidence.checks[0].receipt, originalReceipt);
   }
   // Settle the controller's actual assignments independently of the bridge probe.
   assert.equal((await finish(run)).phase, "CONVERGED");

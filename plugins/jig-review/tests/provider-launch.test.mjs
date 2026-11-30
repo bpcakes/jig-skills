@@ -1,15 +1,53 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { commandEnvironment } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
 
 import {
   PARENT_SESSION_VARIABLES,
   childEnvironment,
+  findExecutable,
+  installedCursorDirectory,
+  resolveCursorExecutable,
   launchExecutable,
   normalizeLauncher,
   preflightExecutables,
   resolveProviderLaunch,
 } from "../skills/panel-review/scripts/provider-launch.mjs";
+
+test("executable resolution skips unusable candidates and continues on PATH", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "jig-path-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  symlinkSync("review", path.join(dir, "review"));
+  const good = path.join(bin, "review");
+  writeFileSync(good, "", { mode: 0o700 });
+  const bad = [dir, path.join(dir, "x".repeat(5000))];
+  assert.equal(findExecutable("review", dir, { PATH: [...bad, bin].join(path.delimiter) }), good);
+  assert.equal(findExecutable("review", dir, { PATH: bad.join(path.delimiter) }), null);
+});
+
+test("saved Cursor grants belong only to the active release in the OS account's installation", t => {
+  const home = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-installed-cursor-")));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const account = { uid: process.getuid(), homedir: home };
+  const bin = path.join(home, ".local/bin"), repo = path.join(home, "repo");
+  const active = path.join(home, ".local/share/cursor-agent/versions/fixture");
+  for (const dir of [bin, repo, active]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const binary = path.join(active, "cursor-agent");
+  writeFileSync(binary, "", { mode: 0o700 });
+  assert.equal(installedCursorDirectory(binary, account), null, "unregistered release");
+  symlinkSync(binary, path.join(bin, "cursor-agent"));
+  assert.equal(installedCursorDirectory(binary, account), active);
+  const cursor = resolveCursorExecutable(repo, { HOME: home, PATH: bin });
+  assert.equal(cursor.useInstalledLogin, false, "overriding HOME cannot designate an account installation");
+  assert.equal(cursor.distribution, null);
+  chmodSync(active, 0o777);
+  assert.equal(installedCursorDirectory(binary, account), null, "shared writable release");
+});
 
 test("launcher values normalize to none, auto, or a Jig home", () => {
   assert.equal(normalizeLauncher(null), "none");
@@ -95,7 +133,7 @@ test("child environment only exposes the selected provider credentials", () => {
 });
 
 test("reviewers retain the worker's configured proxy routing through both environment filters", () => {
-  const proxies = { HTTPS_PROXY: "http://tls-route", HTTP_PROXY: "http://plain-route", NO_PROXY: "local.invalid",
+  const proxies = { ALL_PROXY: "http://catch-all", all_proxy: "http://lower-all", HTTPS_PROXY: "http://tls-route", HTTP_PROXY: "http://plain-route", NO_PROXY: "local.invalid",
     https_proxy: "http://lower-tls", http_proxy: "http://lower-plain", no_proxy: "other.invalid" };
   for (const provider of ["claude", "codex", "cursor", "antigravity"]) {
     const inherited = { ...proxies, UNRELATED: "private" };

@@ -110,6 +110,27 @@ if (model === "transient" || model === "auth") {
   }
 });
 
+test("interrupted Cursor output is uncertain and a malformed final report is retryable", async t => {
+  const repo = makeRepository();
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-cursor-stream-"));
+  t.after(() => { for (const location of [repo, dir]) rmSync(location, { recursive: true, force: true }); });
+  const expectedFingerprint = await workingTreeFingerprint(repo);
+  const cursorBin = path.join(dir, "fixture");
+  writeFileSync(cursorBin, `#!${process.execPath}
+const live = process.argv.includes("streaming");
+process.stdout.write(live ? "invalid\\n" : "invalid");
+if (live) setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+  for (const model of ["streaming", "exited"]) {
+    const options = { cwd: repo, scope: "working-tree", model, expectedFingerprint, timeoutMs: 10000 };
+    await assert.rejects(runCursorReview(options, { cursorBin, metaFile: path.join(dir, model + ".json") }), error => {
+      assert.match(error.message, /invalid stream-json event/);
+      assert.equal(failureResult(error).execution, model === "streaming" ? "uncertain" : undefined);
+      return true;
+    });
+  }
+});
+
 test("exhausted validation log budgets are non-retryable capture failures", t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "jig-log-budget-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

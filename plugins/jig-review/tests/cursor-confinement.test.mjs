@@ -1,7 +1,7 @@
 import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -23,7 +23,8 @@ test("Cursor confines a review with unrestricted parent settings and unrelated c
   mkdirSync(data, { recursive: true });
   mkdirSync(path.join(repo, ".cursor"), { recursive: true });
   const ambient = { version: 1, sandbox: { mode: "disabled", networkAccess: "user_config_only", networkAllowlist: ["ci.example.invalid"] }, approvalMode: "unrestricted",
-    permissions: { allow: ["Shell(*)", "Write(**)", "Mcp(*:*)"], deny: [] } };
+    permissions: { allow: ["Shell(*)", "Write(src/**)", "Read(~/notes)", "Mcp(*:*)"],
+      deny: [" Read ( ~/.ssh/** ) ", "Write(./internal/**)", "Read(/etc/hosts)"] } };
   writeFileSync(path.join(config, "cli-config.json"), JSON.stringify(ambient));
   const mcp = JSON.stringify({ mcpServers: { fixtureAmbientServer: { command: "synthetic-unused-command" } } });
   writeFileSync(path.join(config, "mcp.json"), mcp);
@@ -154,11 +155,34 @@ else console.log(result);
     assert.equal(host.config.sandbox.mode, "disabled");
     assert.equal(host.config.sandbox.networkAccess, "user_config_only");
     assert.deepEqual(host.config.sandbox.networkAllowlist, ["ci.example.invalid"]);
-    assert.ok(host.config.permissions.deny.includes("Mcp(*:*)"));
+    assert.deepEqual(host.config.permissions.allow, ["Shell(*)", `Write(${repo}/src/**)`, `Read(${home}/notes)`, "Mcp(*:*)"]);
+    assert.deepEqual(host.config.permissions.deny, [`Read(${home}/.ssh/**)`, `Write(${repo}/internal/**)`, "Read(/etc/hosts)", "Mcp(*:*)"]);
     assert.equal(host.seesParentMcp, false);
     assert.equal(host.seesCheckout, false);
     assert.equal(host.canReadCheckout, true);
     for (const key of Object.keys(foreign)) assert.equal(host.env[key], undefined, key);
+  });
+  await t.test("host mode rejects an ambiguous path rule before supplying the assignment", () => {
+    const ambiguous = path.join(directory, "ambiguous-profile");
+    mkdirSync(ambiguous);
+    writeFileSync(path.join(ambiguous, "cli-config.json"), JSON.stringify({ permissions: { deny: ["Read(**/*.key)"] } }));
+    const result = launchWith({ CURSOR_CONFIG_DIR: ambiguous }, "--file-access", "host");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Cannot preserve a relative Cursor host file permission/);
+    assert.doesNotMatch(result.stdout, /Fixture review complete/);
+  });
+  await t.test("a PATH wrapper cannot borrow the selected file login", () => {
+    const wrapper = path.join(directory, "cursor-agent");
+    symlinkSync(stub, wrapper);
+    writeFileSync(path.join(config, "auth.json"), JSON.stringify({ accessToken: "synthetic-saved-grant" }));
+    const xdg = path.join(home, ".config");
+    mkdirSync(path.join(xdg, "cursor"), { recursive: true });
+    writeFileSync(path.join(xdg, "cursor/auth.json"), JSON.stringify({ accessToken: "synthetic-saved-grant" }));
+    const result = launchWith({ JIG_CURSOR_BIN: undefined, CURSOR_API_KEY: "", AGENT_CLI_CREDENTIAL_STORE: "file",
+      XDG_CONFIG_HOME: xdg, PATH: directory + path.delimiter + process.env.PATH });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /authentication required/);
+    assert.doesNotMatch(result.stdout, /Fixture review complete/);
   });
   await t.test("explicit executables resolve against the original repository and PATH", () => {
     for (const override of [path.relative(repo, stub), path.basename(stub)]) {

@@ -65,6 +65,8 @@ if (scenario === "partial") {
   if (manifest) result = withCoverage(result, reviewed, "findings");
 } else if (scenario === "refusal-with-receipts" && existsSync(path.join(directory, "manifest.json"))) {
   result = withCoverage(result, readEvidence(directory).reviewed, "refused");
+} else if (scenario === "uncertain" || scenario === "permanent") {
+  result = JSON.stringify({ error: "Evidence page unavailable", ...(scenario === "uncertain" ? { execution: "uncertain" } : { retryable: false }) });
 } else if (scenario === "unattested") {
   const prompt = readFileSync(path.join(directory, "review-prompt.md"), "utf8");
   const assignment = JSON.parse(prompt.split("\\n").findLast(line => line.startsWith('{"') && line.includes('"resultSchema"')));
@@ -107,14 +109,14 @@ test("panel preserves a supported finding and reports an omitted item on a small
   assert.match(report, /omitted untracked item|small\.bin/i);
 });
 
-for (const scenario of ["refusal", "unattested"]) {
+for (const scenario of ["refusal", "unattested", "permanent", "uncertain"]) {
   test(`strict review ends incomplete when Cursor returns ${scenario} output alongside a valid peer`, async t => {
     const f = fixture(t, scenario);
     temporaryEnvironment(t, "JIG_CURSOR_BIN", f.cursorBin);
     const run = await createWorkingTreeRun({
       cwd: f.repo, contract,
       options: parseArgs(["--review-policy", "strict", "--reviewers", "codex,cursor",
-        "--codex-runtime", "native", "--cursor-model", model, "--max-provider-attempts", "1"]),
+        "--codex-runtime", "native", "--cursor-model", model, "--max-provider-attempts", ["permanent", "uncertain"].includes(scenario) ? "3" : "1"]),
       config: { reviewConcurrency: 1, environmentFrom: { review: ["JIG_CURSOR_BIN"] } },
     });
     t.after(() => rmSync(path.dirname(run.workspaceRoot), { recursive: true, force: true }));
@@ -126,7 +128,15 @@ for (const scenario of ["refusal", "unattested"]) {
     const terminal = await runUntilBoundary(run.directory);
     assert.ok(terminal.attempts.some(attempt => attempt.provider === "cursor"));
     assert.equal(terminal.phase, "REVIEW_INCOMPLETE");
-    assert.match(terminal.outcome.reason, scenario === "unattested" ? /receipts?|coverage/i : /receipts?|coverage|not JSON/i);
+    if (scenario === "permanent" || scenario === "uncertain") {
+      const attempts = terminal.attempts.filter(attempt => attempt.provider === "cursor");
+      assert.equal(attempts.length, 1);
+      assert.equal(attempts[0].error, "Evidence page unavailable");
+      if (scenario === "uncertain") assert.equal(terminal.outcome.code, "EXECUTION_UNCERTAIN");
+      else assert.equal(terminal.providerFailures.cursor.error, "Evidence page unavailable");
+    } else {
+      assert.match(terminal.outcome.reason, scenario === "unattested" ? /receipts?|coverage/i : /receipts?|coverage|not JSON/i);
+    }
     assert.deepEqual(status(terminal).providerCoverage.completed, ["codex"]);
   });
 }

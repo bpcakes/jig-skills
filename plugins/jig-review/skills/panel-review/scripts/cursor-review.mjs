@@ -265,7 +265,7 @@ async function runCursorReview(options, dependencies = {}) {
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
     const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin);
-    if (!cursor) throw new Error("ENOENT: Trusted Cursor executable unavailable.");
+    if (!cursor) throw new Error("ENOENT: Cursor executable unavailable.");
     const session = await prepareCursorSession(evidence.root, promptDirectory, scope.repoRoot, options.fileAccess,
       process.env, cursor.useInstalledLogin, { deadlineAt, signal });
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
@@ -279,7 +279,7 @@ async function runCursorReview(options, dependencies = {}) {
     try {
       const args = buildCursorArgs(options, scope, promptDirectory, promptPath, session.sandboxMode);
       const launch = session.confinement === "restricted"
-        ? restrictedCursorCommand(cursor.executable, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
+        ? restrictedCursorCommand(cursor, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
         : { command: cursor.executable, args };
       await runCommand(
         launch.command, launch.args,

@@ -233,10 +233,12 @@ export function reviewResult(assessment, parseReport) {
   const { body, verdict, coverage, reviewed, total, invalid, missing, context } = assessment;
   if (!body) throw responseError("Reviewer returned coverage without a review report.");
   if (parseReport) {
+    const result = parseReport(body);
+    if (result?.error !== undefined) return result;
     requireCompleteCapture(context);
     if (!context.evidence) throw responseError("Structured review requires a paged evidence manifest.");
     if (coverage !== "reviewer-attested") throw responseError("No review: structured review requires complete valid coverage receipts.");
-    return parseReport(body);
+    return result;
   }
   if (!reviewed) throw responseError(`No review: evidence coverage limited; 0/${total} pages verified.`);
   if (!["clean", "findings"].includes(verdict)) throw responseError("No review: missing completion verdict or reviewer refused the assignment.");

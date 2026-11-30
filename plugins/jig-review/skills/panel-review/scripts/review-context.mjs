@@ -143,10 +143,6 @@ function runCommand(command, args, options = {}) {
     let killTimer = null;
     let hardSettleTimer = null;
     let drainTimer = null;
-    let exitCode = null;
-    let exitSignal = null;
-    let exitSeen = false;
-    let stdoutEnded = false;
 
     const cleanup = () => {
       clearTimeout(timeoutTimer);
@@ -166,11 +162,12 @@ function runCommand(command, args, options = {}) {
         reject(error);
         return;
       }
+      const { exitCode, signalCode } = child;
       if (exitCode !== 0) {
         const detail = tailText(stderr);
         reject(Object.assign(
           new Error(
-            `${command} exited with ${exitCode ?? `signal ${exitSignal}`}${detail ? `: ${detail}` : ""}`,
+            `${command} exited with ${exitCode ?? `signal ${signalCode}`}${detail ? `: ${detail}` : ""}`,
           ),
           // A CLI may report its failure on stdout; callers can read it there.
           { exitCode, stderr: detail, stdout: Buffer.concat(stdout) },
@@ -193,31 +190,22 @@ function runCommand(command, args, options = {}) {
     );
 
     const settlementError = () => terminalError
-      ?? (exitCode === 0 && !stdoutEnded ? incompleteStdoutError() : null);
+      ?? (child.exitCode === 0 && !child.stdout.readableEnded ? incompleteStdoutError() : null);
 
+    // Record the consequence where we decide to kill a running process.
+    // Parsing a settled command's output cannot interrupt a provider turn.
     const terminate = (error) => {
-      if (!terminalError) terminalError = error;
+      if (settled || terminalError) return;
+      if (!child.pid) return finish(error);
+      terminalError = options.providerExecution && child.exitCode === null && child.signalCode === null
+        ? Object.assign(new Error(error.message, { cause: error }), error, { execution: "uncertain" })
+        : error;
       signalProcessTree(child, "SIGTERM");
-      if (!killTimer) {
-        killTimer = setTimeout(() => signalProcessTree(child, "SIGKILL"), killGraceMs);
-      }
-      if (!hardSettleTimer) {
-        hardSettleTimer = setTimeout(() => {
-          signalProcessTree(child, "SIGKILL");
-          closeStdio();
-          finish(terminalError);
-        }, killGraceMs + stdioDrainMs);
-      }
-    };
-
-    // Only interruption of an actual provider process leaves remote execution
-    // uncertain. Git capture, profile setup and credential lookups can time out
-    // independently before this process exists.
-    const interrupt = error => {
-      if (options.providerExecution && child.pid) {
-        error = Object.assign(new Error(error.message, { cause: error }), error, { execution: "uncertain" });
-      }
-      terminate(error);
+      killTimer = setTimeout(() => signalProcessTree(child, "SIGKILL"), killGraceMs);
+      hardSettleTimer = setTimeout(() => {
+        closeStdio();
+        finish(terminalError);
+      }, killGraceMs + stdioDrainMs);
     };
 
     const handleAbort = () => {
@@ -225,11 +213,11 @@ function runCommand(command, args, options = {}) {
       const error = reason instanceof Error
         ? reason
         : commandError(command, "cancelled", { cancelled: true });
-      interrupt(error);
+      terminate(error);
     };
 
     const timeoutTimer = setTimeout(() => {
-      interrupt(commandError(command, `timed out after ${timeoutMs} ms`, { timedOut: true }));
+      terminate(commandError(command, `timed out after ${timeoutMs} ms`, { timedOut: true }));
     }, timeoutMs);
 
     child.stdout.on("data", (chunk) => {
@@ -255,32 +243,19 @@ function runCommand(command, args, options = {}) {
         }
       }
     });
-    child.stdout.on("end", () => {
-      stdoutEnded = true;
-    });
     child.stderr.on("data", (chunk) => {
       stderr = tailBuffer(stderr, chunk);
     });
-    child.on("error", (error) => finish(commandError(command, error.message)));
-    child.on("exit", (code, signal) => {
-      exitSeen = true;
-      exitCode = code;
-      exitSignal = signal;
-      if (!drainTimer) {
-        drainTimer = setTimeout(() => {
-          const error = settlementError();
-          closeStdio();
-          finish(error);
-        }, stdioDrainMs);
-      }
+    child.on("error", (error) => terminate(commandError(command, error.message)));
+    child.once("exit", () => {
+      if (settled) return;
+      drainTimer = setTimeout(() => {
+        const error = settlementError();
+        closeStdio();
+        finish(error);
+      }, stdioDrainMs);
     });
-    child.on("close", (code, signal) => {
-      if (!exitSeen) {
-        exitCode = code;
-        exitSignal = signal;
-      }
-      finish(settlementError());
-    });
+    child.once("close", () => finish(settlementError()));
 
     child.stdin.on("error", (error) => {
       if (error.code !== "EPIPE") terminate(commandError(command, error.message));

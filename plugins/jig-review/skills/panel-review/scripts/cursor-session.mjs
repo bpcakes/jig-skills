@@ -74,7 +74,59 @@ export function assertIndependentWorkspace(directory, repository) {
   }
 }
 
-export async function prepareCursorSession(root, workspace, repository, fileAccess = "restricted", env = process.env, useInstalledLogin = true, runtime = {}) {
+function hostPermissionError(message) {
+  return Object.assign(new Error(message), { retryable: false });
+}
+
+// Cursor evaluates path tokens in the CLI's HOME and workspace. Materialize
+// them while their original roots are still known. A wildcard-led token can
+// also match an absolute path in the CLI matcher, so re-rooting it is ambiguous.
+function hostPermissions(policy = {}, home, repository) {
+  function relocate(rule) {
+    const token = typeof rule === "string" && /^\s*(\w+)\s*\((.*)\)\s*$/.exec(rule);
+    if (!token) throw hostPermissionError("Invalid Cursor host permission rule.");
+    const [, tool, argument] = token;
+    if (["Shell", "WebFetch", "Mcp"].includes(tool)) return rule;
+    if (!["Read", "Write"].includes(tool)) throw hostPermissionError("Unsupported Cursor host permission rule.");
+    const pattern = argument.trim();
+    if (path.isAbsolute(pattern)) return rule;
+    const fromHome = pattern === "~" || pattern.startsWith("~/");
+    const root = fromHome ? home : repository;
+    if (!pattern || /[\\\x00-\x1f]/.test(pattern) || /^[*?\[{!$]/.test(pattern)
+        || (pattern.startsWith("~") && !fromHome) || pattern.split("/").includes("..")
+        || !path.isAbsolute(root) || /[*?\[\]{}()\\\x00-\x1f]/.test(root)) {
+      throw hostPermissionError("Cannot preserve a relative Cursor host file permission in the private workspace. Use an absolute path rule.");
+    }
+    return `${tool}(${path.join(root, fromHome ? pattern.slice(2) : pattern)})`;
+  }
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw hostPermissionError("Invalid Cursor host permissions.");
+  const { allow = [], deny = [] } = policy;
+  if (!Array.isArray(allow) || !Array.isArray(deny)) throw hostPermissionError("Invalid Cursor host permission lists.");
+  return { allow: allow.map(relocate), deny: [...new Set([...deny.map(relocate), "Mcp(*:*)"])] };
+}
+
+function restrictedPermissions(env, repo, source, config) {
+  const credDirs = [".aws", ".ssh", ".config/gcloud", ".kube", ".cursor", ".claude", ".codex", ".config/cursor", ".config/Cursor", "Library/Application Support/Cursor"];
+  const credFiles = [".netrc", ".claude.json"];
+  const sensitivePaths = [...credDirs, ...credFiles].map(location => path.join(env.HOME, location)).concat([
+    env.CLAUDE_CONFIG_DIR, env.CODEX_HOME, env.CURSOR_DATA_DIR, source,
+    ...(env.XDG_CONFIG_HOME ? ["cursor", "Cursor", "gcloud"].map(dir => path.join(env.XDG_CONFIG_HOME, dir)) : [])]).filter(Boolean);
+  for (const location of sensitivePaths) {
+    const sensitive = exists(location) ? realpathSync(location) : path.resolve(location);
+    if (sensitive === repo || repo.startsWith(sensitive + path.sep) || sensitive.startsWith(repo + path.sep)) {
+      throw new Error("Cursor cannot isolate credential files in this checkout. No review was performed.");
+    }
+  }
+  const denied = ["Shell(*)", "Write(**)", "Mcp(*:*)", "Read(**/.env*)", "Read(.env*)", "Read(**/.env*/**)"];
+  for (const file of credFiles) denied.push(`Read(~/${file})`, `Read(${path.join(env.HOME, file)})`);
+  for (const dir of credDirs) denied.push(`Read(~/${dir}/**)`, `Read(${path.join(env.HOME, dir)}/**)`);
+  for (const dir of [...sensitivePaths, config]) {
+    denied.push(`Read(${path.resolve(dir)}/**)`);
+  }
+  return { allow: [], deny: [...new Set(denied)] };
+}
+
+export async function prepareCursorSession(root, workspace, repository, fileAccess = "restricted", env = process.env, useInstalledLogin = false, runtime = {}) {
   assertIndependentWorkspace(workspace, repository);
   if (!["restricted", "host"].includes(fileAccess)) throw new Error("Unsupported Cursor file access.");
   const home = path.join(root, "home"), config = path.join(home, ".cursor"), tmp = path.join(root, "tmp");
@@ -90,28 +142,8 @@ export async function prepareCursorSession(root, workspace, repository, fileAcce
   const mode = host ? policy.approvalMode ?? "allowlist" : "allowlist";
   const sandbox = host ? policy.sandbox?.mode ?? "disabled" : "enabled";
   if (!["enabled", "disabled"].includes(sandbox) || !["allowlist", "unrestricted", "auto-review"].includes(mode)) throw new Error("Invalid Cursor approval or sandbox mode.");
-  const credDirs = [".aws", ".ssh", ".config/gcloud", ".kube", ".cursor", ".claude", ".codex", ".config/cursor", ".config/Cursor", "Library/Application Support/Cursor"];
-  const credFiles = [".netrc", ".claude.json"];
-  const sensitivePaths = [...credDirs, ...credFiles].map(location => path.join(env.HOME, location)).concat([
-    env.CLAUDE_CONFIG_DIR, env.CODEX_HOME, env.CURSOR_DATA_DIR, source,
-    ...(env.XDG_CONFIG_HOME ? ["cursor", "Cursor", "gcloud"].map(dir => path.join(env.XDG_CONFIG_HOME, dir)) : [])]).filter(Boolean);
   const repo = realpathSync(repository);
-  for (const location of sensitivePaths) {
-    const sensitive = exists(location) ? realpathSync(location) : path.resolve(location);
-    if (!host && (sensitive === repo || repo.startsWith(sensitive + path.sep) || sensitive.startsWith(repo + path.sep))) {
-      throw new Error("Cursor cannot isolate credential files in this checkout. No review was performed.");
-    }
-  }
-  const denied = ["Shell(*)", "Write(**)", "Mcp(*:*)", "Read(**/.env*)", "Read(.env*)", "Read(**/.env*/**)"];
-  for (const file of credFiles) denied.push(`Read(~/${file})`, `Read(${path.join(env.HOME, file)})`);
-  for (const dir of credDirs) denied.push(`Read(~/${dir}/**)`, `Read(${path.join(env.HOME, dir)}/**)`);
-  for (const dir of [...sensitivePaths, config]) {
-    denied.push(`Read(${path.resolve(dir)}/**)`);
-  }
-  if (host && [policy.permissions?.allow ?? [], policy.permissions?.deny ?? []].some(list =>
-    !Array.isArray(list) || list.some(rule => typeof rule !== "string"))) throw new Error("Invalid Cursor permission rules.");
-  const permissions = host ? { allow: policy.permissions?.allow ?? [], deny: [...(policy.permissions?.deny ?? []), "Mcp(*:*)"] }
-    : { allow: [], deny: [...new Set(denied)] };
+  const permissions = host ? hostPermissions(policy.permissions, env.HOME, repo) : restrictedPermissions(env, repo, source, config);
   const readBoundary = host ? policy.sandbox?.readBoundary ?? "system" : "workspace";
   if (!["workspace", "system"].includes(readBoundary)) throw new Error("Invalid Cursor read boundary.");
   const sandboxPolicy = { mode: sandbox, readBoundary };

@@ -6,6 +6,9 @@ import { spawnSync } from "node:child_process";
 
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
+import { userInfo } from "node:os";
+
+const unavailablePath = new Set(["ENOENT", "ENOTDIR", "EACCES", "ELOOP", "ENAMETOOLONG"]);
 
 // Resolve against the assignment's cwd and PATH before an adapter detaches.
 export function findExecutable(executable, cwd, environment = process.env) {
@@ -16,28 +19,48 @@ export function findExecutable(executable, cwd, environment = process.env) {
       accessSync(file, constants.X_OK);
       if (statSync(file).isFile()) return file;
     } catch (error) {
-      if (!["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) throw error;
+      if (!unavailablePath.has(error.code)) throw error;
     }
   }
   return null;
 }
 
-// Only an installed Cursor may borrow the native sign-in. Resolve this choice
-// while the assignment's cwd and PATH still apply, including during preflight.
-export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN) {
-  if (override != null) {
-    const executable = findExecutable(override, repository, env);
-    return executable && { executable, useInstalledLogin: false };
+// The account's installed entry point identifies the active release. HOME and
+// PATH may come from a project toolchain, so neither establishes ownership.
+export function installedCursorDirectory(executable, account) {
+  try {
+    account ??= userInfo();
+    const home = realpathSync(account.homedir);
+    const release = path.dirname(executable);
+    if (path.basename(executable) !== "cursor-agent"
+        || path.dirname(release) !== path.join(home, ".local/share/cursor-agent/versions")
+        || realpathSync(path.join(home, ".local/bin/cursor-agent")) !== executable) return null;
+    for (let file = executable; ; file = path.dirname(file)) {
+      const stat = statSync(file);
+      if ((stat.uid !== account.uid && stat.uid !== 0) || (stat.mode & 0o022)) return null;
+      if (file === home) return release;
+    }
+  } catch (error) {
+    if (unavailablePath.has(error.code) || error.code === "ERR_SYSTEM_ERROR") return null;
+    throw error;
   }
-  const dirs = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
-  if (!dirs.length) return null;
-  const installed = findExecutable("cursor-agent", repository, { PATH: dirs.join(path.delimiter) });
-  if (!installed) return null;
-  const executable = realpathSync(installed);
-  const repo = realpathSync(repository);
-  const inCheckout = file => file === repo || file.startsWith(repo + path.sep);
-  if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(installed)))) return null;
-  return { executable, useInstalledLogin: true };
+}
+
+export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN) {
+  const searchPath = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
+  if (override == null && !searchPath.length) return null;
+  const selected = override != null ? findExecutable(override, repository, env)
+    : findExecutable("cursor-agent", repository, { PATH: searchPath.join(path.delimiter) });
+  if (!selected) return null;
+  const executable = realpathSync(selected);
+  if (override == null) {
+    const repo = realpathSync(repository);
+    const inCheckout = file => file === repo || file.startsWith(repo + path.sep);
+    if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected)))) return null;
+  }
+  const distribution = installedCursorDirectory(executable);
+  // Host-mode overrides keep their invocation name (including multicall shims).
+  return { executable: override == null ? executable : selected, distribution, useInstalledLogin: override == null && distribution !== null };
 }
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
@@ -138,7 +161,7 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 
 // Unknown parent variables, including cloud credentials and loader settings,
 // stay out of the provider process. Only its own authentication is passed.
-export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"]);
+export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
 const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
 const providerVariables = {
   claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],

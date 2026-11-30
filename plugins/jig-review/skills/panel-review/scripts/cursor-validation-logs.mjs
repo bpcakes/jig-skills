@@ -23,10 +23,9 @@ export function stageValidationLogs(paths, workspace) {
       }
       const copy = path.join(workspace, `validation-${staged.size + 1}.log`);
       const content = bytes.subarray(0, Math.min(size, limit));
-      writeFileSync(copy, size > limit ? Buffer.concat([content, Buffer.from("\n[Validation log truncated for review]\n")]) : content,
-        { flag: "wx", mode: 0o600 });
+      writeFileSync(copy, content, { flag: "wx", mode: 0o600 });
       remaining -= content.length;
-      staged.set(source, copy);
+      staged.set(source, { path: copy, retainedBytes: content.length, truncated: size > limit });
     } finally { closeSync(fd); }
   }
   return staged;
