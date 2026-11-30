@@ -113,9 +113,11 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} br
   const result = await reviewAssignment(a, { runner: async (options, dependencies) => {
     assert.equal(options.cwd, a.repository); assert.equal(options.expectedFingerprint, a.fingerprint);
     assert.equal(options.effort, "high"); assert.equal(options.fileAccess, "restricted"); assert.equal(options.includeWorkingTree, true);
-    assert.deepEqual(options.excludePaths, ["private"]); assert.ok(dependencies.promptSuffix.includes('"resultSchema"'));
+    assert.deepEqual(options.excludePaths, ["private"]);
+    const prompt = provider === "cursor" ? dependencies.promptForLogs(new Map()) : dependencies.promptSuffix;
+    assert.ok(prompt.includes('"resultSchema"'));
     // Without a recorded receipt, reviewers must still name the checks for every criterion.
-    assert.match(dependencies.promptSuffix, /acceptance entry for each criterion \("value"\)[^\n]*naming the required checks \("unit"\)[^\n]*even when no receipt has been recorded yet\. Example entry: \{"criterionId":"value","status":"uncertain","evidence":"\.\.\.","validationIds":\["unit"\]\}\n$/);
+    assert.match(prompt, /acceptance entry for each criterion \("value"\)[^\n]*naming the required checks \("unit"\)[^\n]*even when no receipt has been recorded yet\. Example entry: \{"criterionId":"value","status":"uncertain","evidence":"\.\.\.","validationIds":\["unit"\]\}\n$/);
     return dependencies.parseReport(JSON.stringify(vote(a)));
   } });
   assert.deepEqual(result, vote(a));
