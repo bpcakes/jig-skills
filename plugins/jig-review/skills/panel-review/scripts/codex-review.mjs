@@ -5,7 +5,7 @@ import { readBrief } from "./review-brief.mjs";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
@@ -357,7 +357,7 @@ async function runCodexReview(options, dependencies = {}) {
   const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
-    if (dependencies.parseReport) evidence.requireComplete(context);
+    if (dependencies.parseReport) requireCompleteCapture(context);
     const prompt = buildReviewPrompt(scope, context, { taskBrief, tooling: "codex", orchestrationChannel: options.orchestrationChannel,
       orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
     const codexBin = dependencies.codexBin ?? process.env.JIG_CODEX_BIN ?? "codex";
@@ -394,6 +394,7 @@ async function runCodexReview(options, dependencies = {}) {
       await runCommand(launch.command, launch.args, {
         cwd: scope.repoRoot,
         input: prompt,
+        providerExecution: true,
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_CODEX_OUTPUT_BYTES,
         overflow: "truncate",
@@ -411,7 +412,7 @@ async function runCodexReview(options, dependencies = {}) {
     } catch (error) {
       throw classifyFailure(error, transcript, started);
     }
-    return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context, { requireReviewedPage: true });
+    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
     evidence.cleanup();
   }

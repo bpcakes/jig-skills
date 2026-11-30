@@ -12,14 +12,14 @@ import {
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
-import { assertIndependentWorkspace, installedCursor, prepareCursorSession } from "./cursor-session.mjs";
+import { assertIndependentWorkspace, prepareCursorSession } from "./cursor-session.mjs";
 
 import { restrictedCursorCommand } from "./cursor-sandbox.mjs";
 import { stageValidationLogs } from "./cursor-validation-logs.mjs";
-import { findExecutable } from "./provider-launch.mjs";
+import { resolveCursorExecutable } from "./provider-launch.mjs";
 import { resolveCursorOptions } from "./review-options.mjs";
 import {
   buildReviewPrompt,
@@ -259,16 +259,15 @@ async function runCursorReview(options, dependencies = {}) {
 
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
-    if (dependencies.parseReport) evidence.requireComplete(context);
+    if (dependencies.parseReport) requireCompleteCapture(context);
     const logs = stageValidationLogs(options.readPaths, promptDirectory);
     const suffix = dependencies.promptForLogs ? dependencies.promptForLogs(logs) : dependencies.promptSuffix;
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    const override = dependencies.cursorBin ?? process.env.JIG_CURSOR_BIN;
-    const cursorBin = override ? findExecutable(override, scope.repoRoot) : installedCursor(scope.repoRoot);
-    if (!cursorBin) throw new Error("ENOENT: Cursor executable unavailable.");
+    const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin);
+    if (!cursor) throw new Error("ENOENT: Trusted Cursor executable unavailable.");
     const session = await prepareCursorSession(evidence.root, promptDirectory, scope.repoRoot, options.fileAccess,
-      process.env, !override, { deadlineAt, signal });
+      process.env, cursor.useInstalledLogin, { deadlineAt, signal });
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const transcript = new CursorTranscript();
     const metaFile = dependencies.metaFile ?? metaDestination(options.metaFile, scope.repoRoot);
@@ -280,13 +279,14 @@ async function runCursorReview(options, dependencies = {}) {
     try {
       const args = buildCursorArgs(options, scope, promptDirectory, promptPath, session.sandboxMode);
       const launch = session.confinement === "restricted"
-        ? restrictedCursorCommand(cursorBin, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
-        : { command: cursorBin, args };
+        ? restrictedCursorCommand(cursor.executable, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
+        : { command: cursor.executable, args };
       await runCommand(
         launch.command, launch.args,
         {
           cwd: promptDirectory,
           env: gitEnvironment(session.environment),
+          providerExecution: true,
           timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
           maxBuffer: 0, overflow: "truncate", onStdout: chunk => transcript.write(chunk),
           signal,
@@ -300,18 +300,17 @@ async function runCursorReview(options, dependencies = {}) {
       );
       session.verifyPolicy();
       const { report } = transcript.finish();
+      const assessment = evidence.assessReport(report, context);
+      metadata.coverage = assessment.coverage;
+      const result = reviewResult(assessment, dependencies.parseReport);
       if (dependencies.parseReport) {
-        const body = evidence.structuredReport(report, context);
-        metadata.coverage = evidence.coverage;
-        const parsed = dependencies.parseReport(body);
-        metadata.status = parsed?.error !== undefined ? "not reviewed" : "reviewed";
-        return parsed;
+        if (result?.error === undefined) metadata.status = "reviewed";
+        return result;
       }
-      const annotated = evidence.annotateReport(report, context, { requireReviewedPage: true });
-      metadata.coverage = evidence.coverage;
-      metadata.status = metadata.coverage === "limited" ? "partial review" : "reviewed";
-      return `${reportHeader()}\nMetadata: ${metaFile}\n\n${annotated}`;
+      metadata.status = assessment.coverage === "limited" ? "partial review" : "reviewed";
+      return `${reportHeader()}\nMetadata: ${metaFile}\n\n${result}`;
     } catch (error) {
+      error.providerError ??= error.exitCode != null ? error.stderr ?? "" : error.message;
       error.message += `\n${reportHeader()}\nMetadata: ${metaFile}`;
       throw error;
     } finally {

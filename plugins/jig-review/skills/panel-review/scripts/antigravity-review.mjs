@@ -12,7 +12,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, findExecutable } from "./provider-launch.mjs";
@@ -424,7 +424,7 @@ async function runAntigravityReview(options, dependencies = {}) {
         manifestPath: path.join(workspace, path.basename(collected.evidence.manifestPath)),
       },
     } : collected;
-    if (dependencies.parseReport) evidence.requireComplete(context);
+    if (dependencies.parseReport) requireCompleteCapture(context);
     let listing = null;
     if (sandbox) {
       // The sandbox keeps $TMPDIR and $XDG_CACHE_HOME writable; both point at
@@ -458,6 +458,7 @@ async function runAntigravityReview(options, dependencies = {}) {
           PWD: workspace,
           ...(sandbox ? { TMPDIR: path.join(workspace, SCRATCH_NAME), XDG_CACHE_HOME: path.join(workspace, SCRATCH_NAME) } : {}),
         }, "antigravity")),
+        providerExecution: true,
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_ANTIGRAVITY_OUTPUT_BYTES,
         signal,
@@ -479,7 +480,7 @@ async function runAntigravityReview(options, dependencies = {}) {
       signal,
     );
     const report = parseAntigravityResult(result.stdout);
-    return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context, { requireReviewedPage: true });
+    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
     removeEvidence(evidence);
   }

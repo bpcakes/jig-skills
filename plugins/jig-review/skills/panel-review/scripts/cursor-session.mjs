@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { runCommand } from "./review-context.mjs";
 import { remainingAdapterTime } from "./adapter-runtime.mjs";
-import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { childEnvironment } from "./provider-launch.mjs";
 
@@ -14,52 +14,48 @@ function readProfile(file) {
   } finally { closeSync(fd); }
 }
 
-export async function cursorAuthentication(env, useInstalledLogin, { deadlineAt, signal, lookup = runCommand, platform = process.platform } = {}) {
+async function keychainGrant(env, { deadlineAt, signal, lookup = runCommand }) {
+  const deadline = Math.min(deadlineAt ?? Infinity, Date.now() + 5000);
+  const services = [["cursor-access-token", "CURSOR_AUTH_TOKEN"], ["cursor-api-key", "CURSOR_API_KEY"]];
+  for (const [service, variable] of services) {
+    try {
+      const result = await lookup("/usr/bin/security", ["find-generic-password", "-a", "cursor-user", "-s", service, "-w"], {
+        timeoutMs: remainingAdapterTime(deadline), signal, killGraceMs: 0, stdioDrainMs: 0, maxBuffer: 32768,
+        env: { HOME: env.HOME, PATH: "/usr/bin:/bin" },
+      });
+      const value = result.stdout.toString("utf8").trim();
+      if (value) return { [variable]: value };
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (error.timedOut) throw Object.assign(new Error("Cursor authentication timed out reading Keychain before launch."),
+        { timedOut: true });
+      if (error.exitCode !== 44) throw new Error("Cursor authentication failed reading Keychain.");
+    }
+  }
+}
+
+function fileGrant(env, platform) {
+  const config = platform === "darwin" ? path.join(env.HOME, ".cursor")
+    : path.join(env.XDG_CONFIG_HOME || path.join(env.HOME, ".config"), "cursor");
+  try {
+    const data = readProfile(path.join(config, "auth.json"));
+    if (data.signedOut) return;
+    if (typeof data.accessToken === "string" && data.accessToken) return { CURSOR_AUTH_TOKEN: data.accessToken };
+    if (typeof data.apiKey === "string" && data.apiKey) return { CURSOR_API_KEY: data.apiKey };
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new Error("Cursor authentication failed reading its credential file.");
+  }
+}
+
+export async function cursorAuthentication(env, useInstalledLogin, { platform = process.platform, ...runtime } = {}) {
   if (env.CURSOR_AUTH_TOKEN) return { CURSOR_AUTH_TOKEN: env.CURSOR_AUTH_TOKEN };
   if (env.CURSOR_API_KEY) return { CURSOR_API_KEY: env.CURSOR_API_KEY };
   const store = env.AGENT_CLI_CREDENTIAL_STORE;
   if (useInstalledLogin && store !== "memory") {
-    if (platform === "darwin" && store !== "file") {
-      let token;
-      try {
-        const remaining = deadlineAt == null ? 5000 : remainingAdapterTime(deadlineAt);
-        const result = await lookup("/usr/bin/security", ["find-generic-password", "-a", "cursor-user",
-          "-s", "cursor-access-token", "-w"], { timeoutMs: Math.min(5000, remaining), signal,
-          killGraceMs: 0, stdioDrainMs: 0, maxBuffer: 32768,
-          env: { HOME: env.HOME, PATH: "/usr/bin:/bin" } });
-        token = result.stdout.toString("utf8").trim();
-      } catch (error) {
-        if (signal?.aborted) throw signal.reason;
-        if (error.timedOut) throw error;
-        // errSecItemNotFound is the only reason to consult the file fallback.
-        if (error.exitCode !== 44) throw new Error("Cannot read Cursor sign-in from Keychain.");
-      }
-      if (token) return { CURSOR_AUTH_TOKEN: token };
-    }
-    const file = platform === "darwin" ? path.join(env.HOME, ".cursor", "auth.json")
-      : path.join(env.XDG_CONFIG_HOME || path.join(env.HOME, ".config"), "cursor", "auth.json");
-    try {
-      const data = readProfile(file);
-      if (!data.signedOut && typeof data.accessToken === "string" && data.accessToken) return { CURSOR_AUTH_TOKEN: data.accessToken };
-      if (!data.signedOut && typeof data.apiKey === "string" && data.apiKey) return { CURSOR_API_KEY: data.apiKey };
-    } catch (error) { if (error.code !== "ENOENT") throw new Error("Cannot read Cursor sign-in from its credential file."); }
+    const grant = platform === "darwin" && store !== "file" ? await keychainGrant(env, runtime) : fileGrant(env, platform);
+    if (grant) return grant;
   }
   throw new Error("Cursor authentication required for private configuration. Supply an explicit Cursor credential or renew the Cursor sign-in.");
-}
-
-// Resolve the standard executable before changing cwd or reading native
-// credentials. A checkout's PATH entry must never receive the installed login.
-export function installedCursor(repository, searchPath = process.env.PATH) {
-  const repo = realpathSync(repository);
-  for (const dir of (searchPath ?? "").split(path.delimiter).filter(path.isAbsolute)) {
-    const file = path.join(dir, "cursor-agent");
-    try { accessSync(file, constants.X_OK); }
-    catch (error) { if (["ENOENT", "ENOTDIR", "EACCES"].includes(error.code)) continue; throw error; }
-    const binary = realpathSync(file);
-    if (binary.startsWith(repo + path.sep)) throw new Error("Refusing a repository-provided Cursor executable.");
-    return binary;
-  }
-  throw new Error("Cannot find installed cursor-agent on PATH.");
 }
 
 function exists(file) {
@@ -92,7 +88,7 @@ export async function prepareCursorSession(root, workspace, repository, fileAcce
   let policy = {};
   if (host) policy = readProfile(path.join(source, "cli-config.json"));
   const mode = host ? policy.approvalMode ?? "allowlist" : "allowlist";
-  const sandbox = host ? policy.sandbox?.mode ?? "enabled" : "enabled";
+  const sandbox = host ? policy.sandbox?.mode ?? "disabled" : "enabled";
   if (!["enabled", "disabled"].includes(sandbox) || !["allowlist", "unrestricted", "auto-review"].includes(mode)) throw new Error("Invalid Cursor approval or sandbox mode.");
   const credDirs = [".aws", ".ssh", ".config/gcloud", ".kube", ".cursor", ".claude", ".codex", ".config/cursor", ".config/Cursor", "Library/Application Support/Cursor"];
   const credFiles = [".netrc", ".claude.json"];

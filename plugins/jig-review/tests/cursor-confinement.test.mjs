@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { cursorAuthentication } from "../skills/panel-review/scripts/cursor-session.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
@@ -189,6 +190,24 @@ test("Cursor borrows only the selected account and bounds native credential look
     { CURSOR_AUTH_TOKEN: "file-account" });
   await assert.rejects(cursorAuthentication({ ...env, AGENT_CLI_CREDENTIAL_STORE: "memory" }, true, { platform: "darwin", lookup: never }),
     /authentication required/);
+  const missingItem = Object.assign(new Error("item missing"), { exitCode: 44 });
+  const services = [];
+  const keychain = async (_command, args) => {
+    const name = args[args.indexOf("-s") + 1];
+    services.push(name);
+    if (name === "cursor-access-token") throw missingItem;
+    return { stdout: Buffer.from("keychain-account") };
+  };
+  assert.deepEqual(await cursorAuthentication(env, true, { platform: "darwin", lookup: keychain }), { CURSOR_API_KEY: "keychain-account" });
+  assert.deepEqual(services, ["cursor-access-token", "cursor-api-key"]);
+  await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", lookup: async () => { throw missingItem; } }), /authentication required/);
+  const lookupTimeout = async () => { throw Object.assign(new Error("lookup timed out"), { timedOut: true }); };
+  await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", lookup: lookupTimeout }), error => {
+    assert.equal(error.timedOut, true);
+    assert.match(error.message, /authentication timed out/);
+    assert.equal(failureResult(error).execution, undefined);
+    return true;
+  });
   const controller = new AbortController();
   const deadlineAt = Date.now() + 250;
   await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", deadlineAt, signal: controller.signal,

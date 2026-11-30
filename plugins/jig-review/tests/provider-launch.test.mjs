@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { commandEnvironment } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
 
 import {
   PARENT_SESSION_VARIABLES,
@@ -91,4 +92,14 @@ test("child environment only exposes the selected provider credentials", () => {
   assert.deepEqual(codex, { PATH: "/usr/bin", CODEX_HOME: "/home/user/.codex-work", OPENAI_API_KEY: "elsewhere" });
   assert.deepEqual(childEnvironment(inherited, {}, "cursor"), { PATH: "/usr/bin", CURSOR_API_KEY: "cursor-key" });
   assert.equal(inherited.CLAUDECODE, "parent", "the inherited object is not mutated");
+});
+
+test("reviewers retain the worker's configured proxy routing through both environment filters", () => {
+  const proxies = { HTTPS_PROXY: "http://tls-route", HTTP_PROXY: "http://plain-route", NO_PROXY: "local.invalid",
+    https_proxy: "http://lower-tls", http_proxy: "http://lower-plain", no_proxy: "other.invalid" };
+  for (const provider of ["claude", "codex", "cursor", "antigravity"]) {
+    const inherited = { ...proxies, UNRELATED: "private" };
+    const worker = commandEnvironment({ role: "review", assignment: { provider }, environmentFrom: Object.keys(inherited) }, inherited);
+    assert.deepEqual(childEnvironment(worker, {}, provider), proxies);
+  }
 });

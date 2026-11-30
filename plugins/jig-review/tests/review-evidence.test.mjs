@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
-import { ReviewEvidence } from "../skills/panel-review/scripts/review-evidence.mjs";
+import { fixtureCursorKey, withCoverage } from "./fixtures/provider-evidence.mjs";
+import { ReviewEvidence, reviewResult } from "../skills/panel-review/scripts/review-evidence.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "../skills/panel-review/scripts/review-context.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { runClaudeReview } from "../skills/panel-review/scripts/claude-review.mjs";
@@ -84,6 +84,48 @@ test("restricted Cursor evidence omits tracked, renamed and untracked .env conte
   assert.match(contents, /ordinary staged change/);
   assert.match(contents, /included public change/);
   assert.doesNotMatch(contents, /fixture-(?:old|previous|staged|modified|untracked)-value/);
+});
+
+test("a verified empty checkout has a receipted scope page for contract review", async t => {
+  const repo = repository(t);
+  git(repo, "commit", "--allow-empty", "-qm", "base");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t, { requireReceipts: true });
+  const context = await collectReviewContext(scope, { evidence });
+  assert.equal(context.incomplete, false);
+  assert.equal(context.evidence.pageCount, 1);
+  const [page] = pages(evidence);
+  assert.match(page.textFragments.join(""), /Git reported no changes/);
+  const report = JSON.stringify({ findings: ["The contract still requires implementation."] });
+  const deliver = reviewed => reviewResult(evidence.assessReport(withCoverage(report, reviewed), context), JSON.parse);
+  assert.throws(() => deliver([]), /complete valid coverage receipts/);
+  assert.deepEqual(deliver([{ id: page.id, receipt: page.receipt }]), JSON.parse(report));
+  const failedCapture = store(t, { requireReceipts: true });
+  const partial = failedCapture.finish(scope, { incomplete: true, limitations: ["Git metadata unavailable"] });
+  assert.equal(partial.evidence.pageCount, 0);
+  assert.equal(JSON.parse(readFileSync(partial.evidence.manifestPath)).captureComplete, false);
+});
+
+test("credential exclusions respect Git path components in quoted, spaced and renamed paths", async t => {
+  const repo = repository(t);
+  mkdirSync(path.join(repo, "docs"));
+  const old = "docs/Using .env files.md", moved = 'docs/Reading .env "files".md';
+  writeFileSync(path.join(repo, old), "documentation body\n");
+  mkdirSync(path.join(repo, "docs/guide b"));
+  writeFileSync(path.join(repo, "docs/guide b/source"), "ambiguous rename body\n");
+  git(repo, "add", "."); git(repo, "commit", "-qm", "base");
+  git(repo, "mv", old, moved);
+  git(repo, "mv", "docs/guide b/source", "docs/guide b/longer name");
+  writeFileSync(path.join(repo, "docs/guide b/Using .env files.md"), "second documentation patch\n");
+  git(repo, "add", ".");
+  writeFileSync(path.join(repo, moved), "updated documentation\n");
+  const evidence = store(t, { requireReceipts: true, omitEnvFiles: true });
+  const context = await collectReviewContext(await resolveScope({ cwd: repo, scope: "working-tree" }), { evidence });
+  assert.deepEqual(context.limitations, []);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /rename from docs\/Using \.env files.md/);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /second documentation patch/);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /rename to docs\/guide b\/longer name/);
+  assert.match(sectionText(evidence, "Working tree unstaged diff"), /updated documentation/);
 });
 
 test("a patch beyond 384 KiB retains deleted and prior code byte-for-byte", async (t) => {
@@ -175,7 +217,7 @@ test("paged untracked capture still refuses evidence beyond its shared budget", 
   const context = await collectReviewContext(scope, { evidence });
   assert.equal(context.incomplete, true);
   assert.ok(evidence.bytes <= 1024);
-  assert.throws(() => evidence.structuredReport('{"complete":true}', context),
+  assert.throws(() => reviewResult(evidence.assessReport('{"complete":true}', context), JSON.parse),
     (error) => error.code === "INCOMPLETE_REVIEW_EVIDENCE");
 });
 
@@ -313,8 +355,8 @@ test("real evidence limits remain partial even with every available page atteste
   const context = await collectReviewContext(scope, { evidence });
   assert.equal(context.incomplete, true);
   assert.match(context.limitations.join(" "), /evidence byte limit/);
-  const receipt = JSON.stringify({ reviewed: pages(evidence).map(({ id, receipt }) => ({ id, receipt })) });
-  const report = evidence.annotateReport(`No findings.\n<review-coverage>${receipt}</review-coverage>`, context);
+  const receipt = JSON.stringify({ verdict: "clean", reviewed: pages(evidence).map(({ id, receipt }) => ({ id, receipt })) });
+  const report = reviewResult(evidence.assessReport(`No findings.\n<review-coverage>${receipt}</review-coverage>`, context));
   assert.match(report, /Evidence coverage: limited/);
   assert.match(report, /Capture limitations/);
 });
@@ -325,11 +367,11 @@ test("missing, forged, and duplicate page receipts cannot imply complete coverag
   evidence.required = true;
   const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
   const [{ id, receipt }] = pages(evidence);
-  assert.match(evidence.annotateReport("No findings.", context), /limited; 0\/1/);
-  for (const reviewed of [[{ id, receipt: "forged" }], [{ id, receipt }, { id, receipt }]]) {
-    assert.match(evidence.annotateReport(`No findings.\n<review-coverage>${JSON.stringify({ reviewed })}</review-coverage>`, context), /Evidence coverage: limited/);
-  }
-  const report = evidence.annotateReport(`No findings.\n<review-coverage>${JSON.stringify({ reviewed: [{ id, receipt }] })}</review-coverage>`, context);
+  const assess = reviewed => evidence.assessReport(withCoverage("No findings.", reviewed), context);
+  assert.equal(evidence.assessReport("No findings.", context).coverage, "none");
+  assert.equal(assess([{ id, receipt: "forged" }]).coverage, "none");
+  assert.equal(assess([{ id, receipt }, { id, receipt }]).coverage, "limited");
+  const report = reviewResult(assess([{ id, receipt }]));
   assert.match(report, /reviewer-attested; 1\/1/);
   assert.doesNotMatch(report, new RegExp(receipt));
 });
@@ -394,7 +436,7 @@ sendReport(${JSON.stringify(provider)}, report, 'fixture-model');
       assert.equal(captured.args.includes("--sandbox"), false);
     } else {
       assert.equal(captured.args[captured.args.indexOf("--mode") + 1], "ask");
-      assert.equal(captured.args[captured.args.indexOf("--sandbox") + 1], "enabled");
+      assert.equal(captured.args[captured.args.indexOf("--sandbox") + 1], "disabled");
     }
     assert.match(report, /Evidence coverage: reviewer-attested/);
     assert.equal(existsSync(captured.dir), false);
@@ -451,13 +493,14 @@ test("structured bridges require valid complete coverage even if the report clai
   const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
   const [{ id, receipt }] = pages(evidence);
   const report = '{"complete":true,"evidence":"Evidence coverage: reviewer-attested;"}';
+  const deliver = (text, capture = context) => reviewResult(evidence.assessReport(text, capture), JSON.parse);
   for (const reviewed of [[], [{ id, receipt: "forged" }], [{ id, receipt }, { id, receipt }]]) {
-    assert.throws(() => evidence.structuredReport(`${report}\n<review-coverage>${JSON.stringify({ reviewed })}</review-coverage>`, context),
+    assert.throws(() => deliver(withCoverage(report, reviewed)),
       error => /complete valid coverage receipts/.test(error.message) && failureResult(error).retryable !== false);
   }
-  const valid = `${report}\n<review-coverage>${JSON.stringify({ reviewed: [{ id, receipt }] })}</review-coverage>`;
-  assert.equal(evidence.structuredReport(valid, context), report);
-  assert.throws(() => evidence.structuredReport(valid, { ...context, incomplete: true }), /Incomplete review evidence/);
+  const valid = withCoverage(report, [{ id, receipt }]);
+  assert.deepEqual(deliver(valid), JSON.parse(report));
+  assert.throws(() => deliver(valid, { ...context, incomplete: true }), /Incomplete review evidence/);
 });
 
 
@@ -476,8 +519,8 @@ test("panel completion follows the explicit verdict independently of how the bod
   evidence.add("patch", "change");
   const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
   const reviewed = pages(evidence).map(({ id, receipt }) => ({ id, receipt }));
-  const report = (body, verdict) => evidence.annotateReport(
-    `${body}\n<review-coverage>${JSON.stringify({ reviewed, verdict })}</review-coverage>`, context, { requireReviewedPage: true });
+  const report = (body, verdict) => reviewResult(evidence.assessReport(
+    `${body}\n<review-coverage>${JSON.stringify({ reviewed, verdict })}</review-coverage>`, context));
   assert.match(report("I have no actionable findings.", "clean"), /reviewer-attested/);
   for (const verdict of ["refused", undefined, "unknown"]) {
     assert.throws(() => report("No findings can be reported because I could not review the patch.", verdict), /No review/);

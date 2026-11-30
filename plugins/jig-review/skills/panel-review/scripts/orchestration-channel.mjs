@@ -11,12 +11,11 @@ export const CHANNEL_SETTINGS = Object.freeze([
   "features.use_legacy_landlock=false",
 ]);
 
-// The verified namespace provides its own gateway and egress proxy for the
-// canonical communication client. Keep these out of ordinary provider runs.
+// The verified namespace provides the fixed communication binding. Proxy
+// routing is already part of the shared provider environment.
 export function channelEnvironment(verified, env = process.env) {
   if (!verified) return {};
-  const names = ["ORCHESTRATION_SOCKET", "ORCHESTRATION_CREDENTIAL_FILE", "ORCHESTRATION_TASK",
-    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"];
+  const names = ["ORCHESTRATION_SOCKET", "ORCHESTRATION_CREDENTIAL_FILE", "ORCHESTRATION_TASK"];
   return Object.fromEntries(names.filter(name => env[name] !== undefined).map(name => [name, env[name]]));
 }
 

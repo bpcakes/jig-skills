@@ -173,7 +173,7 @@ test("bridge marks only recognized permanent errors non-retryable", () => {
     assert.equal(failureResult(Object.assign(new Error("codex exited with 1"), { providerError })).retryable, undefined);
   }
   assert.equal(failureResult(new Error("temporary capacity exceeded")).retryable, undefined);
-  assert.equal(failureResult(Object.assign(new Error("timed out"), { timedOut: true })).execution, "uncertain");
+  assert.equal(failureResult(Object.assign(new Error("setup timed out"), { timedOut: true })).execution, undefined);
 });
 
 test("codex bridge forwards launcher and model controls but not the controller's runtime decision", async () => {
@@ -305,6 +305,25 @@ for (const [provider, executable, launcher] of [
   run = await preflight(fixture(t), {});
   assert.equal(run.phase, "REVIEW", JSON.stringify(run.outcome));
   assert.deepEqual(run.capabilities.map(p => [p.id, p.available]), [[provider, true]]);
+});
+
+test("Cursor preflight rejects checkout and relative PATH entries before allocating an attempt", async t => {
+  const previousPath = process.env.PATH;
+  t.after(() => { process.env.PATH = previousPath; });
+  const systemDirs = previousPath.split(path.delimiter).filter(dir => dir && !existsSync(path.join(dir, "cursor-agent")));
+  for (const relative of [true, false]) {
+    const f = fixture(t);
+    const bin = path.join(f.root, ".git", "bin");
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, "cursor-agent"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    process.env.PATH = [relative ? ".git/bin" : bin, ...systemDirs].join(path.delimiter);
+    let run = await f.start({}, ["--reviewers", "cursor"]);
+    run = await advance(run.directory);
+    run = await advance(run.directory);
+    assert.equal(run.phase, "REVIEW_INCOMPLETE");
+    assert.equal(run.capabilities[0].available, false);
+    assert.equal(run.attempts.length, 0);
+  }
 });
 
 test("the configured codex runtime is resolved once and travels with the capability", async t => {

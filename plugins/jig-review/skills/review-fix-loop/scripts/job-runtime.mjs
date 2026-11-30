@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { json, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
-import { findExecutable } from "../../panel-review/scripts/provider-launch.mjs";
+import { findExecutable, PROXY_VARIABLES } from "../../panel-review/scripts/provider-launch.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
 // The same cwd/PATH rules are used for capability checks and actual spawn.
@@ -102,7 +102,7 @@ export function resultEnvelope(result) {
 const localEnvironment = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
   "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "JAVA_HOME", "GOPATH", "GOENV", "GOCACHE", "GOMODCACHE",
   "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC", "RUSTFLAGS", "NVM_DIR", "VIRTUAL_ENV", "PYENV_ROOT", "UV_CACHE_DIR",
-  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"];
+  ...PROXY_VARIABLES];
 // Every credential or profile variable each provider CLI honors, so an explicitly
 // configured account reaches the worker; the adapters remove the credentials
 // again when a launcher or explicit home selects a different account.

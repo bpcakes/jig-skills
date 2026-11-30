@@ -4,10 +4,52 @@ const PATCH_METADATA = ["index ", "old mode ", "new mode ", "new file mode ", "d
   "similarity index ", "dissimilarity index ", "rename from ", "rename to ", "copy from ", "copy to ", "Binary files "];
 const PREFIX_BYTES = Math.max(...[...HEADERS, ...PATCH_METADATA].map(prefix => prefix.length));
 
+export function credentialPath(name) {
+  return name.split("/").some(component => component.startsWith(".env"));
+}
+
+// Git C-quotes control characters and quotes, but always spells path
+// separators and ".env" literally. Keep other bytes in their display form.
+function unquote(name) {
+  return name.startsWith('"') && name.endsWith('"') ? name.slice(1, -1) : name;
+}
+
+function patchPaths(patch) {
+  const nl = patch.indexOf(10);
+  const header = patch.subarray(0, nl < 0 ? patch.length : nl).toString("utf8");
+  const combined = /^diff --(?:cc|combined) (.+)$/.exec(header);
+  if (combined) return [unquote(combined[1])];
+  if (header.startsWith("Submodule ") && nl === patch.length - 1) {
+    const summary = /^Submodule (.+) (?:[0-9a-f]+\.{2,3}[0-9a-f]+.*|contains (?:untracked|modified) content)$/.exec(header);
+    return summary && [summary[1]];
+  }
+  if (!header.startsWith("diff --git ")) return null;
+  const names = header.slice("diff --git ".length);
+  const fromQuote = names.startsWith('"') ? '"' : "";
+  const toQuote = names.endsWith('"') ? '"' : "";
+  const prefix = fromQuote + "a/";
+  if (!names.startsWith(prefix)) return null;
+  const paths = names.slice(prefix.length, names.length - toQuote.length);
+  const separator = fromQuote + " " + toQuote + "b/";
+  let split = paths.indexOf(separator);
+  if (split < 0) return null;
+  if (split !== paths.lastIndexOf(separator)) {
+    // A literal " b/" can occur inside an unquoted filename. The two sides
+    // have equal length except for the names in Git's rename/copy record.
+    // An inline submodule diff prepends the same directory to both names.
+    const moved = /^(rename|copy) from (.+)\n\1 to (.+)$/m.exec(patch.toString("utf8"));
+    const difference = moved ? unquote(moved[2]).length - unquote(moved[3]).length : 0;
+    split = (paths.length - separator.length + difference) / 2;
+    if (!Number.isInteger(split) || !paths.startsWith(separator, split)) return null;
+  }
+  const from = paths.slice(0, split), to = paths.slice(split + separator.length);
+  return from && to ? [from, to] : null;
+}
+
 // Frame Git's patch stream without buffering entire lines: generated files may
 // contain a single line larger than the evidence budget. Diff content lines
 // carry a context/addition/deletion prefix, so they cannot impersonate headers.
-function captureDiff({ checkTime, accept, omit, strictFraming = false }) {
+function captureDiff({ checkTime, accept, omit, omitEnvFiles = false }) {
   let prefix = Buffer.alloc(0);
   let lineStart = true;
   let chunks = [];
@@ -28,12 +70,22 @@ function captureDiff({ checkTime, accept, omit, strictFraming = false }) {
     else chunks.push(Buffer.from(chunk));
   };
 
+  const emitPatch = () => {
+    const label = JSON.stringify(header.toString("utf8"));
+    if (omitEnvFiles && !recognized) return omit("unrecognized Git patch framing; content omitted");
+    if (!chunks) return omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
+    const patch = Buffer.concat(chunks, bytes);
+    if (omitEnvFiles) {
+      const paths = patchPaths(patch);
+      if (!paths) return omit("unrecognized Git patch header; content omitted");
+      if (paths.some(credentialPath)) return omit(`${label}: credential-file patch excluded`);
+    }
+    accept(patch, label);
+  };
+
   const finishPatch = () => {
     if (!bytes) return;
-    const label = JSON.stringify(header.toString("utf8"));
-    if (strictFraming && !recognized) omit("unrecognized Git patch framing; content omitted");
-    else if (chunks) accept(Buffer.concat(chunks, bytes), label);
-    else omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
+    emitPatch();
     chunks = [];
     bytes = 0;
     header = Buffer.alloc(0);
@@ -42,10 +94,10 @@ function captureDiff({ checkTime, accept, omit, strictFraming = false }) {
 
   const flushPrefix = () => {
     const line = prefix.toString("utf8");
-    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (strictFraming && line.startsWith("Submodule "))) {
+    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (omitEnvFiles && line.startsWith("Submodule "))) {
       finishPatch();
       recognized = true;
-    } else if (strictFraming && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
+    } else if (omitEnvFiles && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
       recognized = false;
     }
     append(prefix);

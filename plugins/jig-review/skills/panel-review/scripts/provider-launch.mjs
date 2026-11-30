@@ -4,7 +4,7 @@
 // capability preflight, so the controller checks the executable that will run.
 import { spawnSync } from "node:child_process";
 
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 
 // Resolve against the assignment's cwd and PATH before an adapter detaches.
@@ -20,6 +20,24 @@ export function findExecutable(executable, cwd, environment = process.env) {
     }
   }
   return null;
+}
+
+// Only an installed Cursor may borrow the native sign-in. Resolve this choice
+// while the assignment's cwd and PATH still apply, including during preflight.
+export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN) {
+  if (override != null) {
+    const executable = findExecutable(override, repository, env);
+    return executable && { executable, useInstalledLogin: false };
+  }
+  const dirs = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
+  if (!dirs.length) return null;
+  const installed = findExecutable("cursor-agent", repository, { PATH: dirs.join(path.delimiter) });
+  if (!installed) return null;
+  const executable = realpathSync(installed);
+  const repo = realpathSync(repository);
+  const inCheckout = file => file === repo || file.startsWith(repo + path.sep);
+  if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(installed)))) return null;
+  return { executable, useInstalledLogin: true };
 }
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
@@ -120,7 +138,8 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 
 // Unknown parent variables, including cloud credentials and loader settings,
 // stay out of the provider process. Only its own authentication is passed.
-const runtimeVariables = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
+export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"]);
+const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
 const providerVariables = {
   claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
   codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL"],

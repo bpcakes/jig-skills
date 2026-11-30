@@ -1,6 +1,8 @@
 import { providerFixtureUrl, fixtureHostProfile } from "./fixtures/cursor-process.mjs";
 import { readBrief, reviewGuidance } from "../skills/panel-review/scripts/review-brief.mjs";
 import assert from "node:assert/strict";
+import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
+import { stageValidationLogs } from "../skills/panel-review/scripts/cursor-validation-logs.mjs";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -71,6 +73,54 @@ async function waitForProcessGone(pid, timeoutMs = 2_000) {
   }
   assert.fail(`process ${pid} was still present after ${timeoutMs} ms`);
 }
+
+test("Cursor preserves verified coverage and classifies failures before attaching metadata", async t => {
+  const repo = makeRepository();
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-cursor-ENOENT-"));
+  t.after(() => { for (const location of [repo, dir]) rmSync(location, { recursive: true, force: true }); });
+  writeFileSync(path.join(repo, "example.js"), "updated\n");
+  const expectedFingerprint = await workingTreeFingerprint(repo);
+  const executable = path.join(dir, "fixture");
+  writeFileSync(executable, `#!${process.execPath}
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
+const model = process.argv[process.argv.indexOf("--model") + 1];
+const { reviewed } = readEvidence(process.cwd());
+if (model === "transient" || model === "auth") {
+  console.log(JSON.stringify({ type: "system", subtype: "init", model: "ENOENT" }));
+  console.error(model === "auth" ? "authentication required" : "service busy");
+  process.exitCode = 1;
+} else {
+  if (reviewed.length < 2) throw new Error("Fixture requires multiple evidence pages");
+  const receipts = model === "partial" ? reviewed.slice(0, 1) : reviewed;
+  sendReport("cursor", withCoverage("{}", receipts, "refused"));
+}
+`, { mode: 0o755 });
+  for (const [model, coverage] of [["refusal", "reviewer-attested"], ["partial", "limited"], ["transient", "none"], ["auth", "none"]]) {
+    const metaFile = path.join(dir, model + ".json");
+    const options = { cwd: repo, scope: "working-tree", expectedFingerprint, model, timeoutMs: 10_000 };
+    const parseReport = model === "partial" ? JSON.parse : undefined;
+    await assert.rejects(runCursorReview(options, { cursorBin: executable, metaFile, parseReport }), error => {
+      assert.match(error.message, /Metadata: .*ENOENT/);
+      assert.equal(failureResult(error).retryable, model === "auth" ? false : undefined);
+      return true;
+    });
+    const metadata = JSON.parse(readFileSync(metaFile));
+    assert.equal(metadata.status, "not reviewed");
+    assert.equal(metadata.coverage, coverage);
+  }
+});
+
+test("exhausted validation log budgets are non-retryable capture failures", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-log-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logs = Array.from({ length: 5 }, (_, i) => {
+    const file = path.join(dir, "source-" + i);
+    writeFileSync(file, i === 4 ? "stderr" : Buffer.alloc(1024 * 1024));
+    return file;
+  });
+  assert.throws(() => stageValidationLogs(logs, dir), error =>
+    error.code === "INCOMPLETE_REVIEW_EVIDENCE" && failureResult(error).retryable === false);
+});
 
 test("Cursor arguments trust only the private evidence workspace", () => {
   const args = buildCursorArgs(
