@@ -8,6 +8,7 @@ import test from "node:test";
 
 import { captureFingerprint, parseArgs as parseFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "../skills/panel-review/scripts/review-context.mjs";
+import { parseArgs as parseAntigravity, runAntigravityReview } from "../skills/panel-review/scripts/antigravity-review.mjs";
 import { parseArgs as parseClaude, runClaudeReview } from "../skills/panel-review/scripts/claude-review.mjs";
 import { parseArgs as parseCursor, runCursorReview } from "../skills/panel-review/scripts/cursor-review.mjs";
 
@@ -43,7 +44,7 @@ function branchAndRepairs(options) {
 }
 
 test("combined branch scope is explicit and branch-only in every CLI", () => {
-  for (const parse of [parseFingerprint, parseClaude, parseCursor]) {
+  for (const parse of [parseFingerprint, parseClaude, parseCursor, parseAntigravity]) {
     const extra = parse === parseFingerprint ? [] : ["--expected-fingerprint", "a".repeat(64)];
     const args = ["--scope", "branch", "--base", "main", ...extra];
     assert.equal(parse(args).includeWorkingTree, false);
@@ -216,8 +217,8 @@ test("combined scope preserves coverage limitations", async (t) => {
   await assert.rejects(captureFingerprint({ ...options, base: "missing-base" }));
 });
 
-test("both adapters transport the combined scope and reject checkout drift", async (t) => {
-  for (const provider of ["claude", "cursor"]) {
+test("the adapters transport the combined scope and reject checkout drift", async (t) => {
+  for (const provider of ["claude", "cursor", "antigravity"]) {
     await t.test(provider, async (subtest) => {
       if (provider === "cursor") fixtureCursorKey(subtest);
       const options = repository(subtest);
@@ -228,7 +229,9 @@ test("both adapters transport the combined scope and reject checkout drift", asy
       const binary = path.join(captureDir, "provider.mjs");
       const promptReader = provider === "claude"
         ? 'let prompt = ""; for await (const chunk of process.stdin) prompt += chunk;'
-        : 'const argv = process.argv.slice(2); const prompt = readFileSync(path.join(argv[argv.indexOf("--add-dir") + 1], "review-prompt.md"), "utf8");';
+        : provider === "antigravity"
+          ? 'const prompt = readFileSync(path.join(process.cwd(), "review-prompt.md"), "utf8");'
+          : 'const argv = process.argv.slice(2); const prompt = readFileSync(path.join(argv[argv.indexOf("--add-dir") + 1], "review-prompt.md"), "utf8");';
       const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
       const script = [
         "#!/usr/bin/env node",
@@ -236,7 +239,7 @@ test("both adapters transport the combined scope and reject checkout drift", asy
         'import path from "node:path";',
         `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};`,
         promptReader,
-        "const evidence = readEvidence(process.argv[process.argv.indexOf('--add-dir') + 1]);",
+        "const evidence = readEvidence(process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd());",
         `writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt, evidence: evidence.text }));`,
         `sendReport(${JSON.stringify(provider)}, withCoverage("Transport complete. No actionable findings.", evidence.reviewed));`,
       ].join("\n");
@@ -244,10 +247,12 @@ test("both adapters transport the combined scope and reject checkout drift", asy
       const fingerprint = await captureFingerprint(options);
       const args = ["--cwd", options.cwd, "--scope", "branch", "--base", fingerprint.baseOid,
         "--include-working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "10000"];
-      const parsed = provider === "claude" ? parseClaude(args) : parseCursor(args);
-      const run = (metaName) => provider === "claude"
-        ? runClaudeReview(parsed, { claudeBin: binary })
-        : runCursorReview({ ...parsed, metaFile: path.join(captureDir, metaName) }, { cursorBin: binary });
+      const parsed = { claude: parseClaude, cursor: parseCursor, antigravity: parseAntigravity }[provider](args);
+      const runner = { claude: runClaudeReview, cursor: runCursorReview, antigravity: runAntigravityReview }[provider];
+      const run = (metaName) => runner(
+        provider === "cursor" ? { ...parsed, metaFile: path.join(captureDir, metaName) } : parsed,
+        { [`${provider}Bin`]: binary },
+      );
       const report = await run("first.json");
       assert.match(report, /^Transport complete/m);
       assert.match(report, /Evidence coverage: reviewer-attested/);

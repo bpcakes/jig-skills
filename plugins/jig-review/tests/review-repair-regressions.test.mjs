@@ -2,7 +2,7 @@ import "./fixtures/no-default-launcher.mjs";
 import assert from "node:assert/strict";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -125,20 +125,21 @@ for (const acceptance of ["satisfied", "uncertain"]) test(`default per-round pre
 function fakeCli(t, f, provider, slow = false) {
   if (provider === "cursor") fixtureCursorKey(t);
   const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
-  const bin = path.join(f.root, ".git/bin"); mkdirSync(bin);
-  const cli = path.join(bin, provider === "claude" ? "claude" : "cursor-agent");
+  const bin = mkdtempSync(path.join(os.tmpdir(), "jig-provider-bin-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const cli = path.join(bin, { claude: "claude", antigravity: "agy" }[provider] ?? "cursor-agent");
   const module = path.join(bin, "fake-cli.mjs");
   writeFileSync(module, `#!${process.execPath}
 import fs from 'node:fs';
 import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};
 let prompt='';
 if(${JSON.stringify(provider)}==='claude'){for await(const chunk of process.stdin)prompt+=chunk;}
-else {prompt=fs.readFileSync(process.argv.at(-1).match(/from (.+)\\. Follow/)[1],'utf8');}
+else {prompt=fs.readFileSync(process.argv.find(argument=>/from .+\\. Follow/.test(argument)).match(/from (.+)\\. Follow/)[1],'utf8');}
 const a=JSON.parse(prompt.split('\\n').findLast(line=>line.startsWith('{')));
 fs.writeFileSync(${JSON.stringify(path.join(f.root, ".git/bridge-input.json"))},JSON.stringify(a));
 ${slow ? "await new Promise(resolve=>setTimeout(resolve,60000));" : ""}
 const report=JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Export assertion and source inspected',validationIds:['unit']}]});
-const evidence = readEvidence(process.argv[process.argv.indexOf('--add-dir') + 1]);
+const evidence = readEvidence(process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd());
 sendReport(${JSON.stringify(provider)}, withCoverage(report, evidence.reviewed));
 `);
   chmodSync(module, 0o755); symlinkSync(module, cli);
@@ -146,7 +147,7 @@ sendReport(${JSON.stringify(provider)}, withCoverage(report, evidence.reviewed))
   t.after(() => { process.env.PATH = prior; });
 }
 
-for (const provider of ["claude", "cursor"]) for (const timeoutMs of [undefined, 20000]) {
+for (const provider of ["claude", "cursor", "antigravity"]) for (const timeoutMs of [undefined, 20000]) {
   test(`${provider} bundled worker preserves budget (${timeoutMs ?? "default"}) over a committed range`, async t => {
     const f = fixture(t); fakeCli(t, f, provider);
     let run = await f.start({ ...(timeoutMs ? { timeoutMs } : {}), reviewConcurrency: 1 }, ["--reviewers", provider]);

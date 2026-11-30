@@ -32,6 +32,10 @@ export function sendReport(provider, report, model = process.argv[process.argv.i
     console.log(JSON.stringify({ type: "result", result: report, is_error: false }));
     return;
   }
+  if (provider === "antigravity") {
+    console.log(JSON.stringify({ status: "SUCCESS", response: report }));
+    return;
+  }
   console.log(JSON.stringify({ type: "system", subtype: "init", model }));
   console.log(JSON.stringify({ type: "result", subtype: "success", result: report, is_error: false }));
 }

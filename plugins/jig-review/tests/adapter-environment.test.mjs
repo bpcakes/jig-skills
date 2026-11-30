@@ -17,7 +17,7 @@ function repository(directory, name) {
   writeFileSync(path.join(root, "value.txt"), `${name}_WORKTREE\n`);
   return root;
 }
-for (const provider of ["claude", "cursor"]) for (const redirect of ["repository", "index", "pathspecs"]) {
+for (const provider of ["claude", "cursor", "antigravity"]) for (const redirect of ["repository", "index", "pathspecs"]) {
   test(`${provider} evidence and provider Git commands ignore inherited ${redirect} redirection`, async t => {
     const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-adapter-env-")));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -30,35 +30,30 @@ for (const provider of ["claude", "cursor"]) for (const redirect of ["repository
     const fake = path.join(directory, "provider.mjs"), capture = path.join(directory, "capture.json");
     const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
     writeFileSync(fake, `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};
-let input = '';
-for await (const chunk of process.stdin) input += chunk;
+process.stdin.resume();
 const args = process.argv.slice(2);
-const directory = args.includes('--add-dir') ? args[args.indexOf('--add-dir') + 1] : null;
-const paged = directory && existsSync(path.join(directory, 'manifest.json'));
-const evidence = paged ? readEvidence(directory) : {
-  text: directory ? readFileSync(path.join(directory, 'review-prompt.md'), 'utf8') : input, reviewed: []
-};
-const git = (...args) => spawnSync('git', args, { encoding: 'utf8' });
+const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : null;
+const directory = args.includes('--add-dir') ? args[args.indexOf('--add-dir') + 1] : process.cwd();
+const evidence = readEvidence(directory);
+const repoArgs = settings ? ['-C', settings.permissions.allow[0].slice('read_file('.length, -1)] : [];
+const git = (...args) => spawnSync('git', [...repoArgs, ...args], { encoding: 'utf8' });
 const root = git('rev-parse', '--show-toplevel');
 writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
   evidence: evidence.text, root: root.status === 0 ? root.stdout.trim() : null,
   staged: git('diff', '--cached').stdout, gitDir: process.env.GIT_DIR,
   index: process.env.GIT_INDEX_FILE, configCount: process.env.GIT_CONFIG_COUNT,
   claudeKey: process.env.ANTHROPIC_API_KEY, cursorKey: process.env.CURSOR_API_KEY,
-  fixtureVariable: process.env.JIG_TEST_CAPTURE, unknownCredential: process.env.FIXTURE_DATABASE_TOKEN
+  googleKey: process.env.GEMINI_API_KEY, fixtureVariable: process.env.JIG_TEST_CAPTURE, unknownCredential: process.env.FIXTURE_DATABASE_TOKEN
 }));
-const result = paged ? withCoverage('No findings.', evidence.reviewed) : 'No findings.';
-if (args.includes('text')) console.log(result);
-else sendReport(${JSON.stringify(provider)}, result);
+sendReport(${JSON.stringify(provider)}, withCoverage('No findings.', evidence.reviewed));
 `);
     chmodSync(fake, 0o755);
     const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
     const result = spawnSync(process.execPath, [cli, "--cwd", requested, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "15000", ...excludePaths.flatMap(p => ["--exclude-path", p])], {
-      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key",
+      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key",
         ...(redirect === "pathspecs" ? { GIT_LITERAL_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" } : { GIT_INDEX_FILE: redirect === "index" ? alternate : path.join(other, ".git/index") }),
         ...(redirect === "repository" ? { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other } : {}),
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.filemode", GIT_CONFIG_VALUE_0: "false" },
@@ -67,16 +62,15 @@ else sendReport(${JSON.stringify(provider)}, result);
     assert.equal(result.status, 0, result.stderr);
     const observed = JSON.parse(readFileSync(capture, "utf8"));
     assert.equal(observed.unknownCredential, undefined, "unrelated database credential reached provider");
-    if (provider === "claude") {
+    if (provider === "cursor") {
+      assert.equal(observed.root, null);
+    } else {
       assert.equal(realpathSync(observed.root), requested);
       assert.match(observed.staged, /REQUESTED_STAGED/);
-      assert.equal(observed.claudeKey, "fixture-claude-key");
-      assert.equal(observed.cursorKey, undefined);
-    } else {
-      assert.equal(observed.root, null);
-      assert.equal(observed.claudeKey, undefined);
-      assert.equal(observed.cursorKey, "fixture-cursor-key");
     }
+    assert.equal(observed.claudeKey, provider === "claude" ? "fixture-claude-key" : undefined);
+    assert.equal(observed.cursorKey, provider === "cursor" ? "fixture-cursor-key" : undefined);
+    assert.equal(observed.googleKey, provider === "antigravity" ? "fixture-gemini-key" : undefined);
     assert.match(observed.evidence, /REQUESTED_WORKTREE/);
     assert.match(observed.evidence, /REQUESTED_STAGED/);
     assert.doesNotMatch(observed.evidence, /UNRELATED_SECRET/);
@@ -97,7 +91,7 @@ test("evidence metadata must match every pinned scope field", () => {
   assert.throws(() => assertScopeMatchesFingerprint(scope, { ...pinned, complete: false, issues: ["unavailable submodule"] }), error => error.code === "CAPTURE_INCOMPLETE" && !error.scopeChanged && /unavailable submodule/.test(error.message));
 });
 
-for (const provider of ["claude", "cursor"]) test(`${provider} rejects an unavailable submodule as incomplete capture, without launching the provider`, async t => {
+for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} rejects an unavailable submodule as incomplete capture, without launching the provider`, async t => {
   const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-partial-adapter-")));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = repository(directory, "requested");
