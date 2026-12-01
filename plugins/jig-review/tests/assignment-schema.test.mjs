@@ -143,3 +143,38 @@ test("repair modes allow explicit regular permissions and reject unsafe or ambig
   }
   assert.throws(() => assertResult(assignment, { ...envelope, edits: [{ ...attribution, delete: true, mode: "0755" }] }), /Malformed repair/);
 });
+
+test("triage schema and assertResult reject local recovery without actionable in-threshold decisions", () => {
+  const assignment = { ...base, role: "triage", minSeverity: "medium", findings: [
+    { id: "f-1", severity: "medium", history: [{ status: "rejected" }] },
+    { id: "f-low", severity: "low", history: [] },
+    { id: "requirement-behavior", required: true, severity: "high", history: [] },
+  ] };
+  const envelope = { assignmentId: base.id, fingerprint: base.fingerprint };
+  const decisions = status => assignment.findings.map(f => ({ id: f.id, status, evidence: "Checked current source and receipts" }));
+  for (const diagnosis of ["productive", "local-repair", "wrong-design"]) {
+    assert.doesNotThrow(() => assertResult(assignment, { ...envelope, decisions: decisions("actionable"),
+      recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: ["f-1", "requirement-behavior"], evidence: "Verified cause", nextAction: "Repair boundary" } }));
+    for (const bad of [
+      { decisions: decisions("fixed"), recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: ["f-1"], evidence: "All fixed", nextAction: "Done" } },
+      { decisions: decisions("rejected"), recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: ["f-1"], evidence: "Rejected", nextAction: "Done" } },
+      { decisions: decisions("blocked"), recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: ["f-1"], evidence: "Blocked", nextAction: "Park" } },
+      { decisions: decisions("actionable"), recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: ["f-low"], evidence: "Below threshold", nextAction: "Defer" } },
+      { decisions: decisions("actionable"), recovery: { diagnosis, strategy: "bind-cleanup-identities", findingIds: [], evidence: "Empty", nextAction: "Repair" } },
+      { decisions: decisions("actionable"), recovery: { diagnosis, findingIds: ["f-1"], evidence: "Missing strategy", nextAction: "Repair" } },
+      { decisions: decisions("actionable"), recovery: { diagnosis, strategy: "Invalid_Strategy!", findingIds: ["f-1"], evidence: "Bad key", nextAction: "Repair" } },
+    ]) {
+      assert.throws(() => assertResult(assignment, { ...envelope, ...bad }), /Malformed triage/);
+    }
+  }
+  assert.throws(() => assertResult(assignment, { ...envelope, decisions: decisions("actionable"),
+    recovery: { diagnosis: "reviewer-noise", findingIds: ["f-1"], evidence: "Noise", nextAction: "Follow up" } }), /Malformed triage/);
+  assert.throws(() => assertResult(assignment, { ...envelope, decisions: decisions("rejected"),
+    recovery: { diagnosis: "reviewer-noise", findingIds: ["requirement-behavior"], evidence: "Noise", nextAction: "Follow up" } }), /Malformed triage/);
+  assert.doesNotThrow(() => assertResult(assignment, { ...envelope, decisions: decisions("rejected"),
+    recovery: { diagnosis: "reviewer-noise", findingIds: ["f-1"], evidence: "Unsupported claim", nextAction: "No repair" } }));
+  assert.throws(() => assertResult(assignment, { ...envelope, decisions: decisions("rejected"),
+    recovery: { diagnosis: "disputed-finding", findingIds: [], evidence: "Empty", nextAction: "Judge" } }), /Malformed triage/);
+  assert.throws(() => assertResult(assignment, { ...envelope, decisions: decisions("rejected"),
+    recovery: { diagnosis: "disputed-finding", findingIds: ["f-low"], evidence: "Never rejected", nextAction: "Judge" } }), /Malformed triage/);
+});

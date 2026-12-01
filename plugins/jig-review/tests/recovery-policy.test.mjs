@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
 import { runUntilBoundary, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
+import { resultFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { reviewAssignment } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { resultSchema } from "../skills/review-fix-loop/scripts/assignment-schema.mjs";
@@ -165,6 +166,8 @@ test("productive repairs can converge on the fourth round without resetting hist
   assert.equal(run.round, 4);
   assert.equal(run.assignmentAttempts.filter(a => a.role === "repair").length, 4);
   assert.equal(run.reports.length, 2);
+  assert.deepEqual(run.recoverySignals ?? [], []);
+  assert.deepEqual(run.recoveries ?? [], []);
 });
 async function continueRecoveredStages(run, diagnosis, failValidation = false) {
   for (let n = 0; n < 80; n++) {
@@ -328,4 +331,150 @@ test("adjudication inherits only its selected provider's credentials and profile
   assert.equal(judge.CODEX_API_KEY, undefined); assert.equal(judge.CODEX_HOME, undefined);
   const triage = commandEnvironment({ role: "triage" }, inherited);
   assert.equal(triage.ANTHROPIC_API_KEY, undefined);
+});
+
+test("clean post-repair review emits no false stall signal and submit rejects local recovery on all-fixed decisions without burning an attempt", async t => {
+  let run = await fixture(t);
+  // Discovery review reports 5 findings plus 1 unproved acceptance requirement (6 total).
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "review");
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+    findings: [1, 2, 3, 4, 5].map(n => ({ key: `finding-${n}`, path: "value.txt", severity: "high", title: `Defect ${n}`, evidence: `Observed defect ${n}` })),
+    acceptance: [{ criterionId: "stages", status: "unsatisfied", evidence: "Stages incomplete", validationIds: ["unit"] }],
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "review");
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+    findings: [], acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Checked baseline", validationIds: ["unit"] }],
+  });
+  // Initial triage marks all 6 findings actionable.
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  assert.equal(run.pending.assignment.findings.length, 6);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    decisions: run.pending.assignment.findings.map(f => ({ id: f.id, status: "actionable", evidence: "Verified against initial source" })),
+  });
+  // Round 1 repair fixes all 6 findings; validation passes; post-repair review comes back completely clean.
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "repair");
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    edits: [{ path: "value.txt", content: "4", reason: "Complete all stages", findingIds: run.pending.assignment.findings.map(f => f.id) }],
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "review");
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+    findings: [], acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "All stages complete and validated", validationIds: ["unit"] }],
+  });
+  // Post-repair triage must NOT receive a false-positive blocking-findings-not-falling signal.
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  const triageId = run.pending.id;
+  assert.deepEqual(run.pending.assignment.recoveryContext.signals, []);
+  assert.deepEqual(run.recoverySignals ?? [], []);
+  // Even if the caller mistakenly includes local recovery alongside all-fixed decisions, submit rejects before freezing.
+  const fixedDecisions = run.pending.assignment.findings.map(f => ({ id: f.id, status: "fixed", evidence: "Verified against repaired source and validation" }));
+  await assert.rejects(submit(run.directory, triageId, {
+    assignmentId: triageId, fingerprint: run.pending.assignment.fingerprint, decisions: fixedDecisions,
+    recovery: { diagnosis: "productive", strategy: "complete-stages-together", findingIds: fixedDecisions.map(d => d.id),
+      evidence: "All previous findings closed", nextAction: "Obtain final terminal review" },
+  }), /local recovery must address actionable in-threshold findings.*omit recovery/i);
+  assert.equal(existsSync(resultFile(run, triageId)), false);
+  // Stripping .recovery resubmits the exact same assignment ID without consuming another triage attempt.
+  await submit(run.directory, triageId, {
+    assignmentId: triageId, fingerprint: run.pending.assignment.fingerprint, decisions: fixedDecisions,
+  });
+  // Balanced review transitions to the second independent terminal review and converges cleanly.
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "review");
+  assert.equal(run.reports.length, 1);
+  assert.equal(run.assignmentAttempts.filter(a => a.role === "triage" && a.round === 1).length, 1);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+    findings: [], acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Second independent terminal review", validationIds: ["unit"] }],
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, decisions: fixedDecisions,
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
+  assert.deepEqual(run.recoverySignals ?? [], []);
+  assert.deepEqual(run.recoveries ?? [], []);
+});
+
+test("post-repair triage keeping findings actionable after a clean review reopens with a stall signal and surfaces stateful retry errors", async t => {
+  let run = await fixture(t);
+  for (let i = 0; i < 2; i++) {
+    run = await runUntilBoundary(run.directory);
+    await submit(run.directory, run.pending.id, {
+      assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+      findings: [{ key: "stage-4", path: "value.txt", severity: "medium", title: "Stage incomplete", evidence: "Stage is below 4" }],
+      acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Checked", validationIds: ["unit"] }],
+    });
+  }
+  run = await runUntilBoundary(run.directory);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    decisions: run.pending.assignment.findings.map(f => ({ id: f.id, status: "actionable", evidence: "Needs stage 4" })),
+  });
+  run = await runUntilBoundary(run.directory);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    edits: [{ path: "value.txt", content: "1", reason: "Partial mitigation", findingIds: run.pending.assignment.findings.map(f => f.id) }],
+  });
+  // Reviewer misses the residual cause and returns a clean report.
+  run = await runUntilBoundary(run.directory);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
+    findings: [], acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Missed residual cause", validationIds: ["unit"] }],
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  assert.deepEqual(run.pending.assignment.recoveryContext.signals, []);
+  // Triage keeps the finding actionable without recovery; controller records the stall signal and reopens triage without an error penalty.
+  const actionableDecisions = run.pending.assignment.findings.map(f => ({ id: f.id, status: "actionable", evidence: "Value is still 1, not 4" }));
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, decisions: actionableDecisions,
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  assert.equal(run.pending.assignment.recoveryContext.signals.length, 1);
+  assert.equal(run.pending.assignment.recoveryContext.signals[0].kind, "blocking-findings-not-falling");
+  assert.equal(run.assignmentAttempts.some(a => a.error), false);
+  assert.equal(status(run).assignments[0].previousError, undefined);
+  // Omitting recovery now fails stateful triage validation and surfaces previousError in status.assignments and assignment.previousAttempt.
+  const failedTriageId = run.pending.id;
+  await submit(run.directory, failedTriageId, {
+    assignmentId: failedTriageId, fingerprint: run.pending.assignment.fingerprint, decisions: actionableDecisions,
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  const snap = status(run);
+  assert.equal(snap.assignments[0].attempt, 2);
+  assert.equal(snap.assignments[0].previousAssignmentId, failedTriageId);
+  assert.match(snap.assignments[0].previousError, /Stalled repair requires an evidence-backed recovery diagnosis/);
+  assert.equal(run.pending.assignment.previousAttempt.assignmentId, failedTriageId);
+  assert.match(run.pending.assignment.previousAttempt.error, /Stalled repair requires an evidence-backed recovery diagnosis/);
+  // Supplying the recovery diagnosis advances to Round 2 repair and converges.
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, decisions: actionableDecisions,
+    recovery: { diagnosis: "local-repair", strategy: "complete-final-stage", findingIds: actionableDecisions.map(d => d.id),
+      evidence: "First repair stopped at 1 instead of 4", nextAction: "Write stage 4 directly" },
+  });
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "repair");
+  assert.equal(run.round, 2);
+  await submit(run.directory, run.pending.id, {
+    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    edits: [{ path: "value.txt", content: "4", reason: "Complete stage 4", findingIds: run.pending.assignment.findings.map(f => f.id) }],
+  });
+  run = await drive(run);
+  assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
+  assert.equal(run.round, 2);
 });

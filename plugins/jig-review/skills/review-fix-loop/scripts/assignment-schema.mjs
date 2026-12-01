@@ -21,9 +21,20 @@ export function resultSchema(assignment) {
         validationIds: array(choice(assignment.contract.requiredValidation.filter(c => !c.optional).map(c => c.id)), { minItems: 1, uniqueItems: true }) }),
       { minItems: assignment.contract.acceptanceCriteria.length, maxItems: assignment.contract.acceptanceCriteria.length }) });
   } else if (assignment.role === "triage") {
-    const recovery = object({ diagnosis: choice(Object.keys(RECOVERY_ROUTES)), evidence: text, nextAction: text,
-      findingIds: array(choice(assignment.findings.map(f => f.id)), { uniqueItems: true }), strategy: text },
-    ["diagnosis", "evidence", "nextAction", "findingIds"]);
+    const findingId = choice(assignment.findings.map(f => f.id));
+    const localDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => ["repair", "reimplement"].includes(RECOVERY_ROUTES[k]));
+    const adjudicateDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => RECOVERY_ROUTES[k] === "adjudicate");
+    const otherDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => !["repair", "reimplement", "adjudicate"].includes(RECOVERY_ROUTES[k]));
+    const recovery = { oneOf: [
+      object({ diagnosis: choice(localDiagnoses), evidence: text, nextAction: text,
+        findingIds: array(findingId, { minItems: 1, uniqueItems: true }), strategy: text }),
+      object({ diagnosis: choice(adjudicateDiagnoses), evidence: text, nextAction: text,
+        findingIds: array(findingId, { minItems: 1, uniqueItems: true }), strategy: text },
+      ["diagnosis", "evidence", "nextAction", "findingIds"]),
+      object({ diagnosis: choice(otherDiagnoses), evidence: text, nextAction: text,
+        findingIds: array(findingId, { uniqueItems: true }), strategy: text },
+      ["diagnosis", "evidence", "nextAction", "findingIds"]),
+    ] };
     success = { oneOf: [object({ ...envelope,
       ...(assignment.validationAssessment ? { validationImpact: array(object({
         assignmentId: choice(assignment.validationAssessment.checks.map(c => c.assignmentId)),
@@ -85,6 +96,27 @@ export function assertResult(assignment, result) {
   if (result.commitMessage !== undefined) normalizeCommitMessage(result.commitMessage);
   for (const [field, key] of [["acceptance", "criterionId"], ["decisions", "id"], ["validationImpact", "assignmentId"], ["verdicts", "findingId"]]) {
     if (result[field] && new Set(result[field].map(item => item[key])).size !== result[field].length) throw new Error(`Malformed ${assignment.role} result: duplicate ${key}.`);
+  }
+  if (assignment.role === "triage" && result.recovery) {
+    const route = RECOVERY_ROUTES[result.recovery.diagnosis];
+    const inThreshold = f => Boolean(f?.required) || !assignment.minSeverity || !f?.severity
+      || SEVERITY_RANK[f.severity] <= SEVERITY_RANK[assignment.minSeverity];
+    const findings = result.recovery.findingIds.map(id => assignment.findings.find(f => f.id === id));
+    if (["repair", "reimplement"].includes(route)) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(result.recovery.strategy.trim().toLowerCase())) {
+        throw new Error("Malformed triage result: local recovery requires a stable strategy key (lowercase words joined by hyphens).");
+      }
+      if (!findings.length || findings.some(f => !result.decisions.some(d => d.id === f.id && d.status === "actionable") || !inThreshold(f))) {
+        throw new Error("Malformed triage result: local recovery must address actionable in-threshold findings in decisions; omit recovery when dispositions resolve all findings.");
+      }
+    }
+    if (route === "follow-up" && findings.some(f => f.required || assignment.minSeverity && f.severity && inThreshold(f)
+        && !result.decisions.some(d => d.id === f.id && d.status === "rejected" && !f.required))) {
+      throw new Error("Malformed triage result: reviewer noise cannot defer in-threshold defects or required acceptance/validation.");
+    }
+    if (route === "adjudicate" && findings.some(f => f.required || Array.isArray(f.history) && !f.history.some(item => item.status === "rejected"))) {
+      throw new Error("Malformed triage result: adjudication requires disputed, previously rejected code findings; it cannot waive required gates.");
+    }
   }
   return result;
 }
