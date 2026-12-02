@@ -695,7 +695,9 @@ test("Antigravity prompt and file listing are removed at SIGTERM, before the pro
     "--cwd", repo,
     "--scope", "working-tree",
     "--expected-fingerprint", await workingTreeFingerprint(repo),
-    "--timeout-ms", "5000",
+    // Well past the wait below, so the adapter's own deadline never stops the
+    // provider before the test has signalled it.
+    "--timeout-ms", "60000",
   ], {
     env: {
       ...process.env,
@@ -710,8 +712,10 @@ test("Antigravity prompt and file listing are removed at SIGTERM, before the pro
     if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
   });
 
-  // The file exists before its content does, so wait for the content.
-  const deadlineAt = Date.now() + 3_000;
+  // The file exists before its content does, so wait for the content. The loop
+  // ends as soon as it is there; the budget only bounds a run that would never
+  // get there, with room for a loaded host.
+  const deadlineAt = Date.now() + 20_000;
   let captured = "";
   while (!captured) {
     if (Date.now() >= deadlineAt) throw new Error("fake Antigravity did not start");
