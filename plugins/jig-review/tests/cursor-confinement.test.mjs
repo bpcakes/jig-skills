@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
-import { cursorAuthentication } from "../skills/panel-review/scripts/cursor-session.mjs";
+import { assertIndependentWorkspace, cursorAuthentication, resolveCursorPolicy } from "../skills/panel-review/scripts/cursor-session.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
 const cli = fileURLToPath(new URL("../skills/panel-review/scripts/cursor-review.mjs", import.meta.url));
@@ -161,6 +161,42 @@ else console.log(result);
     assert.equal(host.seesCheckout, false);
     assert.equal(host.canReadCheckout, true);
     for (const key of Object.keys(foreign)) assert.equal(host.env[key], undefined, key);
+  });
+  await t.test("host read denies follow tracked and untracked sources into patch pages", async () => {
+    const profile = path.join(directory, "read-policy");
+    mkdirSync(profile);
+    writeFileSync(path.join(profile, "cli-config.json"), JSON.stringify({permissions: { deny: ["Read(.env)", "Read(keys/**)"] }}));
+    writeFileSync(path.join(repo, ".env"), "staged-synthetic-value\n");
+    git("add", ".env");
+    writeFileSync(path.join(repo, ".env"), "unstaged-synthetic-value\n");
+    mkdirSync(path.join(repo, "keys"));
+    writeFileSync(path.join(repo, "keys", "example"), "untracked-synthetic-value\n");
+    const snapshot = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+    const guarded = spawnSync(process.execPath, [cli, "--cwd", repo, "--scope", "working-tree", "--model", "fixture",
+      "--expected-fingerprint", snapshot.fingerprint, "--file-access", "host"], { encoding: "utf8",
+      env: { PATH: process.env.PATH, TMPDIR: directory, HOME: home, CURSOR_CONFIG_DIR: profile, CURSOR_API_KEY: "fixture", JIG_CURSOR_BIN: stub } });
+    assert.equal(guarded.status, 0, guarded.stderr);
+    assert.match(guarded.stdout, /review this change/);
+    assert.match(guarded.stdout, /coverage: limited/);
+    assert.doesNotMatch(guarded.stdout, /(?:staged|untracked)-synthetic-value/);
+    git("rm", "-qf", ".env");
+    rmSync(path.join(repo, "keys"), { recursive: true });
+    const matchesStableFailure = error => failureResult(error).retryable === false && /host read deny/.test(error.message);
+    assert.throws(() => resolveCursorPolicy(directory, repo, {fileAccess: "host", inputs: [path.join(repo,".env")]},
+      { HOME: home, CURSOR_CONFIG_DIR: profile }), matchesStableFailure);
+  });
+  await t.test("overlapping credential roots and workspace configuration fail before launch with a stable outcome", () => {
+    const alias = path.join(directory, "alias");
+    symlinkSync(repo, alias);
+    assert.throws(() => resolveCursorPolicy(directory, repo, {}, { HOME: home, CODEX_HOME: path.join(alias, "missing", "accounts") }),
+      error => failureResult(error).retryable === false && /credential files/.test(error.message));
+    assert.throws(() => resolveCursorPolicy(directory, repo, { inputs: [path.join(home, ".ssh", "fixture.log")] }, { HOME: home }),
+      error => failureResult(error).retryable === false && /Cannot stage/.test(error.message));
+    assert.throws(() => assertIndependentWorkspace(repo, repo), error => failureResult(error).retryable === false);
+    const tmp = path.join(directory, "configured-tmp");
+    mkdirSync(path.join(tmp, ".cursor"), { recursive: true });
+    writeFileSync(path.join(tmp, ".cursor", "hooks.json"), "{}");
+    assert.throws(() => assertIndependentWorkspace(tmp, repo), error => failureResult(error).retryable === false);
   });
   await t.test("host mode rejects an ambiguous path rule before supplying the assignment", () => {
     const ambiguous = path.join(directory, "ambiguous-profile");

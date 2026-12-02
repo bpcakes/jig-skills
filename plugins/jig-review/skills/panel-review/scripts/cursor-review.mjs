@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
-import { assertIndependentWorkspace, prepareCursorSession } from "./cursor-session.mjs";
+import { assertIndependentWorkspace, prepareCursorSession, resolveCursorPolicy } from "./cursor-session.mjs";
 
 import { restrictedCursorCommand } from "./cursor-sandbox.mjs";
 import { stageValidationLogs } from "./cursor-validation-logs.mjs";
@@ -241,7 +241,6 @@ async function runCursorReview(options, dependencies = {}) {
     expectedFingerprint: options.expectedFingerprint.toLowerCase(),
   };
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const deadlineAt = Date.now() + options.timeoutMs;
   const signal = dependencies.signal ?? null;
   const initialFingerprint = await verifyScopeFingerprint(
@@ -258,28 +257,34 @@ async function runCursorReview(options, dependencies = {}) {
   const promptPath = path.join(promptDirectory, "review-prompt.md");
 
   try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
+    assertIndependentWorkspace(promptDirectory, options.sourceRepository ?? scope.repoRoot);
+    const { settings, protectedFile } = resolveCursorPolicy(evidence.root, scope.repoRoot, {
+      fileAccess: options.fileAccess, sourceRepository: options.sourceRepository,
+      inputs: [...(options.readPaths ?? []), ...(options.taskBrief ? [options.taskBrief] : [])],
+    });
+    const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
+    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, protectedFile, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
     const logs = stageValidationLogs(options.readPaths, promptDirectory);
     const suffix = dependencies.promptForLogs ? dependencies.promptForLogs(logs) : dependencies.promptSuffix;
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin);
+    const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin, options.sourceRepository);
     if (!cursor) throw new Error("ENOENT: Cursor executable unavailable.");
-    const session = await prepareCursorSession(evidence.root, promptDirectory, scope.repoRoot, options.fileAccess,
-      process.env, cursor.useInstalledLogin, { deadlineAt, signal });
+    const session = await prepareCursorSession(evidence.root, settings, cursor, { deadlineAt, signal });
+    const restricted = options.fileAccess !== "host";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const transcript = new CursorTranscript();
     const metaFile = dependencies.metaFile ?? metaDestination(options.metaFile, scope.repoRoot);
     const metaFd = openSync(metaFile, "wx", 0o600);
     const metadata = { provider: "Cursor", requestedModel: options.model ?? resolveCursorOptions(options, "--").model,
-      approvalMode: session.approvalMode, sandboxMode: session.sandboxMode, confinement: session.confinement,
-      policySource: session.confinement === "restricted" ? "OS filesystem sandbox and private CLI profile" : "borrowed CLI profile", status: "not reviewed", coverage: "none" };
+      approvalMode: settings.approvalMode, sandboxMode: settings.sandbox.mode, confinement: restricted ? "restricted" : "unconfined",
+      policySource: restricted ? "OS filesystem sandbox and private CLI profile" : "borrowed CLI profile", status: "not reviewed", coverage: "none" };
     const reportHeader = () => `Cursor reviewer: ${metadata.confinement} | model: ${transcript.model ?? "unreported"} | approval: ${metadata.approvalMode} | sandbox: ${metadata.sandboxMode}`;
     try {
-      const args = buildCursorArgs(options, scope, promptDirectory, promptPath, session.sandboxMode);
-      const launch = session.confinement === "restricted"
-        ? restrictedCursorCommand(cursor, args, { root: evidence.root, repository: scope.repoRoot, callerHome: process.env.HOME })
+      const args = buildCursorArgs(options, scope, promptDirectory, promptPath, settings.sandbox.mode);
+      const launch = restricted
+        ? restrictedCursorCommand(cursor, args, { root: evidence.root, repository: scope.repoRoot, sourceRepository: options.sourceRepository, callerHome: process.env.HOME })
         : { command: cursor.executable, args };
       await runCommand(
         launch.command, launch.args,
@@ -292,16 +297,14 @@ async function runCursorReview(options, dependencies = {}) {
           signal,
         },
       );
-      await verifyScopeFingerprint(
-        options,
-        initialFingerprint.fingerprint,
-        deadlineAt,
-        signal,
-      );
-      session.verifyPolicy();
-      const { report } = transcript.finish();
-      const assessment = evidence.assessReport(report, context);
-      metadata.coverage = assessment.coverage;
+      let assessment;
+      try {
+        assessment = evidence.assessReport(transcript.finish().report, context);
+        metadata.coverage = assessment.coverage;
+      } finally {
+        await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
+        session.verifyPolicy();
+      }
       const result = reviewResult(assessment, dependencies.parseReport);
       if (dependencies.parseReport) {
         if (result?.error === undefined) metadata.status = "reviewed";

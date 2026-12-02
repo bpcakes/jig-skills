@@ -681,6 +681,7 @@ function completeIssue(run) {
   const timeoutMs = run.config.timeoutMs ?? (bundledReview ? DEFAULT_REVIEW_WORKER_TIMEOUT_MS : 300000);
   const assignment = { id, role, fingerprint: run.fingerprint.fingerprint, scope: { ...run.fingerprint, repoRoot: overlay },
     repository: overlay, contract: contractOf(run), ...extra, timeoutMs, fixMode: run.options.fixMode, commitMode: run.options.commitMode };
+  if (bundledReview && ["cursor", "codex"].includes(extra.provider)) assignment.sourceRepository = run.root;
   if (run.options.commitMode === "per-round" && run.fingerprint.checkoutClean) {
     const base = run.initialFingerprint.mergeBaseOid;
     assignment.commitRange = { base, tip: run.fingerprint.headOid, range: `${base}..${run.fingerprint.headOid}` };

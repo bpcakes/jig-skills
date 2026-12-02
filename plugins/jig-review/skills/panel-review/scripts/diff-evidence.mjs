@@ -49,7 +49,8 @@ function patchPaths(patch) {
 // Frame Git's patch stream without buffering entire lines: generated files may
 // contain a single line larger than the evidence budget. Diff content lines
 // carry a context/addition/deletion prefix, so they cannot impersonate headers.
-function captureDiff({ checkTime, accept, omit, omitEnvFiles = false }) {
+function captureDiff({ checkTime, accept, omit, omitEnvFiles = false, protectedFile }) {
+  const filterPaths = omitEnvFiles || Boolean(protectedFile);
   let prefix = Buffer.alloc(0);
   let lineStart = true;
   let chunks = [];
@@ -72,13 +73,18 @@ function captureDiff({ checkTime, accept, omit, omitEnvFiles = false }) {
 
   const emitPatch = () => {
     const label = JSON.stringify(header.toString("utf8"));
-    if (omitEnvFiles && !recognized) return omit("unrecognized Git patch framing; content omitted");
+    if (filterPaths && !recognized) return omit("unrecognized Git patch framing; content omitted");
     if (!chunks) return omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
     const patch = Buffer.concat(chunks, bytes);
-    if (omitEnvFiles) {
+    if (filterPaths) {
       const paths = patchPaths(patch);
       if (!paths) return omit("unrecognized Git patch header; content omitted");
-      if (paths.some(credentialPath)) return omit(`${label}: credential-file patch excluded`);
+      // Git C-escapes some names. An ambiguous spelling cannot authorize a
+      // host-protected patch. Include both sides of renames and copies.
+      if (protectedFile && paths.some(name => /[\\\ufffd]/.test(name) || protectedFile(name))) {
+        return omit("file patch omitted under Cursor host read policy");
+      }
+      if (omitEnvFiles && paths.some(credentialPath)) return omit(`${label}: credential-file patch excluded`);
     }
     accept(patch, label);
   };
@@ -94,10 +100,10 @@ function captureDiff({ checkTime, accept, omit, omitEnvFiles = false }) {
 
   const flushPrefix = () => {
     const line = prefix.toString("utf8");
-    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (omitEnvFiles && line.startsWith("Submodule "))) {
+    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (filterPaths && line.startsWith("Submodule "))) {
       finishPatch();
       recognized = true;
-    } else if (omitEnvFiles && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
+    } else if (filterPaths && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
       recognized = false;
     }
     append(prefix);

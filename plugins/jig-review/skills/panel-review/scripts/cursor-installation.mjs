@@ -1,0 +1,63 @@
+import { realpathSync } from "node:fs";
+import { lstat, opendir } from "node:fs/promises";
+import { userInfo } from "node:os";
+import path from "node:path";
+import { runCommand } from "./review-context.mjs";
+import { registeredCursorDirectory } from "./provider-launch.mjs";
+import { remainingAdapterTime } from "./adapter-runtime.mjs";
+
+// macOS ACLs can grant writes independently of POSIX permission bits. Paths
+// are already lstat-checked, and ls prints escaped names under the C locale.
+async function permitsOnlyOwnerWrites(paths, { signal, deadlineAt }) {
+  if (process.platform !== "darwin") return true;
+  const result = await runCommand("/bin/ls", ["-dlebn", ...paths], {
+    env: { LC_ALL: "C" }, signal, timeoutMs: Math.min(1000, remainingAdapterTime(deadlineAt)),
+    killGraceMs: 0, stdioDrainMs: 0, maxBuffer: 1024 * 1024,
+  });
+  return !/^\s*\d+: .*\ballow\b/m.test(result.stdout.toString("utf8"));
+}
+
+async function privatelyInstalled(release, account, runtime) {
+  const home = realpathSync(account.homedir);
+  const bin = path.join(home, ".local/bin");
+  const privatelyOwned = stat => (stat.uid === account.uid || stat.uid === 0) && !(stat.mode & 0o022);
+  const paths = [bin];
+  for (let dir = release; ; dir = path.dirname(dir)) {
+    paths.push(dir);
+    if (dir === home) break;
+  }
+  for (const dir of paths) {
+    const stat = await lstat(dir);
+    if (!stat.isDirectory() || !privatelyOwned(stat)) return false;
+  }
+
+  // Validate each directory before descending. The launcher, runtime, JS,
+  // and dynamically loaded modules must all live in this protected tree.
+  const directories = [release];
+  while (directories.length) {
+    const dir = directories.pop();
+    for await (const entry of await opendir(dir)) {
+      runtime.signal?.throwIfAborted();
+      remainingAdapterTime(runtime.deadlineAt);
+      const file = path.join(dir, entry.name);
+      const stat = await lstat(file);
+      if (!privatelyOwned(stat)) return false;
+      if (stat.isDirectory()) directories.push(file);
+      else if (!stat.isFile()) return false;
+      paths.push(file);
+      if (paths.length >= 128 && !await permitsOnlyOwnerWrites(paths.splice(0), runtime)) return false;
+    }
+  }
+  return !paths.length || await permitsOnlyOwnerWrites(paths, runtime);
+}
+
+export async function canBorrowCursorLogin(executable, runtime, account) {
+  try {
+    account ??= userInfo();
+    const release = registeredCursorDirectory(executable, account);
+    return release !== null && await privatelyInstalled(release, account, runtime);
+  } catch (error) {
+    if (runtime.signal?.aborted || error.timedOut) throw error;
+    return false;
+  }
+}

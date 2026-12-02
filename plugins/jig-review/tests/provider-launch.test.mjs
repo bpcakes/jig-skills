@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { canBorrowCursorLogin } from "../skills/panel-review/scripts/cursor-installation.mjs";
 import { commandEnvironment } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
 
 import {
   PARENT_SESSION_VARIABLES,
   childEnvironment,
   findExecutable,
-  installedCursorDirectory,
   resolveCursorExecutable,
   launchExecutable,
   normalizeLauncher,
@@ -30,7 +31,7 @@ test("executable resolution skips unusable candidates and continues on PATH", t 
   assert.equal(findExecutable("review", dir, { PATH: bad.join(path.delimiter) }), null);
 });
 
-test("saved Cursor grants belong only to the active release in the OS account's installation", t => {
+test("saved Cursor grants belong only to the active release in the OS account's installation", async t => {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-installed-cursor-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const account = { uid: process.getuid(), homedir: home };
@@ -39,14 +40,31 @@ test("saved Cursor grants belong only to the active release in the OS account's 
   for (const dir of [bin, repo, active]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const binary = path.join(active, "cursor-agent");
   writeFileSync(binary, "", { mode: 0o700 });
-  assert.equal(installedCursorDirectory(binary, account), null, "unregistered release");
+  const trusted = () => canBorrowCursorLogin(binary, { deadlineAt: Date.now() + 5000 }, account);
+  assert.equal(await trusted(), false, "unregistered release");
   symlinkSync(binary, path.join(bin, "cursor-agent"));
-  assert.equal(installedCursorDirectory(binary, account), active);
+  assert.equal(await trusted(), true);
   const cursor = resolveCursorExecutable(repo, { HOME: home, PATH: bin });
-  assert.equal(cursor.useInstalledLogin, false, "overriding HOME cannot designate an account installation");
+  assert.equal(cursor.installedLoginCandidate, false, "overriding HOME cannot designate an account installation");
   assert.equal(cursor.distribution, null);
+  const modules = path.join(active, "modules");
+  mkdirSync(modules);
+  const module = path.join(modules, "runtime.js");
+  writeFileSync(module, "fixture", { mode: 0o600 });
+  assert.equal(await trusted(), true);
+  if (process.platform === "darwin") {
+    execFileSync("/bin/chmod", ["+a", "everyone allow write", module]);
+    assert.equal(await trusted(), false, "writable ACL");
+    execFileSync("/bin/chmod", ["-N", module]);
+  }
+  chmodSync(module, 0o666);
+  assert.equal(await trusted(), false, "writable transitive module");
+  chmodSync(module, 0o600);
+  symlinkSync(module, path.join(active, "index.js"));
+  assert.equal(await trusted(), false, "linked payload");
+  rmSync(path.join(active, "index.js"));
   chmodSync(active, 0o777);
-  assert.equal(installedCursorDirectory(binary, account), null, "shared writable release");
+  assert.equal(await trusted(), false, "shared writable release");
 });
 
 test("launcher values normalize to none, auto, or a Jig home", () => {

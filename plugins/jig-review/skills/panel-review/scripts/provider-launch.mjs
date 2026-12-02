@@ -25,42 +25,34 @@ export function findExecutable(executable, cwd, environment = process.env) {
   return null;
 }
 
-// The account's installed entry point identifies the active release. HOME and
-// PATH may come from a project toolchain, so neither establishes ownership.
-export function installedCursorDirectory(executable, account) {
+// HOME and PATH can come from the reviewed project. The registered entry in
+// the OS account identifies the release and its runtime directory.
+export function registeredCursorDirectory(executable, account) {
   try {
-    account ??= userInfo();
-    const home = realpathSync(account.homedir);
+    const home = realpathSync((account ?? userInfo()).homedir);
     const release = path.dirname(executable);
-    if (path.basename(executable) !== "cursor-agent"
-        || path.dirname(release) !== path.join(home, ".local/share/cursor-agent/versions")
-        || realpathSync(path.join(home, ".local/bin/cursor-agent")) !== executable) return null;
-    for (let file = executable; ; file = path.dirname(file)) {
-      const stat = statSync(file);
-      if ((stat.uid !== account.uid && stat.uid !== 0) || (stat.mode & 0o022)) return null;
-      if (file === home) return release;
-    }
-  } catch (error) {
-    if (unavailablePath.has(error.code) || error.code === "ERR_SYSTEM_ERROR") return null;
-    throw error;
-  }
+    if (path.basename(executable) === "cursor-agent"
+        && path.dirname(release) === path.join(home, ".local/share/cursor-agent/versions")
+        && realpathSync(path.join(home, ".local/bin/cursor-agent")) === executable) return release;
+  } catch { /* An unknown installation can still use an explicit credential. */ }
+  return null;
 }
 
-export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN) {
+export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN, sourceRepository = repository) {
   const searchPath = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
   if (override == null && !searchPath.length) return null;
-  const selected = override != null ? findExecutable(override, repository, env)
+  const selected = override != null ? findExecutable(override, sourceRepository, env)
     : findExecutable("cursor-agent", repository, { PATH: searchPath.join(path.delimiter) });
   if (!selected) return null;
   const executable = realpathSync(selected);
   if (override == null) {
-    const repo = realpathSync(repository);
-    const inCheckout = file => file === repo || file.startsWith(repo + path.sep);
+    const roots = [sourceRepository, repository].map(file => realpathSync(file));
+    const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
     if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected)))) return null;
   }
-  const distribution = installedCursorDirectory(executable);
+  const distribution = registeredCursorDirectory(executable);
   // Host-mode overrides keep their invocation name (including multicall shims).
-  return { executable: override == null ? executable : selected, distribution, useInstalledLogin: override == null && distribution !== null };
+  return { executable: override == null ? executable : selected, distribution, installedLoginCandidate: override == null && distribution !== null };
 }
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);

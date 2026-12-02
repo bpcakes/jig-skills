@@ -275,7 +275,7 @@ Start with an authenticated Codex or Claude Code installation. Marketplace insta
 | Panel review and review-fix loop | Node.js ≥ 22, in Codex or Claude Code. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
 | Review-fix controller | Git ≥ 2.42; Linux `flock` or macOS Python 3. Uses the existing project's validation environment; isolated validation is opt-in. |
 | Claude pass in panel review | Installed, authenticated [Claude Code](https://claude.ai/code) CLI |
-| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
+| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed Codex CLI with `auth.json` in the selected home or, for a direct launch, the selected model provider’s `env_key` credential |
 | Account selection per launch (`--claude-launcher`, `--codex-launcher`) | [Jig](https://github.com/bpcakes/jig-sh) `jig` CLI from a release that includes `launch --auto` (newer than 0.8.0) |
 | Cursor pass in panel review | Installed, authenticated [Cursor Agent](https://cursor.com/) CLI |
 | Antigravity pass in panel review | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`). The optional sandboxed shell needs unprivileged user namespaces on Linux. |

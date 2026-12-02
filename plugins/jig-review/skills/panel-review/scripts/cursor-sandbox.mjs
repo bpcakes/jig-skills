@@ -7,17 +7,17 @@ function within(file, directory) {
   return file === directory || file.startsWith(directory + path.sep);
 }
 
-export function restrictedCursorCommand({ executable, distribution }, args, { root, repository, callerHome }) {
+export function restrictedCursorCommand({ executable, distribution }, args, { root, repository, sourceRepository = repository, callerHome }) {
   const binary = distribution ? path.join(distribution, "cursor-agent") : realpathSync(executable);
   const execPath = realpathSync(process.execPath);
-  const repo = realpathSync(repository);
+  const repositories = [repository, sourceRepository].map(file => realpathSync(file));
   const home = realpathSync(callerHome);
   const mac = process.platform === "darwin";
   const runtimeDirs = mac
     ? ["/System/Library", "/usr/lib", "/usr/bin", "/bin", "/usr/share/icu", "/Library/Apple/System/Library"]
     : ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share/zoneinfo", "/usr/share/ca-certificates", "/etc/ssl/certs"];
   const directories = [...runtimeDirs.filter(existsSync), ...(distribution ? [distribution] : [])];
-  if (directories.some(dir => within(repo, dir) || within(home, dir) || within(dir, repo))) {
+  if (directories.some(dir => within(home, dir) || repositories.some(repo => within(repo, dir) || within(dir, repo)))) {
     throw new Error("Cursor isolation incomplete: checkout or home overlaps a runtime directory.");
   }
   const libraries = process.report.getReport().sharedObjects.filter(file =>

@@ -65,12 +65,14 @@ function assignmentWithStagedLogs(assignment, logs) {
   return copy;
 }
 
-export async function reviewAssignment(assignment, dependencies = {}) {
+export async function reviewAssignment(request, dependencies = {}) {
+  const { sourceRepository, ...assignment } = request ?? {};
   if (!["review", "adjudicate"].includes(assignment?.role) || !Object.hasOwn(RUNNERS, assignment.provider)) throw new Error("Bridge requires a Claude, Codex, Cursor, or Antigravity review or adjudication assignment.");
   const scope = assignment.scope;
   // runtime is the controller's native-versus-CLI decision, not an adapter option.
   const { runtime, ...providerOptions } = assignment.providerOptions ?? {};
-  const options = { ...providerOptions, readPaths: validationLogs(assignment), cwd: assignment.repository, scope: scope.scope,
+  const options = { ...providerOptions, readPaths: validationLogs(assignment), cwd: assignment.repository,
+    sourceRepository: sourceRepository ?? assignment.repository, scope: scope.scope,
     base: scope.baseOid, includeWorkingTree: scope.includeWorkingTree === true,
     excludePaths: scope.explicitExcludePaths ?? scope.excludePaths ?? [], expectedFingerprint: assignment.fingerprint,
     timeoutMs: reviewAdapterTimeout(assignment.timeoutMs) };

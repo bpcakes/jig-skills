@@ -1,4 +1,4 @@
-import { fixtureHostProfile } from "./fixtures/cursor-process.mjs";
+import { fixtureHostProfile, providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -91,7 +91,8 @@ test("a verified empty checkout has a receipted scope page for contract review",
   git(repo, "commit", "--allow-empty", "-qm", "base");
   const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
   const evidence = store(t, { requireReceipts: true });
-  const context = await collectReviewContext(scope, { evidence });
+  const fingerprint = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  const context = await collectReviewContext(scope, { evidence, fingerprint });
   assert.equal(context.incomplete, false);
   assert.equal(context.evidence.pageCount, 1);
   const [page] = pages(evidence);
@@ -100,10 +101,34 @@ test("a verified empty checkout has a receipted scope page for contract review",
   const deliver = reviewed => reviewResult(evidence.assessReport(withCoverage(report, reviewed), context), JSON.parse);
   assert.throws(() => deliver([]), /complete valid coverage receipts/);
   assert.deepEqual(deliver([{ id: page.id, receipt: page.receipt }]), JSON.parse(report));
+  for (const unverified of [{ hasChanges: true }, undefined]) {
+    const empty = store(t, { requireReceipts: true }).finish(scope, { incomplete: false, limitations: [] }, unverified);
+    assert.equal(empty.incomplete, true);
+    assert.equal(empty.evidence.pageCount, 0);
+  }
   const failedCapture = store(t, { requireReceipts: true });
   const partial = failedCapture.finish(scope, { incomplete: true, limitations: ["Git metadata unavailable"] });
   assert.equal(partial.evidence.pageCount, 0);
   assert.equal(JSON.parse(readFileSync(partial.evidence.manifestPath)).captureComplete, false);
+});
+
+test("a submodule HEAD transition with an identical tree keeps both commit IDs as receipted evidence", async t => {
+  const parent = repository(t), child = repository(t);
+  git(child, "commit", "--allow-empty", "-qm", "base");
+  git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "module");
+  git(parent, "commit", "-qam", "register module");
+  const worktree = path.join(parent, "module");
+  const before = git(worktree, "rev-parse", "HEAD").toString().trim();
+  git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "move head");
+  const after = git(worktree, "rev-parse", "HEAD").toString().trim();
+  const options = { cwd: parent, scope: "working-tree" };
+  const fingerprint = await captureFingerprint(options);
+  assert.equal(fingerprint.hasChanges, true);
+  const evidence = store(t, { requireReceipts: true });
+  const result = await collectReviewContext(await resolveScope(options), { evidence, fingerprint });
+  assert.equal(result.incomplete, false);
+  assert.equal(sectionText(evidence, "Submodule module gitlink"), before + ".." + after);
+  assert.equal(sectionText(evidence, "Verified empty scope"), "");
 });
 
 test("credential exclusions respect Git path components in quoted, spaced and renamed paths", async t => {
@@ -453,11 +478,12 @@ sendReport(${JSON.stringify(provider)}, report, 'fixture-model');
       const fake = path.join(helperDir, "provider.mjs");
       writeFileSync(fake, `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs';
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 const args = process.argv.slice(2);
 writeFileSync(${JSON.stringify(captured)}, args.includes('--add-dir') ? args[args.indexOf('--add-dir') + 1] : process.cwd());
 process.stdin.resume();
 ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutation"
-    ? `writeFileSync(${JSON.stringify(path.join(repo, "mutation.txt"))}, 'changed'); process.stdout.write(${JSON.stringify(REPORT_FORMATS[provider]("stale report"))});`
+    ? `writeFileSync(${JSON.stringify(path.join(repo, "mutation.txt"))}, 'changed'); ${provider === "cursor" ? 'sendReport("cursor", withCoverage("stale report", readEvidence(process.cwd()).reviewed));' : `process.stdout.write(${JSON.stringify(REPORT_FORMATS[provider]("stale report"))});`}`
     : "setInterval(() => {}, 1000);"}
 `);
       chmodSync(fake, 0o755);
@@ -466,7 +492,7 @@ ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutatio
       const options = { ...(provider === "cursor" ? { fileAccess: "host" } : {}), cwd: repo, scope: "working-tree", model: "opus", effort: "high",
         expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
       const dependencies = {
-        [`${provider}Bin`]: fake, signal: controller.signal,
+        [`${provider}Bin`]: fake, signal: controller.signal, metaFile: path.join(helperDir, "cursor-meta.json"),
         // Long enough for the provider to start and record its directory on a busy machine.
         ...(failure === "deadline" ? { providerTimeout: () => 1_000 } : {}),
       };
@@ -482,6 +508,11 @@ ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutatio
         : failure === "cancellation" ? error.cancelled === true
           : failure === "scope mutation" ? error.scopeChanged === true : error.exitCode === 1);
       clearInterval(timer);
+      if (provider === "cursor" && failure === "scope mutation") {
+        const metadata = JSON.parse(readFileSync(dependencies.metaFile, "utf8"));
+        assert.equal(metadata.coverage, "reviewer-attested");
+        assert.equal(metadata.status, "not reviewed");
+      }
       assert.equal(existsSync(readFileSync(captured, "utf8")), false);
     });
   }

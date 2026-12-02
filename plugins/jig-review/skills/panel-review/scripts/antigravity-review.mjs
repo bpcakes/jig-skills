@@ -416,7 +416,7 @@ async function runAntigravityReview(options, dependencies = {}) {
       gitCommonDirectory,
       readPaths,
     });
-    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
+    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
     const context = collected.evidence ? {
       ...collected,
       evidence: {

@@ -454,7 +454,8 @@ async function boundedDiff(cwd, args, options = {}) {
   args = ["diff", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
     "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ", ...args.slice(1)];
   if (options.evidence) {
-    const stream = options.evidence.startDiff(options.evidenceTitle);
+    const protectedFile = options.protectedFile && (name => options.protectedFile(safeRepositoryPath(cwd, name)));
+    const stream = options.evidence.startDiff(options.evidenceTitle, protectedFile);
     try {
       const result = await runGit(cwd, args, {
         ...options, maxBuffer: MAX_DIFF_BYTES, overflow: "truncate",
@@ -587,6 +588,10 @@ async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) 
       continue;
     }
     const absolutePath = safeRepositoryPath(repoRoot, relativePath);
+    if (options.protectedFile?.(absolutePath)) {
+      omissions.push({ path: displayPath, reason: "host-read-denied" });
+      continue;
+    }
     let stat;
     try {
       stat = lstatSync(absolutePath);
@@ -866,6 +871,10 @@ async function collectSubmoduleContexts(
     }
     const submoduleOptions = { ...options, excludePaths: subtree.excludePaths };
     const submoduleRoot = safeRepositoryPath(repoRoot, relativePath);
+    if (options.protectedFile?.(submoduleRoot)) {
+      context.markIncomplete(`Cursor host read deny overlaps submodule ${displayPath}`);
+      continue;
+    }
     let stat;
     try {
       stat = lstatSync(submoduleRoot);
@@ -916,6 +925,7 @@ async function collectSubmoduleContexts(
         "HEAD^{commit}",
       ], { deadlineAt: options.deadlineAt, signal: options.signal });
       if (actualOid !== expectedOid) {
+        context.addEvidence(`Submodule ${displayPath} gitlink`, `${expectedOid}..${actualOid}`);
         const commitDiff = await boundedDiff(submoduleRoot, [
           "diff",
           "--no-ext-diff",
@@ -924,10 +934,7 @@ async function collectSubmoduleContexts(
           `${expectedOid}..${actualOid}`,
           ...gitPathspec(subtree.excludePaths),
         ], { ...submoduleOptions, evidenceTitle: `Submodule ${displayPath} commit change ${expectedOid}..${actualOid}` });
-        context.addEvidence(`Submodule ${displayPath} commit change`, [
-          `${expectedOid}..${actualOid}`,
-          commitDiff.text,
-        ].filter(Boolean).join("\n"), Boolean(options.evidence));
+        context.addEvidence(`Submodule ${displayPath} commit change`, commitDiff.text, Boolean(options.evidence));
         if (commitDiff.truncated) {
           context.markIncomplete(`submodule ${displayPath} commit diff omitted`);
         }
@@ -1130,7 +1137,7 @@ async function collectReviewContext(scope, options = {}) {
     );
   }
   const result = context.toResult();
-  return options.evidence ? options.evidence.finish(scope, result) : result;
+  return options.evidence ? options.evidence.finish(scope, result, options.fingerprint) : result;
 }
 
 function buildReviewPrompt(scope, reviewContext, options = {}) {

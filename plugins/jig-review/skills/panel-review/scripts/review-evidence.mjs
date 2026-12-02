@@ -122,14 +122,14 @@ class ReviewEvidence {
     }
   }
 
-  startDiff(section) {
+  startDiff(section, protectedFile) {
     const stream = this.start(section);
     const omit = (reason) => {
       this.required = true;
       this.limitations.add(`${section}: ${reason}`);
     };
     const diff = captureDiff({
-      omitEnvFiles: this.omitEnvFiles,
+      omitEnvFiles: this.omitEnvFiles, protectedFile,
       checkTime: () => this.checkTime(),
       omit,
       accept: (patch, label) => {
@@ -165,11 +165,15 @@ class ReviewEvidence {
     };
   }
 
-  finish(scope, context) {
+  finish(scope, context, fingerprint) {
     if (!this.required) return context;
     this.checkTime();
     if (!this.receipts.size && !context.incomplete && !context.limitations.length && !this.limitations.size) {
-      this.add("Verified empty scope", `Git reported no changes in the selected scope: ${scope.label}.\n`);
+      if (fingerprint?.hasChanges === false) {
+        this.add("Verified empty scope", `Git reported no changes in the selected scope: ${scope.label}.\n`);
+      } else {
+        this.limitations.add("No evidence pages captured and the pinned scope was not verified empty.");
+      }
     }
     const limitations = [...new Set([...context.limitations, ...this.limitations])];
     const incomplete = Boolean(context.incomplete || limitations.length);

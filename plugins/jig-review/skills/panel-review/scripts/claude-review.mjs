@@ -252,7 +252,7 @@ async function runClaudeReview(options, dependencies = {}) {
   options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
   const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
   try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
+    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
     const prompt = buildReviewPrompt(scope, context, { taskBrief, orchestrationChannel: options.orchestrationChannel,
       orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");

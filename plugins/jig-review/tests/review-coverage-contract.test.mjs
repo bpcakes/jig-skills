@@ -109,15 +109,21 @@ test("panel preserves a supported finding and reports an omitted item on a small
   assert.match(report, /omitted untracked item|small\.bin/i);
 });
 
-for (const scenario of ["refusal", "unattested", "permanent", "uncertain"]) {
+for (const scenario of ["refusal", "unattested", "permanent", "uncertain", "credential overlap"]) {
   test(`strict review ends incomplete when Cursor returns ${scenario} output alongside a valid peer`, async t => {
     const f = fixture(t, scenario);
     temporaryEnvironment(t, "JIG_CURSOR_BIN", f.cursorBin);
+    if (scenario === "credential overlap") {
+      const account = path.join(f.repo, "local-account");
+      mkdirSync(account);
+      writeFileSync(path.join(account, "auth.json"), '{"token":"synthetic"}');
+      temporaryEnvironment(t, "CODEX_HOME", account);
+    }
     const run = await createWorkingTreeRun({
       cwd: f.repo, contract,
       options: parseArgs(["--review-policy", "strict", "--reviewers", "codex,cursor",
-        "--codex-runtime", "native", "--cursor-model", model, "--max-provider-attempts", ["permanent", "uncertain"].includes(scenario) ? "3" : "1"]),
-      config: { reviewConcurrency: 1, environmentFrom: { review: ["JIG_CURSOR_BIN"] } },
+        "--codex-runtime", "native", "--cursor-model", model, "--max-provider-attempts", ["permanent", "uncertain", "credential overlap"].includes(scenario) ? "3" : "1"]),
+      config: { validationMode: scenario === "credential overlap" ? "isolated" : "checkout", reviewConcurrency: 1, environmentFrom: { review: ["JIG_CURSOR_BIN"] } },
     });
     t.after(() => rmSync(path.dirname(run.workspaceRoot), { recursive: true, force: true }));
     const peer = (await runUntilBoundary(run.directory)).pending.assignment;
@@ -134,6 +140,9 @@ for (const scenario of ["refusal", "unattested", "permanent", "uncertain"]) {
       assert.equal(attempts[0].error, "Evidence page unavailable");
       if (scenario === "uncertain") assert.equal(terminal.outcome.code, "EXECUTION_UNCERTAIN");
       else assert.equal(terminal.providerFailures.cursor.error, "Evidence page unavailable");
+    } else if (scenario === "credential overlap") {
+      assert.equal(terminal.attempts.filter(attempt => attempt.provider === "cursor").length, 1);
+      assert.match(terminal.providerFailures.cursor.error, /cannot isolate credential files/);
     } else {
       assert.match(terminal.outcome.reason, scenario === "unattested" ? /receipts?|coverage/i : /receipts?|coverage|not JSON/i);
     }
