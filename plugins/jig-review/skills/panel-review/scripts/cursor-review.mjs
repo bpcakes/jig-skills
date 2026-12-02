@@ -12,6 +12,7 @@ import { ReviewEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment } from "./provider-launch.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 
 import { resolveCursorOptions } from "./review-options.mjs";
 import {
@@ -167,6 +168,7 @@ async function runCursorReview(options, dependencies = {}) {
   const evidence = new ReviewEvidence({ deadlineAt, signal });
   const promptDirectory = evidence.directory;
   const promptPath = path.join(promptDirectory, "review-prompt.md");
+  let transcript = null;
 
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
@@ -175,6 +177,9 @@ async function runCursorReview(options, dependencies = {}) {
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
     const cursorBin = dependencies.cursorBin ?? process.env.JIG_CURSOR_BIN ?? "cursor-agent";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
+    // Text output carries only the final report, so that is all this record
+    // holds: it does not show which files or commands the reviewer used.
+    transcript = openTranscript(options.transcriptPath, { provider: "cursor", kind: "final-output" });
     const result = await runCommand(
       cursorBin,
       buildCursorArgs(options, scope, promptDirectory, promptPath),
@@ -183,6 +188,7 @@ async function runCursorReview(options, dependencies = {}) {
         env: gitEnvironment(childEnvironment(process.env)),
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_CURSOR_OUTPUT_BYTES,
+        onStdout: (chunk) => transcript?.write(chunk),
         signal,
       },
     );
@@ -195,6 +201,7 @@ async function runCursorReview(options, dependencies = {}) {
     const report = parseCursorResult(result.stdout);
     return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
   } finally {
+    transcript?.close();
     evidence.cleanup();
   }
 }

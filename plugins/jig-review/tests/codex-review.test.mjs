@@ -718,3 +718,29 @@ test("an oversized final event cannot turn transcript into a startup diagnostic"
   assert.equal(classifyFailure(Object.assign(new Error("codex exited with 1: quota exceeded"), { stderr: "quota exceeded" }), tail, true).providerError, "");
   assert.equal(classifyFailure(Object.assign(new Error("codex exited with 1: quota exceeded"), { stderr: "quota exceeded" }), tail).providerError, "quota exceeded");
 });
+
+test("with a transcript the adapter keeps Codex's whole event stream, on success and on failure", async (t) => {
+  const f = await adapterFixture(t);
+  const transcriptPath = path.join(f.scratch, "transcript.jsonl"), metaPath = path.join(f.scratch, "transcript.meta.json");
+  const events = [
+    { type: "thread.started", thread_id: "t1" },
+    { type: "item.completed", item: { type: "command_execution", command: "rg value", aggregated_output: "example.js:2:  return 3;\n", exit_code: 0 } },
+    { type: "turn.completed" },
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n";
+  await runCodexReview({ ...f.parse(), transcriptPath }, { codexBin: fakeProvider(f.scratch, "recorded-codex.mjs", { stdout: events }) });
+  assert.equal(readFileSync(transcriptPath, "utf8"), events, "every command and its output is on record");
+  assert.deepEqual(JSON.parse(readFileSync(metaPath, "utf8")),
+    { provider: "codex", kind: "event-stream", bytes: events.length, retainedBytes: events.length, truncated: false });
+  assert.equal(f.captured().env.JIG_REVIEW_TRANSCRIPT, undefined);
+
+  const failing = events + JSON.stringify({ type: "error", message: "stream disconnected" }) + "\n";
+  await assert.rejects(runCodexReview({ ...f.parse(), transcriptPath },
+    { codexBin: fakeProvider(f.scratch, "failing-codex.mjs", { exitCode: 1, stdout: failing }) }), /stream disconnected/);
+  assert.equal(readFileSync(transcriptPath, "utf8"), failing);
+  assert.equal(JSON.parse(readFileSync(metaPath, "utf8")).retainedBytes, failing.length);
+
+  // The standalone adapter, given no location, writes nothing.
+  rmSync(transcriptPath); rmSync(metaPath);
+  await runCodexReview(f.parse(), { codexBin: fakeProvider(f.scratch, "plain-codex.mjs", { stdout: events }) });
+  assert.equal(existsSync(transcriptPath), false);
+});

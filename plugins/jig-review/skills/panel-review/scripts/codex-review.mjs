@@ -11,6 +11,7 @@ import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { CODEX_CLI_EFFORTS } from "./review-options.mjs";
 import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 import {
   ambientSkills,
   instructionsLoaded,
@@ -355,6 +356,7 @@ async function runCodexReview(options, dependencies = {}) {
   assertScopeMatchesFingerprint(scope, initialFingerprint);
   options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
   const evidence = new ReviewEvidence({ deadlineAt, signal });
+  let record = null;
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
     if (dependencies.parseReport) evidence.requireComplete(context);
@@ -389,6 +391,9 @@ async function runCodexReview(options, dependencies = {}) {
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     let transcript = Buffer.alloc(0);
     let started = false;
+    // --json already puts every command Codex runs, with its output, on stdout;
+    // the durable record keeps that stream, not only the tail used on failure.
+    record = openTranscript(options.transcriptPath, { provider: "codex", kind: "event-stream" });
     try {
       await runCommand(launch.command, launch.args, {
         cwd: scope.repoRoot,
@@ -396,7 +401,11 @@ async function runCodexReview(options, dependencies = {}) {
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_CODEX_OUTPUT_BYTES,
         overflow: "truncate",
-        onStdout: (chunk) => { if (chunk.length) started = true; transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES); },
+        onStdout: (chunk) => {
+          if (chunk.length) started = true;
+          transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
+          record?.write(chunk);
+        },
         signal,
         env: gitEnvironment(environment),
       });
@@ -412,6 +421,7 @@ async function runCodexReview(options, dependencies = {}) {
     }
     return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
   } finally {
+    record?.close();
     evidence.cleanup();
   }
 }

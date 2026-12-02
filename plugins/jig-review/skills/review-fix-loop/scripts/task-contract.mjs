@@ -3,6 +3,7 @@ import { validateEvidenceOutputs } from "./evidence-outputs.mjs";
 import { normalizeCommitMessage } from "./commit-messages.mjs";
 import path from "node:path";
 import { safePath, git, repositoryRoot, readRegularFile, unsupported } from "./repository.mjs";
+import { dictionary, hash } from "./run-store.mjs";
 
 export function nonempty(value) { return typeof value === "string" && value.trim().length > 0; }
 export function command(value) {
@@ -31,6 +32,11 @@ export function validateContract(contract) {
         if (item.cwd && item.cwd !== ".") safePath(item.cwd);
         if (item.optional !== undefined && typeof item.optional !== "boolean") throw new Error("optional must be boolean.");
         if (item.timeoutMs !== undefined) timeout(item.timeoutMs);
+        if (item.inputs !== undefined) {
+          if (name === "prerequisites") throw new Error("Prerequisites cannot declare inputs; they are not reused.");
+          if (!Array.isArray(item.inputs) || !item.inputs.length || new Set(item.inputs).size !== item.inputs.length) throw new Error("inputs must be a nonempty array of unique repository-relative paths, or [\".\"].");
+          for (const input of item.inputs) if (input !== ".") safePath(input);
+        }
       }
     }
   }
@@ -42,6 +48,21 @@ export function validateContract(contract) {
   if (contract.prerequisites?.some(check => validationIds.has(check.id))) throw new Error("Prerequisite IDs must differ from validation IDs.");
   for (const check of [...normalized.requiredValidation, ...(normalized.prerequisites ?? [])]) if (check.cwd === ".") delete check.cwd;
   return normalized;
+}
+
+// A check that declares inputs asserts that its outcome is a function of those
+// paths' contents alone: each names a file or a directory with its descendants,
+// and "." names every source file. This digest identifies exactly that content,
+// so a passing result can serve any later state that leaves it unchanged. Git
+// history, the index, ignored files, and undeclared paths are outside it.
+export function checkInputsHash(check, files) {
+  if (!Array.isArray(check?.inputs)) return null;
+  const selected = dictionary();
+  for (const name of Object.keys(files).sort()) {
+    if (files[name] === null) continue;
+    if (check.inputs.some(input => input === "." || name === input || name.startsWith(`${input}/`))) selected[name] = files[name];
+  }
+  return hash(selected);
 }
 
 // Discovery is evidence for the planner, never authority to execute arbitrary

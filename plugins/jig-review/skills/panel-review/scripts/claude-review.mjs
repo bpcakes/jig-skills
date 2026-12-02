@@ -2,7 +2,8 @@
 
 import { readBrief } from "./review-brief.mjs";
 
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeClaudeConfigDir } from "./claude-config.mjs";
 import { ReviewEvidence } from "./review-evidence.mjs";
@@ -10,6 +11,7 @@ import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 
 import {
   buildReviewPrompt,
@@ -157,7 +159,39 @@ function assertLauncherSelection(options) {
   }
 }
 
-function buildClaudeArgs(options, evidenceDirectory = null) {
+// The directories that hold the files an assignment grants beyond the
+// repository, such as its validation logs. Restricted mode confines the file
+// tools to the working directory and added directories, and takes directories,
+// not files. One inside the repository is already readable and is not repeated.
+function grantedReadDirectories(readPaths, repoRoot) {
+  const root = resolved(repoRoot);
+  const directories = new Set();
+  for (const file of Array.isArray(readPaths) ? readPaths : []) {
+    if (typeof file !== "string" || !path.isAbsolute(file) || /[\0\r\n]/.test(file)) continue;
+    const directory = resolved(path.dirname(file));
+    const relative = path.relative(root, directory);
+    const inside = relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+    try {
+      if (!inside && statSync(directory).isDirectory()) directories.add(directory);
+    } catch {
+      // A log that does not exist grants nothing.
+    }
+  }
+  return [...directories];
+}
+
+function resolved(directory) {
+  try {
+    return realpathSync(directory);
+  } catch {
+    return path.resolve(directory);
+  }
+}
+
+// With a transcript, Claude streams every message, tool call, and tool result
+// as one JSON event per line and ends with the same result object the single
+// "json" format prints; print mode requires --verbose for that stream.
+function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = [], stream = false } = {}) {
   const fileAccess = normalizeFileAccess(options.fileAccess);
   const args = [
     "-p",
@@ -166,7 +200,7 @@ function buildClaudeArgs(options, evidenceDirectory = null) {
     "--disable-slash-commands",
     "--no-chrome",
     "--output-format",
-    "json",
+    ...(stream ? ["stream-json", "--verbose"] : ["json"]),
     "--permission-mode",
     "dontAsk",
     "--tools",
@@ -184,24 +218,27 @@ function buildClaudeArgs(options, evidenceDirectory = null) {
   );
   if (fileAccess === "restricted") args.push("--restricted");
   if (evidenceDirectory) args.push("--add-dir", evidenceDirectory);
+  for (const directory of readDirectories) args.push("--add-dir", directory);
   args.push("--model", options.model);
   if (options.effort) args.push("--effort", options.effort);
   return args;
 }
 
-function parseClaudeResult(stdout) {
+// In a stream only the terminal event of type "result" is the outcome; earlier
+// events quote repository content and tool output and never stand in for it.
+function parseClaudeResult(stdout, { stream = false } = {}) {
   const text = stdout.toString("utf8").trim();
   if (!text) throw new Error("Claude returned no output.");
   let payload;
   try {
+    if (stream) throw new Error("A stream is read line by line.");
     payload = JSON.parse(text);
   } catch {
     for (const line of text.split(/\r?\n/).reverse()) {
       try {
         const candidate = JSON.parse(line);
-        if (candidate && typeof candidate === "object"
-          && (candidate.is_error === true
-            || (typeof candidate.result === "string" && candidate.result.trim()))) {
+        if (candidate && typeof candidate === "object" && (stream ? candidate.type === "result"
+          : candidate.is_error === true || (typeof candidate.result === "string" && candidate.result.trim()))) {
           payload = candidate;
           break;
         }
@@ -251,18 +288,25 @@ async function runClaudeReview(options, dependencies = {}) {
   assertScopeMatchesFingerprint(scope, initialFingerprint);
   options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
   const evidence = new ReviewEvidence({ deadlineAt, signal });
+  let transcript = null;
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
     if (dependencies.parseReport) evidence.requireComplete(context);
     const prompt = buildReviewPrompt(scope, context, { taskBrief, orchestrationChannel: options.orchestrationChannel,
       orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
+    transcript = openTranscript(options.transcriptPath, { provider: "claude", kind: "event-stream" });
+    const stream = Boolean(transcript);
+    // The stream repeats every file the reviewer reads, so only its tail, which
+    // holds the terminal result event, is kept in memory.
+    let tail = Buffer.alloc(0);
     const claudeBin = dependencies.claudeBin ?? process.env.JIG_CLAUDE_BIN ?? "claude";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const launch = resolveProviderLaunch({
       provider: "claude",
       launcher: options.launcher,
       executable: claudeBin,
-      args: buildClaudeArgs(options, context.evidence ? evidence.directory : null),
+      args: buildClaudeArgs(options, context.evidence ? evidence.directory : null,
+        { readDirectories: grantedReadDirectories(options.readPaths, scope.repoRoot), stream }),
       inherited: process.env,
       jigBin: dependencies.jigBin ?? null,
     });
@@ -271,6 +315,14 @@ async function runClaudeReview(options, dependencies = {}) {
       input: prompt,
       timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
       maxBuffer: MAX_CLAUDE_OUTPUT_BYTES,
+      ...(stream ? {
+        overflow: "truncate",
+        onStdout: (chunk) => {
+          transcript.write(chunk);
+          const combined = Buffer.concat([tail, chunk]);
+          tail = combined.length <= MAX_CLAUDE_OUTPUT_BYTES ? combined : combined.subarray(combined.length - MAX_CLAUDE_OUTPUT_BYTES);
+        },
+      } : {}),
       signal,
       env: gitEnvironment(childEnvironment(process.env, {
         ...(options.configDir == null ? {} : { CLAUDE_CONFIG_DIR: options.configDir }),
@@ -287,9 +339,10 @@ async function runClaudeReview(options, dependencies = {}) {
       })),
     });
     await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    const report = parseClaudeResult(result.stdout);
+    const report = parseClaudeResult(stream ? tail : result.stdout, { stream });
     return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
   } finally {
+    transcript?.close();
     evidence.cleanup();
   }
 }
@@ -331,6 +384,7 @@ export {
   CREDENTIAL_VARIABLES,
   buildClaudeArgs,
   buildReviewPrompt,
+  grantedReadDirectories,
   collectReviewContext,
   parseArgs,
   parseClaudeResult,

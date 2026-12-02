@@ -142,6 +142,16 @@ test("the bridge names the assignment's validation logs for an adapter that gran
     return dependencies.parseReport(JSON.stringify(vote(a)));
   } });
   assert.deepEqual(result, vote(a));
+  // The transcript location comes from the worker alone: neither the assignment
+  // shown to the reviewer nor its provider options can name or move it.
+  for (const [dependencies, expected] of [[{}, null], [{ transcriptPath: "/worker/003-review/transcript.jsonl" }, "/worker/003-review/transcript.jsonl"]]) {
+    await reviewAssignment({ ...a, providerOptions: { ...a.providerOptions, transcriptPath: "/elsewhere/transcript.jsonl" } }, { ...dependencies,
+      runner: async (options, adapter) => {
+        assert.equal(options.transcriptPath, expected);
+        assert.equal(adapter.promptSuffix.includes("/worker/"), false, "the reviewer is not told where its record is kept");
+        return adapter.parseReport(JSON.stringify(vote(a)));
+      } });
+  }
   // Without recorded receipts there is nothing to name.
   await reviewAssignment({ ...a, validationEvidence: undefined }, { runner: async (options, dependencies) => {
     assert.deepEqual(options.readPaths, []);
