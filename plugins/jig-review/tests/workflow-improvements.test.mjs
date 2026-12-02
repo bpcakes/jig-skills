@@ -1,3 +1,5 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
+import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -111,9 +113,11 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} br
   const result = await reviewAssignment(a, { runner: async (options, dependencies) => {
     assert.equal(options.cwd, a.repository); assert.equal(options.expectedFingerprint, a.fingerprint);
     assert.equal(options.effort, "high"); assert.equal(options.fileAccess, "restricted"); assert.equal(options.includeWorkingTree, true);
-    assert.deepEqual(options.excludePaths, ["private"]); assert.ok(dependencies.promptSuffix.includes('"resultSchema"'));
+    assert.deepEqual(options.excludePaths, ["private"]);
+    const prompt = provider === "cursor" ? dependencies.promptForLogs(new Map()) : dependencies.promptSuffix;
+    assert.ok(prompt.includes('"resultSchema"'));
     // Without a recorded receipt, reviewers must still name the checks for every criterion.
-    assert.match(dependencies.promptSuffix, /acceptance entry for each criterion \("value"\)[^\n]*naming the required checks \("unit"\)[^\n]*even when no receipt has been recorded yet\. Example entry: \{"criterionId":"value","status":"uncertain","evidence":"\.\.\.","validationIds":\["unit"\]\}\n$/);
+    assert.match(prompt, /acceptance entry for each criterion \("value"\)[^\n]*naming the required checks \("unit"\)[^\n]*even when no receipt has been recorded yet\. Example entry: \{"criterionId":"value","status":"uncertain","evidence":"\.\.\.","validationIds":\["unit"\]\}\n$/);
     return dependencies.parseReport(JSON.stringify(vote(a)));
   } });
   assert.deepEqual(result, vote(a));
@@ -171,7 +175,7 @@ test("bridge marks only recognized permanent errors non-retryable", () => {
     assert.equal(failureResult(Object.assign(new Error("codex exited with 1"), { providerError })).retryable, undefined);
   }
   assert.equal(failureResult(new Error("temporary capacity exceeded")).retryable, undefined);
-  assert.equal(failureResult(Object.assign(new Error("timed out"), { timedOut: true })).execution, "uncertain");
+  assert.equal(failureResult(Object.assign(new Error("setup timed out"), { timedOut: true })).execution, undefined);
 });
 
 test("codex bridge forwards launcher and model controls but not the controller's runtime decision", async () => {
@@ -305,6 +309,25 @@ for (const [provider, executable, launcher] of [
   assert.deepEqual(run.capabilities.map(p => [p.id, p.available]), [[provider, true]]);
 });
 
+test("Cursor preflight rejects checkout and relative PATH entries before allocating an attempt", async t => {
+  const previousPath = process.env.PATH;
+  t.after(() => { process.env.PATH = previousPath; });
+  const systemDirs = previousPath.split(path.delimiter).filter(dir => dir && !existsSync(path.join(dir, "cursor-agent")));
+  for (const relative of [true, false]) {
+    const f = fixture(t);
+    const bin = path.join(f.root, ".git", "bin");
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, "cursor-agent"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    process.env.PATH = [relative ? ".git/bin" : bin, ...systemDirs].join(path.delimiter);
+    let run = await f.start({}, ["--reviewers", "cursor"]);
+    run = await advance(run.directory);
+    run = await advance(run.directory);
+    assert.equal(run.phase, "REVIEW_INCOMPLETE");
+    assert.equal(run.capabilities[0].available, false);
+    assert.equal(run.attempts.length, 0);
+  }
+});
+
 test("the configured codex runtime is resolved once and travels with the capability", async t => {
   const configured = await fixture(t).start({ reviewers: [{ id: "codex", runtime: "cli" }] }, ["--reviewers", "codex"]);
   assert.deepEqual(configured.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["codex", "cli", true]]);
@@ -420,26 +443,58 @@ for (const mutation of ["append", "overwrite", "delete", "chmod", "undeclared", 
 });
 
 for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} bundled bridge executes a local CLI with the pinned fingerprint and structured result`, async t => {
+  if (provider === "cursor") fixtureCursorKey(t);
   const f = fixture(t), run = await runUntilBoundary((await f.start()).directory);
   const a = { ...run.pending.assignment, provider, providerOptions: provider === "claude"
     ? { model: "opus", effort: "high", fileAccess: "restricted", configDir: null }
     : provider === "antigravity" ? { model: "gemini-4-neon-high", shell: "none" }
     : { effort: "high", speed: "standard" } };
   a.resultSchema = resultSchema(a);
+  const log = path.join(f.root, ".git", "validation-output.log"), stderrLog = path.join(f.root, ".git", "validation-stderr.log");
+  const originalReceipt = { log, stdoutBytes: 2 * 1024 * 1024, logTruncated: false, stderrLog, stderrTruncated: true };
+  if (provider === "cursor") {
+    writeFileSync(log, Buffer.alloc(originalReceipt.stdoutBytes, "x"));
+    writeFileSync(stderrLog, "retained stderr");
+    a.validationEvidence = { checks: [{ checkId: "unit", receipt: structuredClone(originalReceipt) }] };
+  }
   const executable = path.join(f.root, ".git", "fake-cli.mjs");
   writeFileSync(executable, `#!${process.execPath}
 import fs from 'node:fs';
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 let prompt='';
 if(${JSON.stringify(provider)}==='claude'){ for await(const chunk of process.stdin) prompt+=chunk; }
 else {const arg=process.argv.find(argument=>/from .+\\. Follow/.test(argument));const file=arg.match(/from (.+)\\. Follow/)[1];prompt=fs.readFileSync(file,'utf8');}
 const assignment=JSON.parse(prompt.split('\\n').findLast(line=>line.startsWith('{')));
+${provider === "cursor" ? `const { default: assert } = await import("node:assert/strict");
+const receipt = assignment.validationEvidence.checks[0].receipt;
+assert.notEqual(receipt.log, ${JSON.stringify(log)});
+assert.notEqual(receipt.stderrLog, ${JSON.stringify(stderrLog)});
+assert.deepEqual(receipt.stagedLogs, {
+  log: { retainedBytes: 1024 * 1024, truncated: true },
+  stderrLog: { retainedBytes: 15, truncated: false },
+});
+assert.equal(fs.statSync(receipt.log).size, receipt.stagedLogs.log.retainedBytes);
+assert.equal(fs.readFileSync(receipt.stderrLog, "utf8"), "retained stderr");
+assert.equal(receipt.logTruncated, false);
+assert.equal(receipt.stderrTruncated, true);
+assert.equal(receipt.stdoutBytes, 2 * 1024 * 1024);` : ""}
 if(!assignment.instructions.includes('read-only')) throw new Error('Role omitted');
-const report=JSON.stringify({assignmentId:assignment.id,fingerprint:assignment.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Checked source',validationIds:['unit']}]});
-process.stdout.write({claude:JSON.stringify({type:'result',result:report,is_error:false}),antigravity:JSON.stringify({status:'SUCCESS',response:report})}[${JSON.stringify(provider)}]??report);
+const report=JSON.stringify(assignment.id === "error-case" ? {error: "validation could not be assessed"} : {assignmentId:assignment.id,fingerprint:assignment.fingerprint,complete:true,findings:[],acceptance:[{criterionId:'value',status:'satisfied',evidence:'Checked source',validationIds:['unit']}]});
+const directory = process.argv.includes('--add-dir') ? process.argv[process.argv.indexOf('--add-dir') + 1] : process.cwd();
+sendReport(${JSON.stringify(provider)}, withCoverage(report, readEvidence(directory).reviewed));
 `);
   chmodSync(executable, 0o755);
   const result = await reviewAssignment(a, { [`${provider}Bin`]: executable });
   assert.equal(result.assignmentId, a.id); assert.equal(result.fingerprint, a.fingerprint); assert.equal(result.complete, true);
+  if (provider === "cursor") {
+    const metaFile = path.join(f.root, ".git", "error-meta.json");
+    const failed = await reviewAssignment({ ...a, id: "error-case" }, { cursorBin: executable, metaFile });
+    assert.equal(failed.error, "validation could not be assessed");
+    const metadata = JSON.parse(readFileSync(metaFile, "utf8"));
+    assert.equal(metadata.status, "not reviewed");
+    assert.equal(metadata.coverage, "reviewer-attested");
+    assert.deepEqual(a.validationEvidence.checks[0].receipt, originalReceipt);
+  }
   // Settle the controller's actual assignments independently of the bridge probe.
   assert.equal((await finish(run)).phase, "CONVERGED");
 });

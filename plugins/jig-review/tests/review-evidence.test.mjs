@@ -1,3 +1,4 @@
+import { fixtureHostProfile, providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -5,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { ReviewEvidence } from "../skills/panel-review/scripts/review-evidence.mjs";
+import { fixtureCursorKey, withCoverage } from "./fixtures/provider-evidence.mjs";
+import { ReviewEvidence, reviewResult } from "../skills/panel-review/scripts/review-evidence.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "../skills/panel-review/scripts/review-context.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { runClaudeReview } from "../skills/panel-review/scripts/claude-review.mjs";
@@ -54,6 +56,102 @@ function aggregateFixture(t) {
   for (const name of ["one.txt", "two.txt"]) writeFileSync(path.join(repo, name), "u".repeat(60_000));
   return repo;
 }
+
+test("restricted Cursor evidence omits tracked, renamed and untracked .env contents", async t => {
+  const repo = repository(t);
+  git(repo, "config", "color.diff", "always");
+  git(repo, "config", "diff.noprefix", "true");
+  mkdirSync(path.join(repo, "config"));
+  const oldValues = Array.from({ length: 12 }, (_, index) => `fixture-old-value-${index}\n`).join("");
+  writeFileSync(path.join(repo, "config/.env.old"), oldValues);
+  writeFileSync(path.join(repo, ".env"), "fixture-previous-value\n");
+  git(repo, "add", "-f", ".");
+  git(repo, "commit", "-qm", "base");
+  writeFileSync(path.join(repo, "a.txt"), "ordinary staged change\n");
+  git(repo, "add", "a.txt");
+  git(repo, "mv", "config/.env.old", "config/renamed.txt");
+  writeFileSync(path.join(repo, "config/renamed.txt"), oldValues + "fixture-staged-value\n");
+  git(repo, "add", "config/renamed.txt");
+  writeFileSync(path.join(repo, ".env"), "fixture-modified-value\n");
+  writeFileSync(path.join(repo, "config/.env.new"), "fixture-untracked-value\n");
+  writeFileSync(path.join(repo, "visible.txt"), "included public change\n");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t, { requireReceipts: true, omitEnvFiles: true });
+  const context = await collectReviewContext(scope, { evidence });
+  assert.equal(context.incomplete, true);
+  assert.match(context.limitations.join(" "), /credential-file patch excluded/);
+  const contents = pages(evidence).map(page => page.textFragments.join("")).join("\n") + buildReviewPrompt(scope, context);
+  assert.match(contents, /ordinary staged change/);
+  assert.match(contents, /included public change/);
+  assert.doesNotMatch(contents, /fixture-(?:old|previous|staged|modified|untracked)-value/);
+});
+
+test("a verified empty checkout has a receipted scope page for contract review", async t => {
+  const repo = repository(t);
+  git(repo, "commit", "--allow-empty", "-qm", "base");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t, { requireReceipts: true });
+  const fingerprint = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  const context = await collectReviewContext(scope, { evidence, fingerprint });
+  assert.equal(context.incomplete, false);
+  assert.equal(context.evidence.pageCount, 1);
+  const [page] = pages(evidence);
+  assert.match(page.textFragments.join(""), /Git reported no changes/);
+  const report = JSON.stringify({ findings: ["The contract still requires implementation."] });
+  const deliver = reviewed => reviewResult(evidence.assessReport(withCoverage(report, reviewed), context), JSON.parse);
+  assert.throws(() => deliver([]), /complete valid coverage receipts/);
+  assert.deepEqual(deliver([{ id: page.id, receipt: page.receipt }]), JSON.parse(report));
+  for (const unverified of [{ hasChanges: true }, undefined]) {
+    const empty = store(t, { requireReceipts: true }).finish(scope, { incomplete: false, limitations: [] }, unverified);
+    assert.equal(empty.incomplete, true);
+    assert.equal(empty.evidence.pageCount, 0);
+  }
+  const failedCapture = store(t, { requireReceipts: true });
+  const partial = failedCapture.finish(scope, { incomplete: true, limitations: ["Git metadata unavailable"] });
+  assert.equal(partial.evidence.pageCount, 0);
+  assert.equal(JSON.parse(readFileSync(partial.evidence.manifestPath)).captureComplete, false);
+});
+
+test("a submodule HEAD transition with an identical tree keeps both commit IDs as receipted evidence", async t => {
+  const parent = repository(t), child = repository(t);
+  git(child, "commit", "--allow-empty", "-qm", "base");
+  git(parent, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "module");
+  git(parent, "commit", "-qam", "register module");
+  const worktree = path.join(parent, "module");
+  const before = git(worktree, "rev-parse", "HEAD").toString().trim();
+  git(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "move head");
+  const after = git(worktree, "rev-parse", "HEAD").toString().trim();
+  const options = { cwd: parent, scope: "working-tree" };
+  const fingerprint = await captureFingerprint(options);
+  assert.equal(fingerprint.hasChanges, true);
+  const evidence = store(t, { requireReceipts: true });
+  const result = await collectReviewContext(await resolveScope(options), { evidence, fingerprint });
+  assert.equal(result.incomplete, false);
+  assert.equal(sectionText(evidence, "Submodule module gitlink"), before + ".." + after);
+  assert.equal(sectionText(evidence, "Verified empty scope"), "");
+});
+
+test("credential exclusions respect Git path components in quoted, spaced and renamed paths", async t => {
+  const repo = repository(t);
+  mkdirSync(path.join(repo, "docs"));
+  const old = "docs/Using .env files.md", moved = 'docs/Reading .env "files".md';
+  writeFileSync(path.join(repo, old), "documentation body\n");
+  mkdirSync(path.join(repo, "docs/guide b"));
+  writeFileSync(path.join(repo, "docs/guide b/source"), "ambiguous rename body\n");
+  git(repo, "add", "."); git(repo, "commit", "-qm", "base");
+  git(repo, "mv", old, moved);
+  git(repo, "mv", "docs/guide b/source", "docs/guide b/longer name");
+  writeFileSync(path.join(repo, "docs/guide b/Using .env files.md"), "second documentation patch\n");
+  git(repo, "add", ".");
+  writeFileSync(path.join(repo, moved), "updated documentation\n");
+  const evidence = store(t, { requireReceipts: true, omitEnvFiles: true });
+  const context = await collectReviewContext(await resolveScope({ cwd: repo, scope: "working-tree" }), { evidence });
+  assert.deepEqual(context.limitations, []);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /rename from docs\/Using \.env files.md/);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /second documentation patch/);
+  assert.match(sectionText(evidence, "Working tree staged diff"), /rename to docs\/guide b\/longer name/);
+  assert.match(sectionText(evidence, "Working tree unstaged diff"), /updated documentation/);
+});
 
 test("a patch beyond 384 KiB retains deleted and prior code byte-for-byte", async (t) => {
   const repo = repository(t);
@@ -144,7 +242,7 @@ test("paged untracked capture still refuses evidence beyond its shared budget", 
   const context = await collectReviewContext(scope, { evidence });
   assert.equal(context.incomplete, true);
   assert.ok(evidence.bytes <= 1024);
-  assert.throws(() => evidence.structuredReport('{"complete":true}', context),
+  assert.throws(() => reviewResult(evidence.assessReport('{"complete":true}', context), JSON.parse),
     (error) => error.code === "INCOMPLETE_REVIEW_EVIDENCE");
 });
 
@@ -282,8 +380,8 @@ test("real evidence limits remain partial even with every available page atteste
   const context = await collectReviewContext(scope, { evidence });
   assert.equal(context.incomplete, true);
   assert.match(context.limitations.join(" "), /evidence byte limit/);
-  const receipt = JSON.stringify({ reviewed: pages(evidence).map(({ id, receipt }) => ({ id, receipt })) });
-  const report = evidence.annotateReport(`No findings.\n<review-coverage>${receipt}</review-coverage>`, context);
+  const receipt = JSON.stringify({ verdict: "clean", reviewed: pages(evidence).map(({ id, receipt }) => ({ id, receipt })) });
+  const report = reviewResult(evidence.assessReport(`No findings.\n<review-coverage>${receipt}</review-coverage>`, context));
   assert.match(report, /Evidence coverage: limited/);
   assert.match(report, /Capture limitations/);
 });
@@ -294,11 +392,11 @@ test("missing, forged, and duplicate page receipts cannot imply complete coverag
   evidence.required = true;
   const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
   const [{ id, receipt }] = pages(evidence);
-  assert.match(evidence.annotateReport("No findings.", context), /limited; 0\/1/);
-  for (const reviewed of [[{ id, receipt: "forged" }], [{ id, receipt }, { id, receipt }]]) {
-    assert.match(evidence.annotateReport(`No findings.\n<review-coverage>${JSON.stringify({ reviewed })}</review-coverage>`, context), /Evidence coverage: limited/);
-  }
-  const report = evidence.annotateReport(`No findings.\n<review-coverage>${JSON.stringify({ reviewed: [{ id, receipt }] })}</review-coverage>`, context);
+  const assess = reviewed => evidence.assessReport(withCoverage("No findings.", reviewed), context);
+  assert.equal(evidence.assessReport("No findings.", context).coverage, "none");
+  assert.equal(assess([{ id, receipt: "forged" }]).coverage, "none");
+  assert.equal(assess([{ id, receipt }, { id, receipt }]).coverage, "limited");
+  const report = reviewResult(assess([{ id, receipt }]));
   assert.match(report, /reviewer-attested; 1\/1/);
   assert.doesNotMatch(report, new RegExp(receipt));
 });
@@ -328,6 +426,7 @@ const REPORT_FORMATS = { claude: report => JSON.stringify({ result: report }), c
 const EVIDENCE_RUNNERS = { claude: runClaudeReview, cursor: runCursorReview, antigravity: runAntigravityReview };
 for (const provider of ["claude", "cursor", "antigravity"]) {
   test(`${provider} adapter exposes evidence through read-only directory access and cleans it`, async (t) => {
+    if (provider === "cursor") { fixtureCursorKey(t); fixtureHostProfile(t); }
     const repo = aggregateFixture(t);
     const helperDir = mkdtempSync(path.join(os.tmpdir(), "jig-evidence-provider-"));
     t.after(() => rmSync(helperDir, { recursive: true, force: true }));
@@ -342,12 +441,13 @@ const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json')));
 const pages = readdirSync(dir).filter(n => /^page-\\d+\\.json$/.test(n)).sort().map(n => JSON.parse(readFileSync(path.join(dir,n))));
 writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({args, dir, manifest, pages}));
 process.stdin.resume();
-const report = 'No findings.\\n<review-coverage>' + JSON.stringify({reviewed: pages.map(({id,receipt}) => ({id,receipt}))}) + '</review-coverage>';
-process.stdout.write((${REPORT_FORMATS[provider]})(report));
+const report = 'No findings.\\n<review-coverage>' + JSON.stringify({verdict: 'clean', reviewed: pages.map(({id,receipt}) => ({id,receipt}))}) + '</review-coverage>';
+const { sendReport } = await import(${JSON.stringify(import.meta.resolve("./fixtures/provider-evidence.mjs"))});
+sendReport(${JSON.stringify(provider)}, report, 'fixture-model');
 `);
     chmodSync(fake, 0o755);
     const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-    const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+    const options = { ...(provider === "cursor" ? { fileAccess: "host" } : {}), cwd: repo, scope: "working-tree", model: "opus", effort: "high",
       expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
     const report = await EVIDENCE_RUNNERS[provider](options, { [`${provider}Bin`]: fake });
     const captured = JSON.parse(readFileSync(capturePath));
@@ -361,7 +461,7 @@ process.stdout.write((${REPORT_FORMATS[provider]})(report));
       assert.equal(captured.args.includes("--sandbox"), false);
     } else {
       assert.equal(captured.args[captured.args.indexOf("--mode") + 1], "ask");
-      assert.equal(captured.args[captured.args.indexOf("--sandbox") + 1], "enabled");
+      assert.equal(captured.args[captured.args.indexOf("--sandbox") + 1], "disabled");
     }
     assert.match(report, /Evidence coverage: reviewer-attested/);
     assert.equal(existsSync(captured.dir), false);
@@ -370,6 +470,7 @@ process.stdout.write((${REPORT_FORMATS[provider]})(report));
 
   for (const failure of ["provider error", "deadline", "cancellation", "scope mutation"]) {
     test(`${provider} cleans paged evidence after ${failure}`, async (t) => {
+      if (provider === "cursor") { fixtureCursorKey(t); fixtureHostProfile(t); }
       const repo = aggregateFixture(t);
       const helperDir = mkdtempSync(path.join(os.tmpdir(), "jig-evidence-failure-"));
       t.after(() => rmSync(helperDir, { recursive: true, force: true }));
@@ -377,20 +478,21 @@ process.stdout.write((${REPORT_FORMATS[provider]})(report));
       const fake = path.join(helperDir, "provider.mjs");
       writeFileSync(fake, `#!/usr/bin/env node
 import { writeFileSync } from 'node:fs';
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 const args = process.argv.slice(2);
 writeFileSync(${JSON.stringify(captured)}, args.includes('--add-dir') ? args[args.indexOf('--add-dir') + 1] : process.cwd());
 process.stdin.resume();
 ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutation"
-    ? `writeFileSync(${JSON.stringify(path.join(repo, "mutation.txt"))}, 'changed'); process.stdout.write(${JSON.stringify(REPORT_FORMATS[provider]("stale report"))});`
+    ? `writeFileSync(${JSON.stringify(path.join(repo, "mutation.txt"))}, 'changed'); ${provider === "cursor" ? 'sendReport("cursor", withCoverage("stale report", readEvidence(process.cwd()).reviewed));' : `process.stdout.write(${JSON.stringify(REPORT_FORMATS[provider]("stale report"))});`}`
     : "setInterval(() => {}, 1000);"}
 `);
       chmodSync(fake, 0o755);
       const controller = new AbortController();
       const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-      const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+      const options = { ...(provider === "cursor" ? { fileAccess: "host" } : {}), cwd: repo, scope: "working-tree", model: "opus", effort: "high",
         expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
       const dependencies = {
-        [`${provider}Bin`]: fake, signal: controller.signal,
+        [`${provider}Bin`]: fake, signal: controller.signal, metaFile: path.join(helperDir, "cursor-meta.json"),
         // Long enough for the provider to start and record its directory on a busy machine.
         ...(failure === "deadline" ? { providerTimeout: () => 1_000 } : {}),
       };
@@ -406,6 +508,11 @@ ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutatio
         : failure === "cancellation" ? error.cancelled === true
           : failure === "scope mutation" ? error.scopeChanged === true : error.exitCode === 1);
       clearInterval(timer);
+      if (provider === "cursor" && failure === "scope mutation") {
+        const metadata = JSON.parse(readFileSync(dependencies.metaFile, "utf8"));
+        assert.equal(metadata.coverage, "reviewer-attested");
+        assert.equal(metadata.status, "not reviewed");
+      }
       assert.equal(existsSync(readFileSync(captured, "utf8")), false);
     });
   }
@@ -417,10 +524,36 @@ test("structured bridges require valid complete coverage even if the report clai
   const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
   const [{ id, receipt }] = pages(evidence);
   const report = '{"complete":true,"evidence":"Evidence coverage: reviewer-attested;"}';
+  const deliver = (text, capture = context) => reviewResult(evidence.assessReport(text, capture), JSON.parse);
   for (const reviewed of [[], [{ id, receipt: "forged" }], [{ id, receipt }, { id, receipt }]]) {
-    assert.throws(() => evidence.structuredReport(`${report}\n<review-coverage>${JSON.stringify({ reviewed })}</review-coverage>`, context), /complete valid coverage receipts/);
+    assert.throws(() => deliver(withCoverage(report, reviewed)),
+      error => /complete valid coverage receipts/.test(error.message) && failureResult(error).retryable !== false);
   }
-  const valid = `${report}\n<review-coverage>${JSON.stringify({ reviewed: [{ id, receipt }] })}</review-coverage>`;
-  assert.equal(evidence.structuredReport(valid, context), report);
-  assert.throws(() => evidence.structuredReport(valid, { ...context, incomplete: true }), /Incomplete review evidence/);
+  const valid = withCoverage(report, [{ id, receipt }]);
+  assert.deepEqual(deliver(valid), JSON.parse(report));
+  assert.throws(() => deliver(valid, { ...context, incomplete: true }), /Incomplete review evidence/);
+});
+
+
+test("restricted evidence drops unrecognized patch records without copying their contents", t => {
+  const evidence = store(t, { omitEnvFiles: true });
+  const stream = evidence.startDiff("diff");
+  stream.write(Buffer.from("unexpected preamble\ndiff --git a/a b/a\n+valid\nunknown file delimiter\n+unframed payload\ndiff --git a/b b/b\n+ordinary file\n"));
+  stream.end();
+  assert.match(sectionText(evidence, "diff"), /ordinary file/);
+  assert.doesNotMatch(sectionText(evidence, "diff"), /unframed payload|unexpected preamble/);
+  assert.deepEqual([...evidence.limitations], ["diff: unrecognized Git patch framing; content omitted"]);
+});
+
+test("panel completion follows the explicit verdict independently of how the body is phrased", t => {
+  const evidence = store(t, { requireReceipts: true });
+  evidence.add("patch", "change");
+  const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
+  const reviewed = pages(evidence).map(({ id, receipt }) => ({ id, receipt }));
+  const report = (body, verdict) => reviewResult(evidence.assessReport(
+    `${body}\n<review-coverage>${JSON.stringify({ reviewed, verdict })}</review-coverage>`, context));
+  assert.match(report("I have no actionable findings.", "clean"), /reviewer-attested/);
+  for (const verdict of ["refused", undefined, "unknown"]) {
+    assert.throws(() => report("No findings can be reported because I could not review the patch.", verdict), /No review/);
+  }
 });

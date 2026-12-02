@@ -4,7 +4,7 @@ import { closeSync, existsSync, ftruncateSync, openSync, writeSync } from "node:
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { json, readJSON } from "./run-store.mjs";
-import { commandEnvironment, resultEnvelope } from "./job-runtime.mjs";
+import { bundledProviderBridge, commandEnvironment, resultEnvelope } from "./job-runtime.mjs";
 
 // This process anchors the command's group until its result has been saved.
 // The claiming worker publishes its identity before granting start over IPC.
@@ -126,7 +126,18 @@ try {
   // Log creation is startup work: a failure here conclusively precedes the
   // command and can use the controller's existing bounded infrastructure retry.
   if (request.role === "validate") log = openSync(path.join(directory, "stdout.log"), "wx", 0o600);
+  // Older durable requests named only their execution copy. Recover the
+  // source from the owning controller before a bundled review receives it.
+  if (["cursor", "codex"].includes(request.assignment?.provider) && !request.assignment.sourceRepository
+      && request.command?.[1] === bundledProviderBridge) {
+    const { root } = readJSON(path.resolve(directory, "../..", "run.json"));
+    if (!root || !path.isAbsolute(root)) throw new Error("Cannot establish the original review checkout.");
+    request.assignment.sourceRepository = root;
+  }
   const environment = commandEnvironment(request);
+  if (request.assignment?.provider === "cursor" && ["review", "adjudicate"].includes(request.role)) {
+    environment.JIG_CURSOR_REVIEW_META_FILE = path.join(directory, "cursor-meta.json");
+  }
   const missing = (request.requiredEnvironment ?? []).filter(name => !environment[name]);
   if (missing.length && !request.executionBoundary) throw new Error(`Required worker environment missing: ${missing.join(", ")}`);
   child = spawn(argv[0], argv.slice(1), { cwd: request.cwd,

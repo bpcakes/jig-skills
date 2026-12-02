@@ -31,12 +31,14 @@ import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "../skills/panel-review/scripts/orchestration-channel.mjs";
 
+const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
+
 function git(cwd, args) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
 function makeRepository() {
-  const repo = mkdtempSync(path.join(os.tmpdir(), "jig-codex-review-"));
+  const repo = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-codex-review-")));
   git(repo, ["init", "-q"]);
   git(repo, ["config", "user.name", "Adapter Test"]);
   git(repo, ["config", "user.email", "adapter@example.invalid"]);
@@ -97,13 +99,19 @@ function fakeProvider(directory, name, { exitCode = 0, stderr = "", stdout = "",
     "let prompt = '';",
     "for await (const chunk of process.stdin) prompt += chunk;",
     "let home = null;",
-    "try { home = { path: process.env.CODEX_HOME, entries: readdirSync(process.env.CODEX_HOME).sort(), authLink: readlinkSync(process.env.CODEX_HOME + '/auth.json'), authResolves: existsSync(process.env.CODEX_HOME + '/auth.json'), config: existsSync(process.env.CODEX_HOME + '/config.toml') ? readFileSync(process.env.CODEX_HOME + '/config.toml', 'utf8') : null }; } catch (error) { home = { path: process.env.CODEX_HOME, error: error.code }; }",
-    "writeFileSync(process.env.FAKE_CODEX_CAPTURE, JSON.stringify({ argv, prompt, env: process.env, home }));",
+    "try { home = { path: process.env.CODEX_HOME, entries: readdirSync(process.env.CODEX_HOME).sort(), authLink: existsSync(process.env.CODEX_HOME + '/auth.json') ? readlinkSync(process.env.CODEX_HOME + '/auth.json') : null, authResolves: existsSync(process.env.CODEX_HOME + '/auth.json'), config: existsSync(process.env.CODEX_HOME + '/config.toml') ? readFileSync(process.env.CODEX_HOME + '/config.toml', 'utf8') : null }; } catch (error) { home = { path: process.env.CODEX_HOME, error: error.code }; }",
+    `import { readEvidence, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+    "const outputIndex = argv.indexOf('--output-last-message');",
+    "const directory = outputIndex >= 0 ? path.dirname(argv[outputIndex + 1]) : null;",
+    "const paged = directory && existsSync(path.join(directory, 'manifest.json'));",
+    "const evidence = paged ? readEvidence(directory) : { text: prompt, reviewed: [] };",
+    `const capture = argv[0] === 'app-server' ? ${JSON.stringify(path.join(directory, "inspection.json"))} : ${JSON.stringify(path.join(directory, "capture.json"))};`,
+    "writeFileSync(capture, JSON.stringify({ argv, prompt, evidence: evidence?.text, env: process.env, home }));",
     `if (${JSON.stringify(stdout)}) process.stdout.write(${JSON.stringify(stdout)});`,
     `if (${JSON.stringify(stderr)}) process.stderr.write(${JSON.stringify(stderr)});`,
     `if (${exitCode} !== 0) process.exit(${exitCode});`,
-    "const outputIndex = argv.indexOf('--output-last-message');",
-    `if (${writeReport} && outputIndex >= 0) writeFileSync(argv[outputIndex + 1], ${JSON.stringify(report)});`,
+    `const report = ${JSON.stringify(report)};`,
+    `if (${writeReport} && outputIndex >= 0) writeFileSync(argv[outputIndex + 1], report && paged ? withCoverage(report, evidence.reviewed) : report);`,
     "",
   ].join("\n"));
   chmodSync(file, 0o755);
@@ -132,7 +140,7 @@ function writeSkill(root, name, marker) {
 
 async function adapterFixture(t) {
   const repo = makeRepository();
-  const scratch = mkdtempSync(path.join(os.tmpdir(), "jig-codex-capture-"));
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-codex-capture-")));
   t.after(() => {
     rmSync(repo, { recursive: true, force: true });
     rmSync(scratch, { recursive: true, force: true });
@@ -155,12 +163,12 @@ async function adapterFixture(t) {
     `[projects.${JSON.stringify(repo)}]`, 'trust_level = "trusted"', "",
   ].join("\n"));
   writeSkill(path.join(sourceHome, "skills"), "home-probe-skill", "PROBE_HOME_SKILL");
-  withEnvironment(t, { HOME: userHome, CODEX_HOME: sourceHome });
+  withEnvironment(t, { HOME: userHome, CODEX_HOME: sourceHome, OPENAI_API_KEY: null, CODEX_API_KEY: null,
+    CODEX_ACCESS_TOKEN: null, FIXTURE_DATABASE_TOKEN: "fixture-database", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key" });
   const capturePath = path.join(scratch, "capture.json");
   const taskBrief = path.join(scratch, "brief.json");
   writeFileSync(taskBrief, JSON.stringify({ goal: "Preserve public values", requirements: [{ id: "R1", text: "Return the requested value", source: "User request" }], constraints: [], nonGoals: [], unknowns: [] }));
   const pinnedBrief = readBrief(taskBrief);
-  withEnvironment(t, { FAKE_CODEX_CAPTURE: capturePath });
   const expectedFingerprint = await workingTreeFingerprint(repo);
   const parse = (extra = []) => parseArgs([
     "--cwd", repo, "--scope", "working-tree", "--expected-fingerprint", expectedFingerprint,
@@ -246,17 +254,21 @@ test("the adapter runs Codex directly with a scrubbed environment and shell-orie
   withEnvironment(t, { CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "parent", CODEX_SANDBOX_NETWORK_DISABLED: "1" });
   const fakeCodex = fakeProvider(f.scratch, "fake-codex.mjs");
   const report = await runCodexReview(f.parse(["--model", "gpt-5-codex", "--effort", "medium"]), { codexBin: fakeCodex });
-  assert.equal(report, "No actionable findings from Codex.");
   const captured = f.captured();
+  assert.equal(captured.env.FIXTURE_DATABASE_TOKEN, undefined, "unrelated database credential reached Codex");
+  assert.match(report, /^No actionable findings from Codex\./m);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
   assert.equal(captured.argv[0], "exec");
   assert.deepEqual(captured.argv.slice(captured.argv.indexOf("--model"), captured.argv.indexOf("--model") + 2), ["--model", "gpt-5-codex"]);
   assert.ok(captured.argv.includes('model_reasoning_effort="medium"'));
   assert.equal(captured.argv.at(-1), "-");
   assert.ok(captured.prompt.includes(reviewGuidance(f.pinnedBrief)));
   assert.match(captured.prompt, /Target: working tree at [0-9a-f]{40}/);
-  assert.match(captured.prompt, /\+  return 3;/);
+  assert.match(captured.evidence, /\+  return 3;/);
   assert.match(captured.prompt, /read-only shell commands such as cat, sed, or rg/);
   assert.ok(!captured.prompt.includes("or shell commands."), "Codex must be allowed read-only shell inspection");
+  assert.equal(captured.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(captured.env.CURSOR_API_KEY, undefined);
   assert.equal(captured.env.CLAUDECODE, undefined);
   assert.equal(captured.env.CLAUDE_CODE_SESSION_ID, undefined);
   assert.equal(captured.env.CODEX_SANDBOX_NETWORK_DISABLED, undefined);
@@ -279,8 +291,8 @@ test("the adapter runs Codex directly with a scrubbed environment and shell-orie
   const skills = captured.argv.find((arg) => arg.startsWith("skills.config="));
   for (const file of [f.repoSkill, f.deepSkill, f.codexSkill, f.userSkill]) assert.ok(skills.includes(`{path=${JSON.stringify(file)},enabled=false}`), file);
   assert.ok(!skills.includes("fake-system-skill"), "Codex's own skills inside the private home stay enabled");
-  assert.equal(captured.env.JIG_CODEX_BIN?.endsWith("codex-shim.sh"), true);
-  assert.equal(captured.env.JIG_REVIEW_CODEX_BIN, fakeCodex);
+  assert.equal(captured.env.JIG_CODEX_BIN, undefined);
+  assert.equal(captured.env.JIG_REVIEW_CODEX_BIN, undefined);
 });
 
 test("without a launcher the environment's own credentials are left to Codex's precedence", async (t) => {
@@ -291,12 +303,43 @@ test("without a launcher the environment's own credentials are left to Codex's p
   for (const name of API_KEY_VARIABLES) assert.equal(f.captured().env[name], `own-${name}`);
 });
 
-test("without a launcher the shim runs through sh, and an unexecutable shim is a permanent failure under a launcher", async (t) => {
+test("direct Codex binds only the selected provider credential to the frozen private configuration", async t => {
+  const f = await adapterFixture(t);
+  const config = path.join(f.sourceHome, "config.toml");
+  const settings = `model_provider = "custom.api"
+[model_providers."custom.api"]
+env_key = "FIXTURE_SELECTED_KEY"
+[model_providers.inactive]
+env_key = "FIXTURE_UNUSED_KEY"
+`;
+  writeFileSync(config, settings);
+  // A custom API-key provider has no need for a ChatGPT auth.json.
+  rmSync(path.join(f.sourceHome, "auth.json"));
+  withEnvironment(t, { FIXTURE_SELECTED_KEY: "selected-value", FIXTURE_UNUSED_KEY: "unselected-value" });
+  const runner = fakeProvider(f.scratch, "custom.mjs");
+  const report = await runCodexReview(f.parse(), { codexBin: runner });
+  assert.match(report, /No actionable findings/);
+  const { env, home } = f.captured();
+  assert.match(home.config, /env_key = "JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL"/);
+  assert.equal(home.authResolves, false);
+  assert.equal(env.JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL, "selected-value");
+  assert.ok(!Object.values(env).includes("unselected-value"));
+  assert.equal(env.FIXTURE_SELECTED_KEY, undefined);
+  assert.equal(readFileSync(config, "utf8"), settings);
+  const checkoutHome = path.join(f.repo, "local-home");
+  mkdirSync(checkoutHome);
+  writeFileSync(path.join(checkoutHome, "config.toml"), settings);
+  withEnvironment(t, { CODEX_HOME: checkoutHome });
+  await assert.rejects(runCodexReview({ ...f.parse(), expectedFingerprint: await workingTreeFingerprint(f.repo) }, { codexBin: runner }),
+    /checkout cannot select provider credentials/);
+});
+
+test("only a Jig launch requires an executable shim", async (t) => {
   const f = await adapterFixture(t);
   // Direct launches never execute a file from the evidence directory.
   const fakeCodex = fakeProvider(f.scratch, "sh-codex.mjs");
   const directory = path.join(f.scratch, "noexec"); mkdirSync(directory, { mode: 0o700 });
-  const { shim } = writeShim(directory);
+  const shim = writeShim(directory);
   chmodSync(shim, 0o600);
   const viaSh = spawnSync("/bin/sh", [shim, "--jig-review-probe"], { encoding: "utf8" });
   assert.equal(viaSh.status, 0, "sh can read a non-executable shim");
@@ -315,7 +358,8 @@ test("a Jig launcher wraps the Codex command and forwards the adapter arguments 
   // The pre-launch isolation renders use the Codex executable directly; the review itself must go through Jig.
   const renderOnly = fakeProvider(f.scratch, "render-only-codex.mjs", { report: "launcher was bypassed" });
   const report = await runCodexReview(f.parse(["--launcher", "auto"]), { codexBin: renderOnly, jigBin: fakeJig });
-  assert.equal(report, "No actionable findings from Codex.");
+  assert.match(report, /^No actionable findings from Codex\./m);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
   const captured = f.captured();
   assert.deepEqual(captured.argv.slice(0, 5), ["codex", "launch", "--auto", "--", "exec"]);
   assert.equal(captured.argv.at(-1), "-");
@@ -513,10 +557,9 @@ test("the reviewer's configuration keeps model settings and drops project trust 
   const config = [
     'model = "gpt-6-astra"', 'model_reasoning_effort = "xhigh"', 'projects_dir = "/kept"',
     'model_instructions_file = "/x.md"', '  experimental_instructions_file = "/y.md"',
-    'projects."/inline/dotted".trust_level = "trusted"', 'projects = { "/inline/table" = { trust_level = "trusted" } }',
+    '"projects"."/inline/dotted".trust_level = "trusted"',
     "[profiles.work]", 'model = "gpt-6-sol"', 'model_instructions_file = "/z.md"',
     '[projects."/home/u/repo.with.dots"]', 'trust_level = "trusted"',
-    "[ projects ] # comment", '"/under/table" = { trust_level = "trusted" }',
     "[[projects.list]]", 'path = "/array"',
     "[mcp_servers.mail]", 'command = "mail"',
     "[projects_extra]", "kept = true", "",
@@ -525,7 +568,7 @@ test("the reviewer's configuration keeps model settings and drops project trust 
   for (const line of ['model = "gpt-6-astra"', 'model_reasoning_effort = "xhigh"', 'projects_dir = "/kept"', "[profiles.work]", 'model = "gpt-6-sol"',
     "[mcp_servers.mail]", 'command = "mail"', "[projects_extra]", "kept = true"]) assert.ok(kept.split("\n").includes(line), line);
   for (const fragment of ["trust_level", "instructions_file", "/under/table", "/array", "repo.with.dots"]) assert.ok(!kept.includes(fragment), fragment);
-  assert.equal(reviewerConfig('model = "m"\r\n[projects."/r"]\r\ntrust_level = "trusted"\r\n'), 'model = "m"\r');
+  assert.equal(reviewerConfig('model = "m"\r\n[projects."/r"]\r\ntrust_level = "trusted"\r\n'), 'model = "m"\n');
 });
 
 test("channel reviews discard inherited permission policies while retaining selected model settings", () => {
@@ -539,12 +582,12 @@ test("channel reviews discard inherited permission policies while retaining sele
     '[profiles.work]', 'model = "gpt-6-sol"', 'sandbox_mode = "read-only"',
     '[mcp_servers.mail]', 'command = "mail"', '',
   ].join('\n');
-  assert.equal(reviewerConfig(config), config, "standalone configuration behavior remains unchanged");
+  assert.match(reviewerConfig(config), /danger-full-access/);
   const filtered = reviewerConfig(config, { orchestrationChannel: true });
-  assert.equal(filtered, [
+  assert.deepEqual(filtered.split("\n").filter(Boolean), [
     'model = "gpt-6-astra"', 'model_reasoning_effort = "xhigh"',
-    '[profiles.work]', 'model = "gpt-6-sol"', '[mcp_servers.mail]', 'command = "mail"', '',
-  ].join('\n'));
+    '[profiles.work]', 'model = "gpt-6-sol"', '[mcp_servers.mail]', 'command = "mail"',
+  ]);
 });
 
 test("MCP servers are disabled by name, and names a dotted key cannot address fail closed", () => {
@@ -603,6 +646,8 @@ test("under a launcher the shim passes inspection through and isolates only exec
   withEnvironment(t, Object.fromEntries(API_KEY_VARIABLES.map((name) => [name, `other-${name}`])));
   assert.ok(API_KEY_VARIABLES.includes("CODEX_ACCESS_TOKEN"), "Jig refuses automatic selection while an access token is inherited");
   const fakeCodex = fakeProvider(f.scratch, "launched-codex.mjs");
+  withEnvironment(t, { FIXTURE_PROVIDER_SECRET: "unselected-provider-credential" });
+  writeFileSync(path.join(f.sourceHome, "config.toml"), 'model_provider="custom"\n[model_providers.custom]\nenv_key="FIXTURE_PROVIDER_SECRET"\n');
   const inspection = path.join(f.scratch, "inspection.json");
   const fakeJig = path.join(f.scratch, "fake-jig.mjs");
   // Jig selects a different home than the inherited CODEX_HOME; its
@@ -619,18 +664,20 @@ test("under a launcher the shim passes inspection through and isolates only exec
     'import { writeFileSync } from "node:fs";',
     "const argv = process.argv.slice(2);",
     "const forwarded = argv.slice(argv.indexOf('--') + 1);",
-    `const env = { ...process.env, CODEX_HOME: ${JSON.stringify(selectedHome)}, FAKE_CODEX_CAPTURE: ${JSON.stringify(inspection)} };`,
+    `const env = { ...process.env, CODEX_HOME: ${JSON.stringify(selectedHome)} };`,
     "spawnSync(process.env.JIG_CODEX_BIN, ['app-server'], { env, stdio: ['ignore', 'ignore', 'inherit'], input: undefined });",
-    "const result = spawnSync(process.env.JIG_CODEX_BIN, forwarded, { env: { ...env, FAKE_CODEX_CAPTURE: process.env.FAKE_CODEX_CAPTURE }, stdio: 'inherit' });",
+    "const result = spawnSync(process.env.JIG_CODEX_BIN, forwarded, { env, stdio: 'inherit' });",
     "process.exit(result.status ?? 1);",
     "",
   ].join("\n"));
   chmodSync(fakeJig, 0o755);
   const report = await runCodexReview(f.parse(["--launcher", "auto"]), { codexBin: fakeCodex, jigBin: fakeJig });
-  assert.equal(report, "No actionable findings from Codex.");
+  assert.match(report, /^No actionable findings from Codex\./m);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
   const inspected = JSON.parse(readFileSync(inspection, "utf8"));
   assert.deepEqual(inspected.argv, ["app-server"]);
   assert.equal(inspected.home.path, selectedHome, "inspection keeps the selected home");
+  assert.ok(!Object.values(inspected.env).includes("unselected-provider-credential"));
   const launched = f.captured();
   assert.equal(launched.argv[0], "exec");
   assert.ok(launched.argv.includes("--json"));
@@ -662,7 +709,7 @@ test("the installed Codex CLI loads the selected configuration without ambient i
     `[projects.${JSON.stringify(repo)}]`, 'trust_level = "trusted"', "",
   ].join("\n"));
   const privateHome = path.join(f.scratch, "private-home"); mkdirSync(privateHome, { mode: 0o700 });
-  assert.equal(prepareHome(f.sourceHome, privateHome), true);
+  prepareHome(f.sourceHome, privateHome);
   const pinned = pinnedOverrides(buildCodexArgs({}, { repoRoot: repo }, path.join(f.scratch, "unused.txt")));
   const context = { cwd: repo, privateHome, deadlineAt: Date.now() + 120_000, signal: null, environment: { ...process.env, HOME: f.userHome } };
   const markers = ["PROBE_REPO_AGENTS", "PROBE_REPO_SKILL", "PROBE_DEEP_SKILL", "PROBE_CODEX_SKILL", "PROBE_USER_SKILL", "PROBE_CONFIG_INSTRUCTIONS"];

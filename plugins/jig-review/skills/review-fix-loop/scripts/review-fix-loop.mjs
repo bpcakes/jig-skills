@@ -17,8 +17,8 @@ import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-ru
 import { isExcludedPath } from "../../panel-review/scripts/review-exclusions.mjs";
 import { groupRunning, killOwned, ownedAlive } from "./process-ownership.mjs";
 import { assertValidationSandbox, defaultValidationSandbox, validationSandboxCommand } from "./validation-sandbox.mjs";
-import { cancelJob, commandEnvironment, commandSucceeded, executableCommand, launchJob, recoverSettlement, resultEnvelope } from "./job-runtime.mjs";
-import { preflightExecutables, supportsAutoLauncher } from "../../panel-review/scripts/provider-launch.mjs";
+import { bundledProviderBridge, cancelJob, commandEnvironment, commandSucceeded, executableCommand, launchJob, recoverSettlement, resultEnvelope } from "./job-runtime.mjs";
+import { findExecutable, preflightExecutables, resolveCursorExecutable, supportsAutoLauncher } from "../../panel-review/scripts/provider-launch.mjs";
 import { assertHostRuntime, codexEfforts, withDefaultLaunchers } from "../../panel-review/scripts/review-options.mjs";
 import { assertResult, resultSchema, SEVERITY_RANK as severity } from "./assignment-schema.mjs";
 import { assertStorage, storageLimits, storedBytes } from "./storage-budget.mjs";
@@ -206,13 +206,26 @@ function assertLegacyAdmission(root, runsRoot) {
   catch (error) { throw activeReferenceError(active, reference.directory, error); }
   if (!isSettled(prior)) throw new Error(`Resume the active run: ${reference.directory}`);
 }
+const BUNDLED_EXECUTABLES = Object.freeze({ claude: "claude", codex: "codex", antigravity: "agy" });
+
+function reviewerAvailable(provider, run) {
+  if (!provider.command) return provider.id === "codex";
+  const request = { role: "review", assignment: { provider: provider.id }, cwd: run.root, environmentFrom: run.config.environmentFrom?.review };
+  if (!provider.bundled) return executableCommand({ ...request, command: provider.command });
+  const environment = commandEnvironment(request);
+  if (provider.id === "cursor") return Boolean(resolveCursorExecutable(run.root, environment));
+  const executable = environment[`JIG_${provider.id.toUpperCase()}_BIN`] ?? BUNDLED_EXECUTABLES[provider.id];
+  const launcher = run.options.review[provider.id]?.launcher ?? "none";
+  return preflightExecutables(provider.id, launcher, executable, environment)
+    .every(command => findExecutable(command, run.root, environment));
+}
+
 // Codex without a command is the host's native subagent unless the reviewer entry
 // or --codex-runtime selects the bundled CLI bridge. The effective runtime is
 // resolved once, so dispatch, preflight, launcher and effort validation agree:
 // a configured native entry cannot silently drop a requested launcher, and a
 // configured CLI entry cannot admit a native-only effort. A Claude Code host has
 // no Codex subagent, so a native entry there would be a mislabeled Claude review.
-const BUNDLED_EXECUTABLES = Object.freeze({ claude: "claude", codex: "codex", cursor: "cursor-agent", antigravity: "agy" });
 function codexRuntime(provider, options) {
   const selected = options.review.codex ?? {};
   const runtime = provider.runtime ?? selected.runtime ?? "native";
@@ -233,7 +246,7 @@ function configure(options, config, cwd) {
     else if (provider.id === "codex") assertHostRuntime(options.review.host, provider.runtime);
     const bundled = !provider.command && (provider.id !== "codex" || provider.runtime === "cli");
     return bundled ? { ...provider, bundled: true,
-      command: [process.execPath, fileURLToPath(new URL("./provider-bridge.mjs", import.meta.url)), provider.id] } : provider;
+      command: [process.execPath, bundledProviderBridge, provider.id] } : provider;
   });
   if (!reviewers.length || new Set(reviewers.map(p => p.id)).size !== reviewers.length) throw new Error("Reviewer capabilities must have unique provider IDs.");
   for (const provider of reviewers) {
@@ -668,6 +681,7 @@ function completeIssue(run) {
   const timeoutMs = run.config.timeoutMs ?? (bundledReview ? DEFAULT_REVIEW_WORKER_TIMEOUT_MS : 300000);
   const assignment = { id, role, fingerprint: run.fingerprint.fingerprint, scope: { ...run.fingerprint, repoRoot: overlay },
     repository: overlay, contract: contractOf(run), ...extra, timeoutMs, fixMode: run.options.fixMode, commitMode: run.options.commitMode };
+  if (bundledReview && ["cursor", "codex"].includes(extra.provider)) assignment.sourceRepository = run.root;
   if (run.options.commitMode === "per-round" && run.fingerprint.checkoutClean) {
     const base = run.initialFingerprint.mergeBaseOid;
     assignment.commitRange = { base, tip: run.fingerprint.headOid, range: `${base}..${run.fingerprint.headOid}` };
@@ -1677,18 +1691,7 @@ async function advanceLocked(run, { stopPublication = false } = {}) {
     }
     if (run.phase === "INIT") transition(run, "PREFLIGHT", "Contract and scope pinned.");
     else if (run.phase === "PREFLIGHT") {
-      run.capabilities = run.config.reviewers.map(p => {
-        const request = { role: "review", assignment: { provider: p.id }, cwd: run.root, environmentFrom: run.config.environmentFrom?.review };
-        // Bundled bridges need the provider CLI, or the Jig launcher that selects its
-        // home plus whatever the adapter still runs directly.
-        const environment = commandEnvironment(request);
-        const executable = environment[`JIG_${p.id.toUpperCase()}_BIN`] ?? BUNDLED_EXECUTABLES[p.id];
-        const executables = p.bundled ? preflightExecutables(p.id, run.options.review[p.id]?.launcher ?? "none", executable, environment) : null;
-        const available = !p.command ? p.id === "codex"
-          : p.bundled ? executables.every(executable => executableCommand({ ...request, command: [executable] }))
-          : executableCommand({ ...request, command: p.command });
-        return { ...p, available };
-      });
+      run.capabilities = run.config.reviewers.map(provider => ({ ...provider, available: reviewerAvailable(provider, run) }));
       const unavailable = run.options.explicitReviewers ? run.options.review.reviewers.filter(id => !run.capabilities.some(p => p.id === id && p.available)) : [];
       if (unavailable.length) { transition(run, "REVIEW_INCOMPLETE", `Explicitly selected providers are unavailable: ${unavailable.join(", ")}. Install their CLI or configure a command.`, { unavailable }); return run; }
       if (run.options.reviewPolicy === "strict" && run.capabilities.filter(p => p.available).length < 2) {

@@ -4,6 +4,58 @@
 // capability preflight, so the controller checks the executable that will run.
 import { spawnSync } from "node:child_process";
 
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { userInfo } from "node:os";
+
+const unavailablePath = new Set(["ENOENT", "ENOTDIR", "EACCES", "ELOOP", "ENAMETOOLONG"]);
+
+// Resolve against the assignment's cwd and PATH before an adapter detaches.
+export function findExecutable(executable, cwd, environment = process.env) {
+  const dirs = executable.includes("/") ? [""] : (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter);
+  for (const dir of dirs) {
+    const file = path.resolve(cwd, dir, executable);
+    try {
+      accessSync(file, constants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch (error) {
+      if (!unavailablePath.has(error.code)) throw error;
+    }
+  }
+  return null;
+}
+
+// A pinned release needs its sibling runtime even when another version is
+// active. Identify the installation relative to the OS account, never $HOME.
+export function cursorReleaseDirectory(executable, account) {
+  try {
+    const home = realpathSync((account ?? userInfo()).homedir);
+    const release = path.dirname(executable);
+    if (path.basename(executable) === "cursor-agent"
+        && path.dirname(release) === path.join(home, ".local/share/cursor-agent/versions")
+        && realpathSync(executable) === executable
+        && ["cursor-agent", "node", "index.js"].every(name => lstatSync(path.join(release, name)).isFile())) return release;
+  } catch { /* Standalone executables need no release directory. */ }
+  return null;
+}
+
+export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN, sourceRepository = repository) {
+  const searchPath = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
+  if (override == null && !searchPath.length) return null;
+  const selected = override != null ? findExecutable(override, sourceRepository, env)
+    : findExecutable("cursor-agent", repository, { PATH: searchPath.join(path.delimiter) });
+  if (!selected) return null;
+  const executable = realpathSync(selected);
+  if (override == null) {
+    const roots = [sourceRepository, repository].map(file => realpathSync(file));
+    const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
+    if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected)))) return null;
+  }
+  const distribution = cursorReleaseDirectory(executable);
+  // Host-mode overrides keep their invocation name (including multicall shims).
+  return { executable: override == null ? executable : selected, distribution, installedLoginCandidate: override == null && distribution !== null };
+}
+
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
 const LAUNCHER_COMMANDS = Object.freeze({ claude: "claude", codex: "codex" });
 const DEFAULT_LAUNCHER_BIN = "jig";
@@ -11,8 +63,8 @@ const DEFAULT_LAUNCHER_BIN = "jig";
 // Session markers that a Claude Code or Codex parent sets for its own child
 // processes. A reviewer is an independent CLI session: inheriting these would
 // attach it to the parent's messaging socket, session identity, effort, or
-// sandbox state. Provider configuration such as CLAUDE_CONFIG_DIR, CODEX_HOME,
-// and credential variables is deliberately retained.
+// sandbox state. The allowlist below keeps these markers out of every
+// provider process and admits only the selected provider’s configuration.
 const PARENT_SESSION_VARIABLES = Object.freeze([
   "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
@@ -61,7 +113,7 @@ function supportsAutoLauncher(provider, { inherited = process.env, cwd = process
   assertLauncherProvider(provider);
   try {
     const result = spawnSync(launcherBinary(inherited), [provider, "launch", "--help"], {
-      cwd, env: childEnvironment(inherited), encoding: "utf8", timeout: timeoutMs,
+      cwd, env: childEnvironment(inherited, {}, provider), encoding: "utf8", timeout: timeoutMs,
       killSignal: "SIGKILL", maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"],
     });
     const help = result.stdout ?? "";
@@ -100,11 +152,29 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
   };
 }
 
-// Environment for an independent provider process: the parent's session markers
-// removed, explicit overrides applied (null removes a variable).
-function childEnvironment(inherited = process.env, overrides = {}) {
-  const environment = { ...inherited };
-  for (const name of PARENT_SESSION_VARIABLES) delete environment[name];
+// Unknown parent variables, including cloud credentials and loader settings,
+// stay out of the provider process. Only its own authentication is passed.
+export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
+// The Cursor adapter inspects these locations before staging evidence. The
+// provider itself receives none of them.
+export const credentialFileVariables = ["GOOGLE_APPLICATION_CREDENTIALS", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG"];
+export function credentialFilePaths(name, value) {
+  if (!value) return [];
+  return name === "KUBECONFIG" ? value.split(path.delimiter).filter(Boolean) : [value];
+}
+const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
+export const providerVariables = {
+  claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NODE_EXTRA_CA_CERTS"],
+  codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"],
+  cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
+  antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+};
+
+function childEnvironment(inherited = process.env, overrides = {}, provider) {
+  const names = [...runtimeVariables, ...(providerVariables[provider] ?? [])];
+  const environment = Object.fromEntries(names.filter(name => inherited[name] !== undefined)
+    .map(name => [name, inherited[name]]));
   for (const [name, value] of Object.entries(overrides)) {
     if (value == null) delete environment[name];
     else environment[name] = value;

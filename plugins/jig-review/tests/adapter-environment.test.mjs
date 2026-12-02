@@ -1,6 +1,7 @@
+import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -27,38 +28,54 @@ for (const provider of ["claude", "cursor", "antigravity"]) for (const redirect 
     const fingerprint = await captureFingerprint({ cwd: requested, scope: "working-tree", excludePaths });
     const alternate = path.join(directory, "alternate-index");
     execFileSync("git", ["read-tree", "HEAD"], { cwd: requested, env: { ...process.env, GIT_INDEX_FILE: alternate } });
-    const fake = path.join(directory, "provider"), capture = path.join(directory, "capture.json");
+    const fake = path.join(directory, "provider.mjs"), capture = path.join(directory, "capture.json");
     writeFileSync(fake, `#!${process.execPath}
-const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
-(async()=>{
-let input='';for await(const chunk of process.stdin)input+=chunk;
-// Antigravity starts in the private directory and reaches the repository only by its read rule.
-const args=process.argv.slice(2), at=args.indexOf('--add-dir'), st=args.indexOf('--settings'), dir=at>=0?args[at+1]:st>=0?process.cwd():null;
-const repo=st<0?[]:['-C',JSON.parse(args[st+1]).permissions.allow[0].slice('read_file('.length,-1)];
-const pages=dir?fs.readdirSync(dir).filter(n=>n.endsWith('.md')).map(n=>fs.readFileSync(path.join(dir,n),'utf8')).join('\\n'):'';
-fs.writeFileSync(process.env.JIG_TEST_CAPTURE,JSON.stringify({evidence:input+'\\n'+pages,root:cp.execFileSync('git',[...repo,'rev-parse','--show-toplevel'],{encoding:'utf8'}).trim(),staged:cp.execFileSync('git',[...repo,'diff','--cached'],{encoding:'utf8'}),gitDir:process.env.GIT_DIR,index:process.env.GIT_INDEX_FILE,configCount:process.env.GIT_CONFIG_COUNT,credential:process.env.ANTHROPIC_API_KEY}));
-console.log(${JSON.stringify({ claude: JSON.stringify({ result: 'No findings.' }), antigravity: JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }) }[provider] ?? 'No findings.')});
-})();
+import { spawnSync } from 'node:child_process';
+import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
+process.stdin.resume();
+const args = process.argv.slice(2);
+const settings = args.includes('--settings') ? JSON.parse(args[args.indexOf('--settings') + 1]) : null;
+const directory = args.includes('--add-dir') ? args[args.indexOf('--add-dir') + 1] : process.cwd();
+const evidence = readEvidence(directory);
+const repoArgs = settings ? ['-C', settings.permissions.allow[0].slice('read_file('.length, -1)] : [];
+const git = (...args) => spawnSync('git', [...repoArgs, ...args], { encoding: 'utf8' });
+const root = git('rev-parse', '--show-toplevel');
+const observation = JSON.stringify({
+  evidence: evidence.text, root: root.status === 0 ? root.stdout.trim() : null,
+  staged: git('diff', '--cached').stdout, gitDir: process.env.GIT_DIR,
+  index: process.env.GIT_INDEX_FILE, configCount: process.env.GIT_CONFIG_COUNT,
+  claudeKey: process.env.ANTHROPIC_API_KEY, cursorKey: process.env.CURSOR_API_KEY,
+  googleKey: process.env.GEMINI_API_KEY, fixtureVariable: process.env.JIG_TEST_CAPTURE, unknownCredential: process.env.FIXTURE_DATABASE_TOKEN
+});
+sendReport(${JSON.stringify(provider)}, withCoverage(observation, evidence.reviewed));
 `);
     chmodSync(fake, 0o755);
     const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
     const result = spawnSync(process.execPath, [cli, "--cwd", requested, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "15000", ...excludePaths.flatMap(p => ["--exclude-path", p])], {
-      env: { ...process.env, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, ANTHROPIC_API_KEY: "synthetic-test-credential",
+      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
         ...(redirect === "pathspecs" ? { GIT_LITERAL_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" } : { GIT_INDEX_FILE: redirect === "index" ? alternate : path.join(other, ".git/index") }),
         ...(redirect === "repository" ? { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other } : {}),
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.filemode", GIT_CONFIG_VALUE_0: "false" },
       encoding: "utf8", timeout: 20000,
     });
     assert.equal(result.status, 0, result.stderr);
-    const observed = JSON.parse(readFileSync(capture, "utf8"));
-    assert.equal(realpathSync(observed.root), requested);
+    const observed = JSON.parse(result.stdout.split("\n").find(line => line.startsWith("{")));
+    assert.equal(observed.unknownCredential, undefined, "unrelated database credential reached provider");
+    if (provider === "cursor") {
+      assert.equal(observed.root, null);
+    } else {
+      assert.equal(realpathSync(observed.root), requested);
+      assert.match(observed.staged, /REQUESTED_STAGED/);
+    }
+    assert.equal(observed.claudeKey, provider === "claude" ? "fixture-claude-key" : undefined);
+    assert.equal(observed.cursorKey, provider === "cursor" ? "fixture-cursor-key" : undefined);
+    assert.equal(observed.googleKey, provider === "antigravity" ? "fixture-gemini-key" : undefined);
     assert.match(observed.evidence, /REQUESTED_WORKTREE/);
     assert.match(observed.evidence, /REQUESTED_STAGED/);
     assert.doesNotMatch(observed.evidence, /UNRELATED_SECRET/);
     assert.doesNotMatch(observed.evidence, /EXCLUDED_SYNTHETIC_CONTENT/);
-    assert.match(observed.staged, /REQUESTED_STAGED/);
     assert.equal(observed.gitDir, undefined); assert.equal(observed.index, undefined); assert.equal(observed.configCount, undefined);
-    assert.equal(observed.credential, "synthetic-test-credential");
+    assert.equal(observed.fixtureVariable, undefined);
     assert.equal((await captureFingerprint({ cwd: requested, scope: "working-tree", excludePaths })).fingerprint, fingerprint.fingerprint);
   });
 }

@@ -5,11 +5,11 @@ import { readBrief } from "./review-brief.mjs";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { normalizeClaudeConfigDir } from "./claude-config.mjs";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
-import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
+import { channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 
 import {
   buildReviewPrompt,
@@ -250,10 +250,10 @@ async function runClaudeReview(options, dependencies = {}) {
   const scope = await resolveScope(options, { deadlineAt, signal });
   assertScopeMatchesFingerprint(scope, initialFingerprint);
   options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-  const evidence = new ReviewEvidence({ deadlineAt, signal });
+  const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
   try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
-    if (dependencies.parseReport) evidence.requireComplete(context);
+    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
+    if (dependencies.parseReport) requireCompleteCapture(context);
     const prompt = buildReviewPrompt(scope, context, { taskBrief, orchestrationChannel: options.orchestrationChannel,
       orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
     const claudeBin = dependencies.claudeBin ?? process.env.JIG_CLAUDE_BIN ?? "claude";
@@ -269,10 +269,13 @@ async function runClaudeReview(options, dependencies = {}) {
     const result = await runCommand(launch.command, launch.args, {
       cwd: scope.repoRoot,
       input: prompt,
+      providerExecution: true,
       timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
       maxBuffer: MAX_CLAUDE_OUTPUT_BYTES,
       signal,
       env: gitEnvironment(childEnvironment(process.env, {
+        ...channelEnvironment(options.orchestrationChannel),
+        ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
         ...(options.configDir == null ? {} : { CLAUDE_CONFIG_DIR: options.configDir }),
         ...(options.launcher !== "none" || options.configDir != null
           // Inherited credentials or provider routing must not bypass the selected subscription.
@@ -284,11 +287,11 @@ async function runClaudeReview(options, dependencies = {}) {
             CLAUDE_CODE_USE_FOUNDRY: null,
           }
           : {}),
-      })),
+      }, "claude")),
     });
     await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
     const report = parseClaudeResult(result.stdout);
-    return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
+    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
     evidence.cleanup();
   }

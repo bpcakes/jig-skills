@@ -141,7 +141,7 @@ Plugin: `jig-review` · [Browse files](plugins/jig-review)
 | [panel-review](plugins/jig-review/skills/panel-review/SKILL.md) | Runs independent reviews over the same Git changes and merges their findings. Claude plus Codex is the default; Cursor and Antigravity are opt-in. | Combined findings |
 | [review-fix-loop](plugins/jig-review/skills/review-fix-loop/SKILL.md) | Runs a persisted controller for ordinary review-and-fix requests, with a pinned task contract, one commit per repair round by default, local validation, and independent terminal reviews of the full fixed-base range. | Code changes and run record |
 
-Both skills run in Codex and Claude Code. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor workspace trust does not isolate project hooks, and Antigravity still loads the user's own global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
+Both skills run in Codex and Claude Code. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor runs against private evidence pages with its own CLI configuration. Antigravity loads the user's global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
 
 ## Installation
 
@@ -275,7 +275,7 @@ Start with an authenticated Codex or Claude Code installation. Marketplace insta
 | Panel review and review-fix loop | Node.js ≥ 22, in Codex or Claude Code. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
 | Review-fix controller | Git ≥ 2.42; Linux `flock` or macOS Python 3. Uses the existing project's validation environment; isolated validation is opt-in. |
 | Claude pass in panel review | Installed, authenticated [Claude Code](https://claude.ai/code) CLI |
-| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
+| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed Codex CLI with `auth.json` in the selected home or, for a direct launch, the selected model provider’s `env_key` credential |
 | Account selection per launch (`--claude-launcher`, `--codex-launcher`) | [Jig](https://github.com/bpcakes/jig-sh) `jig` CLI from a release that includes `launch --auto` (newer than 0.8.0) |
 | Cursor pass in panel review | Installed, authenticated [Cursor Agent](https://cursor.com/) CLI |
 | Antigravity pass in panel review | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`). The optional sandboxed shell needs unprivileged user namespaces on Linux. |

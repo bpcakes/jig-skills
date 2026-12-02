@@ -3,22 +3,19 @@
 import { readBrief } from "./review-brief.mjs";
 
 import {
-  accessSync,
-  constants,
   mkdirSync,
   readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
-import { childEnvironment } from "./provider-launch.mjs";
+import { childEnvironment, findExecutable } from "./provider-launch.mjs";
 
 import { resolveAntigravityOptions } from "./review-options.mjs";
 import {
@@ -214,25 +211,6 @@ async function assertOutsideWorkTrees(directory, options) {
   }
 }
 
-// Capability preflight resolves a relative executable, and a relative PATH
-// entry, against the reviewed repository, where the other adapters run.
-// Antigravity starts in the private directory instead, so such a file is named
-// absolutely; anything else is left to the ordinary PATH search.
-function resolveExecutable(executable, repoRoot, environment = process.env) {
-  if (executable.includes("/")) return path.resolve(repoRoot, executable);
-  for (const directory of (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter)) {
-    const candidate = path.resolve(repoRoot, directory, executable);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (!statSync(candidate).isFile()) continue;
-    } catch {
-      continue;
-    }
-    return path.isAbsolute(directory) ? executable : candidate;
-  }
-  return executable;
-}
-
 // Whatever the write rules say, the terminal sandbox lets commands write to
 // these tool-cache locations; only a rule that names one takes it away
 // (measured with agy 1.5.16). The macOS sandbox also leaves /tmp writable. The
@@ -422,7 +400,7 @@ async function runAntigravityReview(options, dependencies = {}) {
   const gitCommonDirectory = sandbox
     ? await gitText(scope.repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { deadlineAt, signal })
     : null;
-  const evidence = new ReviewEvidence({ deadlineAt, signal });
+  const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
 
   try {
     // The temporary directory is often reached through a symbolic link, as on
@@ -438,7 +416,7 @@ async function runAntigravityReview(options, dependencies = {}) {
       gitCommonDirectory,
       readPaths,
     });
-    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
+    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
     const context = collected.evidence ? {
       ...collected,
       evidence: {
@@ -446,7 +424,7 @@ async function runAntigravityReview(options, dependencies = {}) {
         manifestPath: path.join(workspace, path.basename(collected.evidence.manifestPath)),
       },
     } : collected;
-    if (dependencies.parseReport) evidence.requireComplete(context);
+    if (dependencies.parseReport) requireCompleteCapture(context);
     let listing = null;
     if (sandbox) {
       // The sandbox keeps $TMPDIR and $XDG_CACHE_HOME writable; both point at
@@ -463,10 +441,11 @@ async function runAntigravityReview(options, dependencies = {}) {
       toolingNotes: toolingNotes(options, scope, workspace, listing, readPaths),
     }) + (dependencies.promptSuffix ?? "");
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    const antigravityBin = resolveExecutable(
+    const antigravityBin = findExecutable(
       dependencies.antigravityBin ?? process.env.JIG_ANTIGRAVITY_BIN ?? "agy",
       scope.repoRoot,
     );
+    if (!antigravityBin) throw new Error("ENOENT: Antigravity executable unavailable.");
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const result = await runCommand(
       antigravityBin,
@@ -478,7 +457,8 @@ async function runAntigravityReview(options, dependencies = {}) {
         env: gitEnvironment(childEnvironment(process.env, {
           PWD: workspace,
           ...(sandbox ? { TMPDIR: path.join(workspace, SCRATCH_NAME), XDG_CACHE_HOME: path.join(workspace, SCRATCH_NAME) } : {}),
-        })),
+        }, "antigravity")),
+        providerExecution: true,
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_ANTIGRAVITY_OUTPUT_BYTES,
         signal,
@@ -500,7 +480,7 @@ async function runAntigravityReview(options, dependencies = {}) {
       signal,
     );
     const report = parseAntigravityResult(result.stdout);
-    return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
+    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
     removeEvidence(evidence);
   }

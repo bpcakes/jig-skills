@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { captureDiff } from "./diff-evidence.mjs";
@@ -8,20 +8,39 @@ const PAGE_BYTES = 16 * 1024;
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVIDENCE_PAGES = 2048;
 
+// Provider formatting failures may improve on the controller's next attempt.
+// Keep quoted model text and metadata out of provider error classification.
+function responseError(message) {
+  return Object.assign(new Error(message), { providerError: "", reportError: true });
+}
+
+// Anchor the trailer at the last opening tag. Findings may quote the prompt
+// or a repository file containing an earlier example of the same protocol.
+function coverageFooter(report) {
+  const end = report.trimEnd();
+  const start = end.lastIndexOf("<review-coverage>");
+  if (start < 0 || !end.endsWith("</review-coverage>")) return null;
+  return { start, json: end.slice(start + "<review-coverage>".length, -"</review-coverage>".length) };
+}
+
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
-  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES } = {}) {
-    this.directory = mkdtempSync(path.join(os.tmpdir(), "jig-review-evidence-"));
+  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, requireReceipts = false, isolatedWorkspace = false, omitEnvFiles = false } = {}) {
+    this.root = mkdtempSync(path.join(os.tmpdir(), "jig-review-evidence-"));
+    if (isolatedWorkspace) this.root = realpathSync(this.root);
+    this.directory = isolatedWorkspace ? path.join(this.root, "workspace") : this.root;
+    if (isolatedWorkspace) mkdirSync(this.directory, { mode: 0o700 });
     this.deadlineAt = deadlineAt;
     this.signal = signal;
     this.maxBytes = maxBytes;
     this.bytes = 0;
     this.receipts = new Map();
     this.limitations = new Set();
-    this.required = false;
+    this.required = requireReceipts;
+    this.omitEnvFiles = omitEnvFiles;
     this.cleanup = () => {
-      rmSync(this.directory, { recursive: true, force: true });
+      rmSync(this.root, { recursive: true, force: true });
       process.removeListener("exit", this.cleanup);
     };
     process.once("exit", this.cleanup);
@@ -103,13 +122,14 @@ class ReviewEvidence {
     }
   }
 
-  startDiff(section) {
+  startDiff(section, protectedFile) {
     const stream = this.start(section);
     const omit = (reason) => {
       this.required = true;
       this.limitations.add(`${section}: ${reason}`);
     };
     const diff = captureDiff({
+      omitEnvFiles: this.omitEnvFiles, protectedFile,
       checkTime: () => this.checkTime(),
       omit,
       accept: (patch, label) => {
@@ -145,50 +165,46 @@ class ReviewEvidence {
     };
   }
 
-  finish(scope, context) {
+  finish(scope, context, fingerprint) {
     if (!this.required) return context;
     this.checkTime();
+    if (!this.receipts.size && !context.incomplete && !context.limitations.length && !this.limitations.size) {
+      if (fingerprint?.hasChanges === false) {
+        this.add("Verified empty scope", `Git reported no changes in the selected scope: ${scope.label}.\n`);
+      } else {
+        this.limitations.add("No evidence pages captured and the pinned scope was not verified empty.");
+      }
+    }
     const limitations = [...new Set([...context.limitations, ...this.limitations])];
+    const incomplete = Boolean(context.incomplete || limitations.length);
     const manifestPath = path.join(this.directory, "manifest.json");
     writeFileSync(manifestPath, JSON.stringify({
       version: 1, repository: scope.repoRoot, target: scope.label,
       pageCount: this.receipts.size,
       pages: "page-0001.json through page-NNNN.json, numbered consecutively",
       encoding: "Join textFragments without separators, then consecutive parts of each section. Diff paths are relative to the named repository/submodule, not this temporary directory.",
-      captureComplete: limitations.length === 0, limitations,
+      captureComplete: !incomplete, limitations,
     }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
     return {
       ...context,
       // Do not send a near-limit preview AND ask the model to read it again in
       // pages. The manifest is the entrypoint for every section in this mode.
       text: "[Review evidence is in the paged manifest supplied above.]",
-      incomplete: limitations.length > 0, truncated: limitations.length > 0,
+      incomplete, truncated: incomplete,
       limitations, evidence: { manifestPath, pageCount: this.receipts.size },
     };
   }
 
-  requireComplete(context) {
-    if (context.incomplete) throw Object.assign(
-      new Error("Incomplete review evidence cannot produce a complete structured review."),
-      { code: "INCOMPLETE_REVIEW_EVIDENCE" },
-    );
-  }
-
-  structuredReport(report, context) {
-    this.requireComplete(context);
-    if (!context.evidence) return report;
-    this.annotateReport(report, context, { requireComplete: true });
-    return report.replace(/<review-coverage>\s*[\s\S]*?<\/review-coverage>\s*$/, "").trim();
-  }
-
-  annotateReport(report, context, { requireComplete = false } = {}) {
-    if (!context.evidence) return report;
-    const match = report.match(/<review-coverage>\s*([\s\S]*?)\s*<\/review-coverage>\s*$/);
+  assessReport(report, context) {
+    const match = coverageFooter(report);
     const reviewed = new Set();
+    let verdict;
     let invalid = !match;
     if (match) {
       try {
-        const entries = JSON.parse(match[1]).reviewed;
+        const footer = JSON.parse(match.json);
+        verdict = footer.verdict;
+        const entries = footer.reviewed;
         if (!Array.isArray(entries)) throw new Error("Missing reviewed pages");
         for (const entry of entries) {
           if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
@@ -197,21 +213,47 @@ class ReviewEvidence {
           } else reviewed.add(entry.id);
         }
       } catch { invalid = true; }
-      report = report.slice(0, match.index).trim();
+      report = report.slice(0, match.start).trim();
     }
-    if (!report) throw new Error("Reviewer returned coverage without a review report.");
-    const missing = [...this.receipts.keys()].filter((id) => !reviewed.has(id));
-    const limited = invalid || missing.length > 0 || context.incomplete;
-    if (requireComplete && limited) throw new Error("Structured review requires complete valid coverage receipts.");
-    const notes = [
-      `Evidence coverage: ${limited ? "limited" : "reviewer-attested"}; ${reviewed.size}/${this.receipts.size} pages reported reviewed with valid receipts.`,
-      "Receipts attest page access and the reviewer's coverage claim, not review quality. Scope fingerprint status is separate.",
-    ];
-    if (invalid) notes.push("Coverage receipt missing or invalid; complete coverage is not verified.");
-    if (missing.length) notes.push(`Pages without review attestation: ${missing.join(", ")}.`);
-    if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.join("; ")}.`);
-    return `${report}\n\n${notes.join("\n")}`;
+    const missing = [...this.receipts.keys()].filter(id => !reviewed.has(id));
+    const total = this.receipts.size;
+    const complete = reviewed.size > 0 && !missing.length && !invalid && !context.incomplete;
+    const coverage = complete ? "reviewer-attested" : reviewed.size ? "limited" : "none";
+    return { body: report, verdict, coverage, reviewed: reviewed.size, total, invalid, missing, context };
   }
+}
+
+export function incompleteReviewEvidence(message) {
+  return Object.assign(new Error(message), { code: "INCOMPLETE_REVIEW_EVIDENCE" });
+}
+
+export function requireCompleteCapture(context) {
+  if (context.incomplete) throw incompleteReviewEvidence("Incomplete review evidence cannot produce a complete structured review.");
+}
+
+// Structured assignments define success/refusal in their result schema. Panel
+// reports use the footer verdict. Both consume the same receipt assessment.
+export function reviewResult(assessment, parseReport) {
+  const { body, verdict, coverage, reviewed, total, invalid, missing, context } = assessment;
+  if (!body) throw responseError("Reviewer returned coverage without a review report.");
+  if (parseReport) {
+    const result = parseReport(body);
+    if (result?.error !== undefined) return result;
+    requireCompleteCapture(context);
+    if (!context.evidence) throw responseError("Structured review requires a paged evidence manifest.");
+    if (coverage !== "reviewer-attested") throw responseError("No review: structured review requires complete valid coverage receipts.");
+    return result;
+  }
+  if (!reviewed) throw responseError(`No review: evidence coverage limited; 0/${total} pages verified.`);
+  if (!["clean", "findings"].includes(verdict)) throw responseError("No review: missing completion verdict or reviewer refused the assignment.");
+  const notes = [
+    `Evidence coverage: ${coverage}; ${reviewed}/${total} pages reported reviewed with valid receipts.`,
+    "Receipts attest page access and the reviewer's coverage claim, not review quality. Scope fingerprint status is separate.",
+  ];
+  if (invalid) notes.push("Coverage receipt missing or invalid; complete coverage is not verified.");
+  if (missing.length) notes.push(`Pages without review attestation: ${missing.join(", ")}.`);
+  if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.join("; ")}.`);
+  return `${body}\n\n${notes.join("\n")}`;
 }
 
 export { ReviewEvidence };
