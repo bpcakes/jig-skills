@@ -2,9 +2,10 @@ import { closeSync, existsSync, fsyncSync, linkSync, openSync, unlinkSync } from
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { json, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
-import { findExecutable, PROXY_VARIABLES } from "../../panel-review/scripts/provider-launch.mjs";
+import { credentialFilePaths, credentialFileVariables, findExecutable, providerVariables, PROXY_VARIABLES } from "../../panel-review/scripts/provider-launch.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
 // The same cwd/PATH rules are used for capability checks and actual spawn.
@@ -103,17 +104,27 @@ const localEnvironment = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "L
   "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "JAVA_HOME", "GOPATH", "GOENV", "GOCACHE", "GOMODCACHE",
   "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC", "RUSTFLAGS", "NVM_DIR", "VIRTUAL_ENV", "PYENV_ROOT", "UV_CACHE_DIR",
   ...PROXY_VARIABLES];
-// Every credential or profile variable each provider CLI honors, so an explicitly
-// configured account reaches the worker; the adapters remove the credentials
-// again when a launcher or explicit home selects a different account.
-// JIG_LAUNCHER_BIN names the Jig executable for launcher-selected homes.
-const providerEnvironment = { claude: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "JIG_LAUNCHER_BIN"],
-  codex: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "JIG_LAUNCHER_BIN"], cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "AGENT_CLI_CREDENTIAL_STORE", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"],
-  antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"] };
+const adapterVariables = {
+  claude: ["JIG_LAUNCHER_BIN"],
+  codex: ["JIG_LAUNCHER_BIN"],
+  cursor: ["AGENT_CLI_CREDENTIAL_STORE", "CURSOR_CONFIG_DIR", "CURSOR_DATA_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"],
+};
+export const bundledProviderBridge = fileURLToPath(new URL("./provider-bridge.mjs", import.meta.url));
 export function commandEnvironment(request, inherited = process.env) {
+  const provider = ["review", "adjudicate"].includes(request.role) ? request.assignment.provider : undefined;
+  const stagesCursorEvidence = provider === "cursor" && request.command?.[1] === bundledProviderBridge && request.command[2] === "cursor";
   const names = new Set([...localEnvironment, ...(request.environmentFrom ?? []),
-    ...(["review", "adjudicate"].includes(request.role) ? providerEnvironment[request.assignment.provider] ?? [] : [])]);
-  return gitEnvironment({ ...Object.fromEntries([...names].filter(name => inherited[name] !== undefined).map(name => [name, inherited[name]])),
+    ...(providerVariables[provider] ?? []), ...(adapterVariables[provider] ?? []), ...(stagesCursorEvidence ? credentialFileVariables : [])]);
+  const environment = gitEnvironment({ ...Object.fromEntries([...names].filter(name => inherited[name] !== undefined).map(name => [name, inherited[name]])),
     ...request.environment, CI: "1" });
+  if (stagesCursorEvidence) {
+    // The adapter runs from the assignment cwd. Anchor inherited credential
+    // locators while the caller's working directory is still available.
+    for (const name of credentialFileVariables) {
+      if (!environment[name]) continue;
+      const cwd = Object.hasOwn(request.environment ?? {}, name) ? request.cwd ?? process.cwd() : process.cwd();
+      environment[name] = credentialFilePaths(name, environment[name]).map(file => path.resolve(cwd, file)).join(path.delimiter);
+    }
+  }
+  return environment;
 }

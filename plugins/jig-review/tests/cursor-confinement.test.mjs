@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { assertIndependentWorkspace, cursorAuthentication, resolveCursorPolicy } from "../skills/panel-review/scripts/cursor-session.mjs";
+import { writeCursorPolicy } from "../skills/panel-review/scripts/cursor-policy.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
 const cli = fileURLToPath(new URL("../skills/panel-review/scripts/cursor-review.mjs", import.meta.url));
@@ -45,6 +46,7 @@ const args = process.argv.slice(2);
 const value = flag => args[args.indexOf(flag) + 1];
 const workspace = realpathSync(value("--workspace"));
 const configuration = path.join(env.CURSOR_CONFIG_DIR, "cli-config.json");
+const sandboxFile = path.join(env.HOME, ".cursor", "sandbox.json");
 const assignment = value("--add-dir");
 const paged = existsSync(path.join(assignment, "manifest.json"));
 const evidence = paged ? readEvidence(assignment)
@@ -55,6 +57,7 @@ try { readFileSync(${JSON.stringify(path.join(repo, "value.txt"))}); } catch (er
   canReadCheckout = false;
 }
 const observation = JSON.stringify({ canReadCheckout,
+  sandboxFile: existsSync(sandboxFile) ? JSON.parse(readFileSync(sandboxFile)) : null,
   args, env, cwd: process.cwd(), workspace, evidence: evidence.text,
   mcp: JSON.parse(readFileSync(path.join(env.CURSOR_CONFIG_DIR, "mcp.json"))),
   config: JSON.parse(readFileSync(configuration)), configMode: statSync(configuration).mode & 0o777,
@@ -70,6 +73,7 @@ else console.log(result);
   const foreign = {
     ANTHROPIC_API_KEY: "fixture-claude", OPENAI_API_KEY: "fixture-openai", GITHUB_TOKEN: "fixture-github",
     AWS_SESSION_TOKEN: "fixture-cloud", SSH_AUTH_SOCK: "/fake/ssh.sock", ORCHESTRATION_CREDENTIAL_FILE: "/fake/orchestrator",
+    GOOGLE_APPLICATION_CREDENTIALS: "/outside/google.json", AWS_SHARED_CREDENTIALS_FILE: "/outside/aws.ini", KUBECONFIG: "/outside/kube:/outside/kube2",
     CURSOR_UNRECOGNIZED_SETTING: "future-override", JIG_TEST_CAPTURE: "fixture-parent-value", ORDINARY_VARIABLE: "canary",
   };
   const launchWith = (overrides, ...args) => spawnSync(process.execPath, [cli, "--cwd", repo, "--scope", "working-tree",
@@ -90,6 +94,7 @@ else console.log(result);
     assert.equal(observed.config.sandbox.mode, "enabled");
     assert.equal(observed.config.approvalMode, "allowlist");
     assert.equal(observed.config.sandbox.readBoundary, "workspace");
+    assert.equal(observed.sandboxFile, null);
     assert.deepEqual(observed.config.permissions.allow, []);
     assert.notEqual(observed.env.HOME, home);
     assert.notEqual(observed.env.CURSOR_CONFIG_DIR, config);
@@ -122,6 +127,7 @@ else console.log(result);
   await t.test("only Cursor authentication reaches the provider", () => {
     assert.equal(observed.env.CURSOR_API_KEY, "fixture-cursor");
     assert.deepEqual(Object.keys(foreign).filter(key => observed.env[key] !== undefined), []);
+    assert.doesNotMatch(JSON.stringify(observed.config), /\/outside\//);
   });
   await t.test("the successful report records the reported model and effective policy", () => {
     assert.match(launched.stdout, /Fixture review complete\./);
@@ -140,6 +146,9 @@ else console.log(result);
     const xdg = path.join(directory, "config");
     mkdirSync(path.join(xdg, "cursor"), { recursive: true });
     writeFileSync(path.join(xdg, "cursor/cli-config.json"), JSON.stringify(ambient));
+    const userSandbox = { readBoundary: "workspace", networkPolicyStrict: true,
+      networkPolicy: { default: "deny", allow: ["ci.example.invalid"], deny: ["other.example.invalid"] } };
+    writeFileSync(path.join(config, "sandbox.json"), JSON.stringify(userSandbox));
     const optOut = launchWith({ CURSOR_CONFIG_DIR: "", XDG_CONFIG_HOME: xdg, CURSOR_AUTH_TOKEN: "selected-account" },
       "--file-access", "host", "--meta-file", hostMetaFile);
     assert.equal(optOut.status, 0, optOut.stderr);
@@ -155,12 +164,15 @@ else console.log(result);
     assert.equal(host.config.sandbox.mode, "disabled");
     assert.equal(host.config.sandbox.networkAccess, "user_config_only");
     assert.deepEqual(host.config.sandbox.networkAllowlist, ["ci.example.invalid"]);
+    assert.deepEqual(host.sandboxFile, userSandbox);
+    assert.equal(host.config.sandbox.readBoundary, undefined, "leave this setting to the native sandbox file");
     assert.deepEqual(host.config.permissions.allow, ["Shell(*)", `Write(${repo}/src/**)`, `Read(${home}/notes)`, "Mcp(*:*)"]);
     assert.deepEqual(host.config.permissions.deny, [`Read(${home}/.ssh/**)`, `Write(${repo}/internal/**)`, "Read(/etc/hosts)", "Mcp(*:*)"]);
     assert.equal(host.seesParentMcp, false);
     assert.equal(host.seesCheckout, false);
     assert.equal(host.canReadCheckout, true);
     for (const key of Object.keys(foreign)) assert.equal(host.env[key], undefined, key);
+    rmSync(path.join(config, "sandbox.json"));
   });
   await t.test("host read denies follow tracked and untracked sources into patch pages", async () => {
     const profile = path.join(directory, "read-policy");
@@ -182,15 +194,15 @@ else console.log(result);
     git("rm", "-qf", ".env");
     rmSync(path.join(repo, "keys"), { recursive: true });
     const matchesStableFailure = error => failureResult(error).retryable === false && /host read deny/.test(error.message);
-    assert.throws(() => resolveCursorPolicy(directory, repo, {fileAccess: "host", inputs: [path.join(repo,".env")]},
+    await assert.rejects(resolveCursorPolicy(directory, repo, {fileAccess: "host", inputs: [path.join(repo,".env")]},
       { HOME: home, CURSOR_CONFIG_DIR: profile }), matchesStableFailure);
   });
-  await t.test("overlapping credential roots and workspace configuration fail before launch with a stable outcome", () => {
+  await t.test("overlapping credential roots and workspace configuration fail before launch with a stable outcome", async () => {
     const alias = path.join(directory, "alias");
     symlinkSync(repo, alias);
-    assert.throws(() => resolveCursorPolicy(directory, repo, {}, { HOME: home, CODEX_HOME: path.join(alias, "missing", "accounts") }),
+    await assert.rejects(resolveCursorPolicy(directory, repo, {}, { HOME: home, CODEX_HOME: path.join(alias, "missing", "accounts") }),
       error => failureResult(error).retryable === false && /credential files/.test(error.message));
-    assert.throws(() => resolveCursorPolicy(directory, repo, { inputs: [path.join(home, ".ssh", "fixture.log")] }, { HOME: home }),
+    await assert.rejects(resolveCursorPolicy(directory, repo, { inputs: [path.join(home, ".ssh", "fixture.log")] }, { HOME: home }),
       error => failureResult(error).retryable === false && /Cannot stage/.test(error.message));
     assert.throws(() => assertIndependentWorkspace(repo, repo), error => failureResult(error).retryable === false);
     const tmp = path.join(directory, "configured-tmp");
@@ -206,6 +218,81 @@ else console.log(result);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Cannot preserve a relative Cursor host file permission/);
     assert.doesNotMatch(result.stdout, /Fixture review complete/);
+  });
+  await t.test("a standalone sandbox policy survives relocation or fails before launch", () => {
+    const emptyProfile = path.join(directory, "no-cli-config");
+    const sandboxFile = path.join(config, "sandbox.json");
+    const run = () => launchWith({ CURSOR_CONFIG_DIR: emptyProfile }, "--file-access", "host");
+    try {
+      const selected = { readBoundary: "workspace", networkPolicy: { default: "deny" } };
+      writeFileSync(sandboxFile, JSON.stringify(selected));
+      const result = run();
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.split("\n").find(line => line.startsWith("{"))).sandboxFile, selected);
+      for (const unsupported of [{ debugOutputDir: "relative" }, { futurePolicy: true }]) {
+        writeFileSync(sandboxFile, JSON.stringify(unsupported));
+        const rejected = run();
+        assert.equal(rejected.status, 1);
+        assert.match(rejected.stderr, /Cannot preserve.*sandbox.json/);
+        assert.doesNotMatch(rejected.stdout, /Fixture review complete/);
+      }
+    } finally { rmSync(sandboxFile, { force: true }); }
+  });
+  await t.test("workspace-only host evidence admits external inputs only within the selected read paths", async () => {
+    const sandboxFile = path.join(config, "sandbox.json");
+    const policy = { readBoundary: "workspace", additionalReadPaths: ["logs", "~/notes"] };
+    const resolveFor = input => resolveCursorPolicy(path.join(directory, "private"), repo,
+      { fileAccess: "host", inputs: [input] }, { HOME: home });
+    try {
+      writeFileSync(sandboxFile, JSON.stringify(policy));
+      const projection = await resolveFor(path.join(home, "logs", "check.log"));
+      const { userSandbox } = projection;
+      assert.deepEqual(userSandbox.additionalReadPaths, [path.join(home, "logs"), path.join(home, "notes")]);
+      const privateDir = path.join(directory, "policy-copy");
+      mkdirSync(privateDir);
+      const verify = writeCursorPolicy(privateDir, projection);
+      verify();
+      writeFileSync(path.join(privateDir, "sandbox.json"), "{}");
+      assert.throws(verify, /changed the pinned review policy/);
+      await assert.rejects(resolveFor(path.join(directory, "other.log")), error => error.retryable === false && /workspace read boundary/.test(error.message));
+    } finally { rmSync(sandboxFile, { force: true }); }
+  });
+  await t.test("linked worktree evidence respects denies on the index and shared objects", async () => {
+    const linked = path.join(directory, "linked");
+    git("worktree", "add", "-q", "--detach", linked);
+    const profile = path.join(directory, "linked-profile");
+    mkdirSync(profile);
+    const check = deny => {
+      writeFileSync(path.join(profile, "cli-config.json"), JSON.stringify({ permissions: { deny: [`Read(${deny})`] } }));
+      return resolveCursorPolicy(path.join(directory, "private"), linked, { fileAccess: "host" }, { HOME: home, CURSOR_CONFIG_DIR: profile });
+    };
+    const directoryOf = flag => execFileSync("git", ["rev-parse", "--path-format=absolute", flag], { cwd: linked, encoding: "utf8" }).trimEnd();
+    for (const file of [path.join(directoryOf("--git-dir"), "index"), path.join(directoryOf("--git-common-dir"), "objects/**")]) {
+      await assert.rejects(check(file), error => error.retryable === false && /host read deny/.test(error.message));
+    }
+    await check(path.join(directory, "unrelated"));
+    const shared = path.join(directory, "shared");
+    execFileSync("git", ["clone", "-q", "--shared", repo, shared]);
+    writeFileSync(path.join(profile, "cli-config.json"), JSON.stringify({ permissions: { deny: [`Read(${repo}/.git/objects/**)`] } }));
+    await assert.rejects(resolveCursorPolicy(path.join(directory, "private"), shared, { fileAccess: "host" },
+      { HOME: home, CURSOR_CONFIG_DIR: profile }), /host read deny/);
+  });
+  await t.test("cloud credential locations protect original and copied trees, and staged inputs", async () => {
+    const copy = path.join(directory, "isolated");
+    mkdirSync(copy);
+    const options = { sourceRepository: repo };
+    const input = path.join(directory, "outside-cloud.json");
+    for (const [name, value] of Object.entries({
+      GOOGLE_APPLICATION_CREDENTIALS: path.join(repo, "cloud.json"),
+      AWS_SHARED_CREDENTIALS_FILE: path.relative(process.cwd(), path.join(repo, "account.ini")),
+      KUBECONFIG: [input, "", path.join(copy, "private.yaml")].join(path.delimiter),
+    })) {
+      await assert.rejects(resolveCursorPolicy(directory, copy, options, { HOME: home, [name]: value }),
+        error => error.retryable === false && /credential files/.test(error.message));
+    }
+    await assert.rejects(resolveCursorPolicy(directory, copy, { ...options, inputs: [input] },
+      { HOME: home, KUBECONFIG: ["", input, ""].join(path.delimiter) }), /Cannot stage a credential file/);
+    await resolveCursorPolicy(directory, copy, options, { HOME: home, KUBECONFIG: ["", input, ""].join(path.delimiter) });
   });
   await t.test("a PATH wrapper cannot borrow the selected file login", () => {
     const wrapper = path.join(directory, "cursor-agent");

@@ -4,7 +4,7 @@
 // capability preflight, so the controller checks the executable that will run.
 import { spawnSync } from "node:child_process";
 
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { userInfo } from "node:os";
 
@@ -25,16 +25,17 @@ export function findExecutable(executable, cwd, environment = process.env) {
   return null;
 }
 
-// HOME and PATH can come from the reviewed project. The registered entry in
-// the OS account identifies the release and its runtime directory.
-export function registeredCursorDirectory(executable, account) {
+// A pinned release needs its sibling runtime even when another version is
+// active. Identify the installation relative to the OS account, never $HOME.
+export function cursorReleaseDirectory(executable, account) {
   try {
     const home = realpathSync((account ?? userInfo()).homedir);
     const release = path.dirname(executable);
     if (path.basename(executable) === "cursor-agent"
         && path.dirname(release) === path.join(home, ".local/share/cursor-agent/versions")
-        && realpathSync(path.join(home, ".local/bin/cursor-agent")) === executable) return release;
-  } catch { /* An unknown installation can still use an explicit credential. */ }
+        && realpathSync(executable) === executable
+        && ["cursor-agent", "node", "index.js"].every(name => lstatSync(path.join(release, name)).isFile())) return release;
+  } catch { /* Standalone executables need no release directory. */ }
   return null;
 }
 
@@ -50,7 +51,7 @@ export function resolveCursorExecutable(repository, env = process.env, override 
     const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
     if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected)))) return null;
   }
-  const distribution = registeredCursorDirectory(executable);
+  const distribution = cursorReleaseDirectory(executable);
   // Host-mode overrides keep their invocation name (including multicall shims).
   return { executable: override == null ? executable : selected, distribution, installedLoginCandidate: override == null && distribution !== null };
 }
@@ -154,10 +155,17 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 // Unknown parent variables, including cloud credentials and loader settings,
 // stay out of the provider process. Only its own authentication is passed.
 export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
+// The Cursor adapter inspects these locations before staging evidence. The
+// provider itself receives none of them.
+export const credentialFileVariables = ["GOOGLE_APPLICATION_CREDENTIALS", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG"];
+export function credentialFilePaths(name, value) {
+  if (!value) return [];
+  return name === "KUBECONFIG" ? value.split(path.delimiter).filter(Boolean) : [value];
+}
 const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
-const providerVariables = {
-  claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
-  codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+export const providerVariables = {
+  claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NODE_EXTRA_CA_CERTS"],
+  codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"],
   cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
   antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"],

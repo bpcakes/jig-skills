@@ -3,7 +3,7 @@ import { lstat, opendir } from "node:fs/promises";
 import { userInfo } from "node:os";
 import path from "node:path";
 import { runCommand } from "./review-context.mjs";
-import { registeredCursorDirectory } from "./provider-launch.mjs";
+import { cursorReleaseDirectory } from "./provider-launch.mjs";
 import { remainingAdapterTime } from "./adapter-runtime.mjs";
 
 // macOS ACLs can grant writes independently of POSIX permission bits. Paths
@@ -54,8 +54,9 @@ async function privatelyInstalled(release, account, runtime) {
 export async function canBorrowCursorLogin(executable, runtime, account) {
   try {
     account ??= userInfo();
-    const release = registeredCursorDirectory(executable, account);
-    return release !== null && await privatelyInstalled(release, account, runtime);
+    const release = cursorReleaseDirectory(executable, account);
+    return release !== null && realpathSync(path.join(account.homedir, ".local/bin/cursor-agent")) === executable
+      && await privatelyInstalled(release, account, runtime);
   } catch (error) {
     if (runtime.signal?.aborted || error.timedOut) throw error;
     return false;

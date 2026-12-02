@@ -17,7 +17,7 @@ import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-ru
 import { isExcludedPath } from "../../panel-review/scripts/review-exclusions.mjs";
 import { groupRunning, killOwned, ownedAlive } from "./process-ownership.mjs";
 import { assertValidationSandbox, defaultValidationSandbox, validationSandboxCommand } from "./validation-sandbox.mjs";
-import { cancelJob, commandEnvironment, commandSucceeded, executableCommand, launchJob, recoverSettlement, resultEnvelope } from "./job-runtime.mjs";
+import { bundledProviderBridge, cancelJob, commandEnvironment, commandSucceeded, executableCommand, launchJob, recoverSettlement, resultEnvelope } from "./job-runtime.mjs";
 import { findExecutable, preflightExecutables, resolveCursorExecutable, supportsAutoLauncher } from "../../panel-review/scripts/provider-launch.mjs";
 import { assertHostRuntime, codexEfforts, withDefaultLaunchers } from "../../panel-review/scripts/review-options.mjs";
 import { assertResult, resultSchema, SEVERITY_RANK as severity } from "./assignment-schema.mjs";
@@ -246,7 +246,7 @@ function configure(options, config, cwd) {
     else if (provider.id === "codex") assertHostRuntime(options.review.host, provider.runtime);
     const bundled = !provider.command && (provider.id !== "codex" || provider.runtime === "cli");
     return bundled ? { ...provider, bundled: true,
-      command: [process.execPath, fileURLToPath(new URL("./provider-bridge.mjs", import.meta.url)), provider.id] } : provider;
+      command: [process.execPath, bundledProviderBridge, provider.id] } : provider;
   });
   if (!reviewers.length || new Set(reviewers.map(p => p.id)).size !== reviewers.length) throw new Error("Reviewer capabilities must have unique provider IDs.");
   for (const provider of reviewers) {

@@ -2,10 +2,9 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, ftruncateSync, openSync, writeSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { json, readJSON } from "./run-store.mjs";
-import { commandEnvironment, resultEnvelope } from "./job-runtime.mjs";
+import { bundledProviderBridge, commandEnvironment, resultEnvelope } from "./job-runtime.mjs";
 
 // This process anchors the command's group until its result has been saved.
 // The claiming worker publishes its identity before granting start over IPC.
@@ -130,7 +129,7 @@ try {
   // Older durable requests named only their execution copy. Recover the
   // source from the owning controller before a bundled review receives it.
   if (["cursor", "codex"].includes(request.assignment?.provider) && !request.assignment.sourceRepository
-      && request.command?.[1] === fileURLToPath(new URL("./provider-bridge.mjs", import.meta.url))) {
+      && request.command?.[1] === bundledProviderBridge) {
     const { root } = readJSON(path.resolve(directory, "../..", "run.json"));
     if (!root || !path.isAbsolute(root)) throw new Error("Cannot establish the original review checkout.");
     request.assignment.sourceRepository = root;

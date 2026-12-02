@@ -773,6 +773,52 @@ async function registeredSubmodulePaths(repoRoot, options = {}) {
     .map(({ value }) => value));
 }
 
+async function indexedGitlinks(root, options) {
+  const capture = createGitlinkCapture();
+  await runGit(root, ["ls-files", "--stage", "-z", ...gitPathspec(options.excludePaths)], {
+    deadlineAt: options.deadlineAt, signal: options.signal,
+    maxBuffer: 0, overflow: "truncate", onStdout: chunk => capture.write(chunk),
+  });
+  return gitlinkEntries(capture.finish());
+}
+
+// Inline submodule diffs can read another object database before the ordinary
+// submodule walk. Admit the actual Git sources before capturing any patches.
+export async function checkGitEvidenceSources(roots, check, options) {
+  const pending = [...roots], visited = new Set();
+  while (pending.length) {
+    const root = realpathSync(pending.pop());
+    if (visited.has(root)) continue;
+    visited.add(root);
+    for (const name of [".git", ".reviewignore", ".gitmodules"]) check(path.join(root, name));
+    const { stdout } = await runGit(root, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+      "--git-path", "index", "--git-path", "objects"], options);
+    const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const sources = utf8.decode(stdout).split("\n");
+    if (sources.pop() !== "" || sources.length !== 4 || !sources.every(path.isAbsolute)) {
+      throw new Error("Cannot establish Git evidence directories.");
+    }
+    for (const source of new Set(sources)) check(source);
+    const alternatesFile = path.join(sources[3], "info", "alternates");
+    if (lstatSync(alternatesFile, { throwIfNoEntry: false })) {
+      check(alternatesFile);
+      const listing = await runGit(root, ["count-objects", "-v"], options);
+      for (const line of utf8.decode(listing.stdout).split("\n")) {
+        if (!line.startsWith("alternate: ")) continue;
+        const store = line.slice("alternate: ".length);
+        if (!path.isAbsolute(store)) throw new Error("Cannot establish an alternate Git object store.");
+        check(store);
+      }
+    }
+    const links = await indexedGitlinks(root, options);
+    if (links.omittedRawPaths.length) throw new Error("Cannot establish submodule evidence directories.");
+    for (const { relativePath } of links.entries) {
+      const child = safeRepositoryPath(root, relativePath);
+      if (lstatSync(path.join(child, ".git"), { throwIfNoEntry: false })) pending.push(child);
+    }
+  }
+}
+
 async function collectWorkingTreeRepository(context, repoRoot, label, options = {}) {
   const pathspec = gitPathspec(options.excludePaths);
   const status = await boundedGitText(
@@ -820,21 +866,9 @@ async function collectSubmoduleContexts(
   visitedRoots,
   options = {},
 ) {
-  let indexEntries;
+  let links;
   try {
-    const capture = createGitlinkCapture();
-    await runGit(
-      repoRoot,
-      ["ls-files", "--stage", "-z", ...gitPathspec(options.excludePaths)],
-      {
-        deadlineAt: options.deadlineAt,
-        signal: options.signal,
-        maxBuffer: 0,
-        overflow: "truncate",
-        onStdout: (chunk) => capture.write(chunk),
-      },
-    );
-    indexEntries = capture.finish();
+    links = await indexedGitlinks(repoRoot, options);
   } catch (error) {
     if (!error.outputLimit && !error.outputIncomplete) throw error;
     const reason = error.outputIncomplete
@@ -848,7 +882,6 @@ async function collectSubmoduleContexts(
     return;
   }
 
-  const links = gitlinkEntries(indexEntries);
   const registeredPaths = links.entries.length > 0
     ? await registeredSubmodulePaths(repoRoot, {
       deadlineAt: options.deadlineAt,

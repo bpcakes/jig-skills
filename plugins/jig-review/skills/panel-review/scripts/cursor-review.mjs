@@ -157,7 +157,7 @@ class CursorTranscript {
   chunks = [];
   bytes = 0;
   model = null;
-  report = null;
+  terminal = null;
   lastAssistantText = null;
   permissionMode = null;
 
@@ -183,7 +183,7 @@ class CursorTranscript {
     let event;
     try { event = JSON.parse(line); } catch { throw new Error("Cursor returned an invalid stream-json event."); }
     if (event.type === "system" && event.subtype === "init") {
-      if (this.model !== null || typeof event.model !== "string" || !event.model.trim()
+      if (this.model !== null || this.terminal || typeof event.model !== "string" || !event.model.trim()
           || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(event.model) || event.model.length > 256) {
         throw new Error("Cursor returned invalid model metadata.");
       }
@@ -201,19 +201,25 @@ class CursorTranscript {
       this.lastAssistantText = answer && Buffer.byteLength(answer) <= MAX_CURSOR_OUTPUT_BYTES ? answer : null;
     }
     if (event.type === "result") {
-      if (!this.model || this.report !== null || event.subtype !== "success" || event.is_error === true
-          || typeof event.result !== "string" || !event.result.trim() || Buffer.byteLength(event.result) > MAX_CURSOR_OUTPUT_BYTES) {
-        throw new Error("Cursor returned an unsuccessful, oversized or empty result.");
+      if (this.terminal) throw new Error("Cursor returned a duplicate terminal result.");
+      if (typeof event.result === "string" && Buffer.byteLength(event.result) > MAX_CURSOR_OUTPUT_BYTES) {
+        throw new Error("Cursor result exceeds the size limit.");
       }
-      this.report = event.result.trim();
-      if (this.lastAssistantText && this.report.endsWith(this.lastAssistantText)) this.report = this.lastAssistantText;
+      const report = typeof event.result === "string" ? event.result.trim() : "";
+      // A terminal result can arrive while the CLI is still saving its session.
+      // Keep that outcome until the process settles, including an unusable answer.
+      this.terminal = {
+        success: event.subtype === "success" && event.is_error !== true,
+        report: this.lastAssistantText && report.endsWith(this.lastAssistantText) ? this.lastAssistantText : report,
+      };
     }
   }
 
   finish() {
     this.consume();
-    if (!this.model || !this.report) throw new Error("Cursor returned no review output or reported model.");
-    return { report: this.report, model: this.model };
+    if (!this.terminal || !this.model) throw new Error("Cursor returned no review output or reported model.");
+    if (!this.terminal.success || !this.terminal.report) throw new Error("Cursor returned an unsuccessful or empty result.");
+    return { report: this.terminal.report, model: this.model };
   }
 }
 
@@ -258,10 +264,12 @@ async function runCursorReview(options, dependencies = {}) {
 
   try {
     assertIndependentWorkspace(promptDirectory, options.sourceRepository ?? scope.repoRoot);
-    const { settings, protectedFile } = resolveCursorPolicy(evidence.root, scope.repoRoot, {
+    const policy = await resolveCursorPolicy(evidence.root, scope.repoRoot, {
       fileAccess: options.fileAccess, sourceRepository: options.sourceRepository,
       inputs: [...(options.readPaths ?? []), ...(options.taskBrief ? [options.taskBrief] : [])],
+      deadlineAt, signal,
     });
+    const { settings, protectedFile } = policy;
     const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, protectedFile, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
@@ -271,7 +279,7 @@ async function runCursorReview(options, dependencies = {}) {
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
     const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin, options.sourceRepository);
     if (!cursor) throw new Error("ENOENT: Cursor executable unavailable.");
-    const session = await prepareCursorSession(evidence.root, settings, cursor, { deadlineAt, signal });
+    const session = await prepareCursorSession(evidence.root, policy, cursor, { deadlineAt, signal });
     const restricted = options.fileAccess !== "host";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     const transcript = new CursorTranscript();

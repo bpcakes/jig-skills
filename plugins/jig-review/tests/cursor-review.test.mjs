@@ -117,14 +117,24 @@ test("interrupted Cursor output is uncertain and a malformed final report is ret
   const expectedFingerprint = await workingTreeFingerprint(repo);
   const cursorBin = path.join(dir, "fixture");
   writeFileSync(cursorBin, `#!${process.execPath}
-const live = process.argv.includes("streaming");
-process.stdout.write(live ? "invalid\\n" : "invalid");
-if (live) setInterval(() => {}, 1000);
+const model = process.argv[process.argv.indexOf("--model") + 1];
+if (["empty", "no-init", "cleanup-failure"].includes(model)) {
+  if (model !== "no-init") console.log(JSON.stringify({ type: "system", subtype: "init", model }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", result: "" }));
+  setTimeout(() => {
+    if (model === "cleanup-failure") { console.error("fixture cleanup"); process.exitCode = 17; }
+  }, 100);
+} else {
+  process.stdout.write(model === "streaming" ? "invalid\\n" : "invalid");
+  if (model === "streaming") setInterval(() => {}, 1000);
+}
 `, { mode: 0o700 });
-  for (const model of ["streaming", "exited"]) {
+  for (const model of ["streaming", "exited", "empty", "no-init", "cleanup-failure"]) {
     const options = { cwd: repo, scope: "working-tree", model, expectedFingerprint, timeoutMs: 10000 };
     await assert.rejects(runCursorReview(options, { cursorBin, metaFile: path.join(dir, model + ".json") }), error => {
-      assert.match(error.message, /invalid stream-json event/);
+      if (model === "cleanup-failure") assert.equal(error.exitCode, 17, "terminal validation must allow CLI cleanup to finish");
+      else if (model === "no-init") assert.match(error.message, /no review output or reported model/);
+      else assert.match(error.message, model === "empty" ? /empty result/ : /invalid stream-json event/);
       assert.equal(failureResult(error).execution, model === "streaming" ? "uncertain" : undefined);
       return true;
     });

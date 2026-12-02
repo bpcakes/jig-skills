@@ -5,11 +5,12 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { canBorrowCursorLogin } from "../skills/panel-review/scripts/cursor-installation.mjs";
-import { commandEnvironment } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
+import { bundledProviderBridge, commandEnvironment } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
 
 import {
   PARENT_SESSION_VARIABLES,
   childEnvironment,
+  cursorReleaseDirectory,
   findExecutable,
   resolveCursorExecutable,
   launchExecutable,
@@ -40,6 +41,10 @@ test("saved Cursor grants belong only to the active release in the OS account's 
   for (const dir of [bin, repo, active]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const binary = path.join(active, "cursor-agent");
   writeFileSync(binary, "", { mode: 0o700 });
+  assert.equal(cursorReleaseDirectory(binary, account), null, "an incomplete distribution is not mounted");
+  writeFileSync(path.join(active, "node"), "", { mode: 0o700 });
+  writeFileSync(path.join(active, "index.js"), "");
+  assert.equal(cursorReleaseDirectory(binary, account), active, "a pinned release can read its runtime without an active link");
   const trusted = () => canBorrowCursorLogin(binary, { deadlineAt: Date.now() + 5000 }, account);
   assert.equal(await trusted(), false, "unregistered release");
   symlinkSync(binary, path.join(bin, "cursor-agent"));
@@ -60,9 +65,9 @@ test("saved Cursor grants belong only to the active release in the OS account's 
   chmodSync(module, 0o666);
   assert.equal(await trusted(), false, "writable transitive module");
   chmodSync(module, 0o600);
-  symlinkSync(module, path.join(active, "index.js"));
+  symlinkSync(module, path.join(active, "linked.js"));
   assert.equal(await trusted(), false, "linked payload");
-  rmSync(path.join(active, "index.js"));
+  rmSync(path.join(active, "linked.js"));
   chmodSync(active, 0o777);
   assert.equal(await trusted(), false, "shared writable release");
 });
@@ -158,4 +163,33 @@ test("reviewers retain the worker's configured proxy routing through both enviro
     const worker = commandEnvironment({ role: "review", assignment: { provider }, environmentFrom: Object.keys(inherited) }, inherited);
     assert.deepEqual(childEnvironment(worker, {}, provider), proxies);
   }
+});
+
+test("private endpoint trust follows the selected reviewer through worker and child environments", () => {
+  const certificates = { CODEX_CA_CERTIFICATE: "/codex.pem", SSL_CERT_FILE: "/fallback.pem", NODE_EXTRA_CA_CERTS: "/claude.pem" };
+  const inherited = { ...certificates, NODE_OPTIONS: "--some-option", NODE_TLS_REJECT_UNAUTHORIZED: "0" };
+  for (const [provider, expected] of Object.entries({
+    codex: { CODEX_CA_CERTIFICATE: "/codex.pem", SSL_CERT_FILE: "/fallback.pem" },
+    claude: { NODE_EXTRA_CA_CERTS: "/claude.pem" }, cursor: {}, antigravity: {},
+  })) {
+    for (const environmentFrom of [[], Object.keys(inherited)]) {
+      const worker = commandEnvironment({ role: "review", assignment: { provider }, environmentFrom }, inherited);
+      assert.deepEqual(childEnvironment(worker, {}, provider), expected);
+    }
+  }
+});
+
+test("the Cursor worker anchors credential locators before entering an assignment copy", () => {
+  const request = { role: "review", assignment: { provider: "cursor" }, cwd: "/assignment",
+    command: [process.execPath, bundledProviderBridge, "cursor"],
+    environment: { AWS_SHARED_CREDENTIALS_FILE: "selected-account" } };
+  const inherited = { GOOGLE_APPLICATION_CREDENTIALS: "../account", KUBECONFIG: ["relative", "", "/absolute"].join(path.delimiter) };
+  const worker = commandEnvironment(request, inherited);
+  assert.equal(worker.GOOGLE_APPLICATION_CREDENTIALS, path.resolve("../account"));
+  assert.equal(worker.AWS_SHARED_CREDENTIALS_FILE, "/assignment/selected-account");
+  assert.equal(worker.KUBECONFIG, [path.resolve("relative"), "/absolute"].join(path.delimiter));
+  assert.deepEqual(childEnvironment(worker, {}, "cursor"), {});
+  const custom = commandEnvironment({ ...request, command: ["custom-reviewer"], environment: {} }, inherited);
+  assert.equal(custom.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+  assert.equal(custom.KUBECONFIG, undefined);
 });
