@@ -20,8 +20,8 @@ const CONFIG_FILE = "config.toml";
 export const MISSING_CREDENTIALS = "the Codex CLI reviewer requires file-based credentials in the selected home";
 const PRIVATE_PROVIDER_KEY = "JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL";
 
-// Keep the selected model and provider, including a default profile. Remove
-// project trust before Codex can load a checkout's own provider configuration.
+// Older Codex versions can select a default profile in config.toml. Apply
+// that provider selection when present and strip project trust in each layer.
 function privateConfig(text, { orchestrationChannel, environment, fromCheckout } = {}) {
   let config;
   try { config = toml.parse(text, { integersAsBigInt: true }); }

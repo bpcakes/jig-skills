@@ -306,10 +306,7 @@ test("without a launcher the environment's own credentials are left to Codex's p
 test("direct Codex binds only the selected provider credential to the frozen private configuration", async t => {
   const f = await adapterFixture(t);
   const config = path.join(f.sourceHome, "config.toml");
-  const settings = `profile = "work"
-model_provider = "inactive"
-[profiles.work]
-model_provider = "custom.api"
+  const settings = `model_provider = "custom.api"
 [model_providers."custom.api"]
 env_key = "FIXTURE_SELECTED_KEY"
 [model_providers.inactive]
