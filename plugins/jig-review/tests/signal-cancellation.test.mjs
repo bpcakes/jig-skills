@@ -123,5 +123,5 @@ test("the loop's provider bridge reads an assignment that arrives split inside a
 
   assert.deepEqual([code, signal], [0, null]);
   // A provider that matched; with a damaged name the bridge reports a mismatch.
-  assert.deepEqual(JSON.parse(output), { error: "Bridge requires a Claude, Codex, or Cursor review or adjudication assignment." });
+  assert.deepEqual(JSON.parse(output), { error: "Bridge requires a Claude, Codex, Cursor, or Antigravity review or adjudication assignment." });
 });
