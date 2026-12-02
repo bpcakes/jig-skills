@@ -57,14 +57,16 @@ Every criterion needs evidence in every review report, referring to required val
 
 ### Declared inputs
 
-A check may declare `inputs`: a nonempty array of unique repository-relative paths, such as `{"id": "unit", "argv": ["npm", "test"], "inputs": ["src", "test", "package.json", "package-lock.json"]}`. A path names that file or everything beneath that directory; `["."]` names the whole included source. Declare `inputs` only when the check's outcome depends on nothing else in the repository: not on other source paths, Git history, the index, or ignored and generated files. List configuration, lockfiles, fixtures, and shared code the command reads, not only the code it tests. When unsure, leave `inputs` out.
+A check may declare `inputs`: a nonempty array of unique repository-relative paths, such as `{"id": "unit", "argv": ["npm", "test"], "inputs": ["src", "test", "package.json", "package-lock.json"]}`. A path names that file or everything beneath that directory; `["."]` names the whole included source. Inputs are literal paths from the repository root, not patterns and not relative to the check's `cwd`. An input that selects no included file (a glob, a misspelt or ignored path, a directory that does not exist yet) leaves the check without a digest, so it executes every time until every input selects something. Declare `inputs` only when the check's outcome depends on nothing else in the repository: not on other source paths, Git history, the index, or ignored and generated files. List configuration, lockfiles, fixtures, and shared code the command reads, not only the code it tests. When unsure, leave `inputs` out.
 
 The controller records a digest of the content, type, and mode of every included file under the declared paths with each completed execution. After a repair, a check whose digest equals that of its latest completed execution is not executed again when that execution passed: the controller accepts the earlier result for the new source state, records a `validationReuse` binding with `basis: "declared-inputs"`, and emits a `validation-reused` event. Everything else runs as before:
 
 - a check without `inputs`, and every prerequisite (prerequisites cannot declare `inputs`);
-- a check whose latest execution on those inputs failed, timed out, or could not start;
-- every check after an accepted validation retry, a triage `rerun`, an upstream landing, or source reconciliation;
-- a first execution, and any execution recorded while reconciliation or cleanup was pending, which carries no digest.
+- a check whose latest execution failed, timed out, could not start, ran on other inputs, or was recorded while the source was changing or cleanup was pending (such a record carries no digest);
+- every check after an accepted validation retry or an upstream landing, and each check triage marks `rerun`;
+- a first execution.
+
+An external edit accepted through source reconciliation does not by itself force execution: a check whose declared inputs the edit left unchanged, and that triage did not mark `rerun`, keeps its pass.
 
 Reuse never crosses an upstream landing. A reused result keeps its original assignment ID, fingerprint, and logs; receipts supplied to reviewers mark it `reused` with `reuseBasis: "declared-inputs"`. Reviewers are instructed to report a finding when such a check depends on a changed path outside its declared inputs, so an incomplete declaration is a reviewable defect in the contract rather than silent proof. The contract is frozen at initialization: correcting `inputs` needs a new run.
 

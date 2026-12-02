@@ -10,7 +10,7 @@ import { parseArgs } from "./loop-options.mjs";
 import { DEFAULT_FIX_MODE, repairPolicy } from "./repair-policy.mjs";
 import { contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
 import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
-import { checkInputsHash, command, discoverValidation, nonempty, timeout, validateContract } from "./task-contract.mjs";
+import { checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
 import { reviewApplicability } from "../../panel-review/scripts/review-applicability.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-runtime.mjs";
@@ -731,7 +731,10 @@ function completeIssue(run) {
   assignment.resultSchema = resultSchema(assignment);
   // A launched reviewer or adjudicator records its provider session beside its
   // result, up to this size; an execution boundary keeps its own record.
-  if (argv && ["review", "adjudicate"].includes(role) && !run.config.executionBoundary) assertStorage(run, MAX_TRANSCRIPT_BYTES);
+  // Siblings of a concurrent wave are still writing theirs, so the reservation
+  // covers every outstanding one, this assignment included.
+  const recording = item => item.command && ["review", "adjudicate"].includes(item.role);
+  if (recording(run.pending) && !run.config.executionBoundary) assertStorage(run, MAX_TRANSCRIPT_BYTES * assignments(run).filter(recording).length);
   run.pending = { id, role, assignment, overlay, before: baseline.files, metadata: baseline.repositories, command: argv };
   const directory = path.join(run.directory, "assignments", id);
   json(path.join(directory, "request.json"), { role, cwd: overlay, command: argv, assignment, environmentFrom: run.config.environmentFrom?.[role === "adjudicate" ? "review" : role],
@@ -1153,10 +1156,20 @@ function recordTranscript(run, id) {
   const attempt = run.attempts.find(item => item.id === id) ?? run.assignmentAttempts?.find(item => item.id === id && item.role === "adjudicate");
   const file = path.join(run.directory, "assignments", id, TRANSCRIPT_FILE);
   if (!attempt || attempt.transcript || !existsSync(file)) return;
+  attempt.transcript = { ...transcriptFacts(file), path: file };
+}
+// The facts file is written by the reviewer's command. Only its known fields,
+// with the expected types, enter the run record; anything else reads as a
+// session that did not settle.
+function transcriptFacts(file) {
   let facts;
-  try { facts = readJSON(transcriptMetaPath(file)); }
-  catch { facts = { retainedBytes: statSync(file).size, settled: false }; }
-  attempt.transcript = { path: file, ...facts };
+  try { facts = readJSON(transcriptMetaPath(file)); } catch { facts = null; }
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  if (facts && typeof facts === "object" && typeof facts.provider === "string" && ["event-stream", "final-output"].includes(facts.kind)
+    && count(facts.bytes) && count(facts.retainedBytes) && typeof facts.truncated === "boolean") {
+    return { provider: facts.provider, kind: facts.kind, bytes: facts.bytes, retainedBytes: facts.retainedBytes, truncated: facts.truncated };
+  }
+  return { retainedBytes: statSync(file).size, settled: false };
 }
 async function consume(run, { sourceChanged = false } = {}) {
   const pending = run.pending;
@@ -1224,16 +1237,12 @@ function matchingValidation(run, checkId, candidateHash = run.expected.contentHa
     (record.fingerprint === run.fingerprint.fingerprint && record.candidateHash === candidateHash ||
       (run.validationReuse ?? []).some(reuse => reuse.assignmentId === record.assignmentId && reuse.fingerprint === run.fingerprint.fingerprint && reuse.candidateHash === candidateHash)));
 }
-// The latest completed result for the same declared-input content, when it
-// passed. A check the run must execute again (a retry, an upstream landing, or
-// a reconciliation marked rerun) is never served from an earlier result, and a
-// later failure on the same inputs withdraws an earlier pass.
-function unchangedInputsResult(run, check, files) {
+// A check the run must execute again (a retry, an upstream landing, or a
+// reconciliation marked rerun) is never served from an earlier result, and no
+// result from before an upstream landing is.
+function reusableValidation(run, check, files) {
   if (run.preflightPending || run.validationPending?.includes(check.id)) return null;
-  const inputsHash = checkInputsHash(check, files);
-  if (!inputsHash) return null;
-  const latest = run.validation.slice(run.landingValidationStart ?? 0).findLast(record => record.purpose === "validation" && record.checkId === check.id && record.inputsHash === inputsHash);
-  return latest?.execution === "completed" && commandSucceeded(latest) ? latest : null;
+  return unchangedInputsResult(run.validation.slice(run.landingValidationStart ?? 0), check, files);
 }
 function validationRetryAvailable(run) {
   return Boolean(run.validationFailure && !run.validationRetry && !run.validationAssessment && !run.candidate
@@ -1398,7 +1407,7 @@ async function validate(run) {
         cycle.results.push(reused); cycle.cursor++;
         save(run, "validation-reused", { checkId: check.id, assignmentId: reused.assignmentId }); return;
       }
-      const unchanged = unchangedInputsResult(run, check, cycle.files);
+      const unchanged = reusableValidation(run, check, cycle.files);
       if (unchanged) {
         (run.validationReuse ??= []).push({ assignmentId: unchanged.assignmentId, status: "unaffected", basis: "declared-inputs", inputsHash: unchanged.inputsHash,
           evidence: `Every path in the declared inputs of ${check.id} has the content it had when ${unchanged.assignmentId} passed.`,

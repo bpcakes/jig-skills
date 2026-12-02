@@ -1,7 +1,8 @@
 // A command-backed provider for transcript tests. As a reviewer it records its
 // session where the worker names it; in any other role it must be told nothing.
 import assert from "node:assert/strict";
-import { openTranscript, TRANSCRIPT_VARIABLE } from "../../skills/panel-review/scripts/review-transcript.mjs";
+import { writeFileSync } from "node:fs";
+import { openTranscript, TRANSCRIPT_VARIABLE, transcriptMetaPath } from "../../skills/panel-review/scripts/review-transcript.mjs";
 
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
@@ -19,6 +20,11 @@ if (a.role !== "review") {
   // A session killed before its adapter settles leaves no facts file.
   if (scenario === "killed") process.exit(1);
   transcript.close();
+  // Facts are this command's own claim; the controller must not take a
+  // location or unknown fields from them.
+  if (scenario === "forged") writeFileSync(transcriptMetaPath(file), JSON.stringify({ path: "/elsewhere/transcript.jsonl", provider: a.provider,
+    kind: "event-stream", bytes: 7, retainedBytes: 7, truncated: false, settled: true, note: "x" }));
+  if (scenario === "malformed") writeFileSync(transcriptMetaPath(file), JSON.stringify("complete"));
   process.stdout.write(JSON.stringify({ ...envelope, complete: true, findings: [],
     acceptance: [{ criterionId: "value", status: "satisfied", evidence: "Read the export", validationIds: ["unit"] }] }));
 }

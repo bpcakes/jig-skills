@@ -48,6 +48,7 @@ function openTranscript(file, { provider, kind, limitBytes = MAX_TRANSCRIPT_BYTE
   let bytes = 0;
   let retainedBytes = 0;
   let closed = false;
+  let failed = false;
   return {
     file,
     write(chunk) {
@@ -64,19 +65,23 @@ function openTranscript(file, { provider, kind, limitBytes = MAX_TRANSCRIPT_BYTE
           retainedBytes += written;
         }
       } catch (error) {
+        failed = true;
         throw transcriptError("write", error);
       }
     },
     // The facts file is written last: its absence marks a session that was
     // killed before its adapter could settle, or whose record could not be
-    // completed, so the transcript beside it may be partial. Closing runs while
-    // a review settles or fails and never replaces that outcome with its own.
+    // completed, so the transcript beside it may be partial. A record cut short
+    // by a write error therefore gets none; it is not a session that merely
+    // reached the size limit. Closing runs while a review settles or fails and
+    // never replaces that outcome with its own.
     close() {
       if (closed) return null;
       closed = true;
       const facts = { provider, kind, bytes, retainedBytes, truncated: bytes > retainedBytes };
       try {
         closeSync(descriptor);
+        if (failed) return null;
         writeFileSync(transcriptMetaPath(file), `${JSON.stringify(facts, null, 2)}\n`, { mode: 0o600 });
       } catch {
         return null;

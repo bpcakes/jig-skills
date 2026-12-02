@@ -4,6 +4,7 @@ import { normalizeCommitMessage } from "./commit-messages.mjs";
 import path from "node:path";
 import { safePath, git, repositoryRoot, readRegularFile, unsupported } from "./repository.mjs";
 import { dictionary, hash } from "./run-store.mjs";
+import { commandSucceeded } from "./job-runtime.mjs";
 
 export function nonempty(value) { return typeof value === "string" && value.trim().length > 0; }
 export function command(value) {
@@ -55,14 +56,31 @@ export function validateContract(contract) {
 // and "." names every source file. This digest identifies exactly that content,
 // so a passing result can serve any later state that leaves it unchanged. Git
 // history, the index, ignored files, and undeclared paths are outside it.
+// An input that selects no file identifies nothing: a pattern, a misspelt or
+// ignored path, or one relative to the check's cwd would otherwise give every
+// source state the same digest. Such a check has no digest and always executes.
 export function checkInputsHash(check, files) {
   if (!Array.isArray(check?.inputs)) return null;
-  const selected = dictionary();
+  const selected = dictionary(), matched = new Set();
   for (const name of Object.keys(files).sort()) {
     if (files[name] === null) continue;
-    if (check.inputs.some(input => input === "." || name === input || name.startsWith(`${input}/`))) selected[name] = files[name];
+    const inputs = check.inputs.filter(input => input === "." || name === input || name.startsWith(`${input}/`));
+    if (!inputs.length) continue;
+    selected[name] = files[name];
+    for (const input of inputs) matched.add(input);
   }
-  return hash(selected);
+  return matched.size === check.inputs.length ? hash(selected) : null;
+}
+
+// The earlier result that can stand for a check on these files: its latest
+// execution among records, when that one passed on the same declared-input
+// content. Any later execution withdraws an earlier pass, including a failure
+// recorded without a digest while the source was drifting.
+export function unchangedInputsResult(records, check, files) {
+  const inputsHash = checkInputsHash(check, files);
+  if (!inputsHash) return null;
+  const latest = records.findLast(record => record.purpose === "validation" && record.checkId === check.id);
+  return latest?.inputsHash === inputsHash && latest.execution === "completed" && commandSucceeded(latest) ? latest : null;
 }
 
 // Discovery is evidence for the planner, never authority to execute arbitrary

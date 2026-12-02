@@ -8,7 +8,7 @@ import test from "node:test";
 import { advance, createRun, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
-import { checkInputsHash, validateContract } from "../skills/review-fix-loop/scripts/task-contract.mjs";
+import { checkInputsHash, unchangedInputsResult, validateContract } from "../skills/review-fix-loop/scripts/task-contract.mjs";
 
 const contract = checks => ({ goal: "Export 2 with final notes", acceptanceCriteria: [{ id: "value", description: "Export 2 and finish the note" }],
   nonGoals: [], compatibilityConstraints: [], permittedBehaviorChanges: [], requiredValidation: checks });
@@ -46,6 +46,46 @@ test("an input digest changes exactly when a declared path's content does", () =
   assert.equal(checkInputsHash({ inputs: ["src/a.js"] }, { ...files, "src/deep/b.js": file("edited") }), checkInputsHash({ inputs: ["src/a.js"] }, files));
   assert.notEqual(checkInputsHash({ inputs: ["."] }, { ...files, "README.md": file("changed") }), checkInputsHash({ inputs: ["."] }, files));
   assert.equal(checkInputsHash({ inputs: ["src", "README.md"] }, files), checkInputsHash({ inputs: ["README.md", "src"] }, files), "order is not content");
+});
+
+test("an input that selects no file gives the check no digest, so it always executes", () => {
+  const file = blob => ({ type: "file", blob, mode: 0o644 });
+  const files = { "src/a.js": file("a"), "packages/app/src/b.js": file("b") };
+  // A pattern, the wrong case, an ignored directory, and a path meant relative
+  // to the check's cwd all select nothing; none may share one constant digest.
+  for (const inputs of [["src/*.js"], ["Src"], ["dist"], ["app/src"], ["src", "dist"], ["src/a.js", "src/missing.js"]]) {
+    assert.equal(checkInputsHash({ inputs }, files), null, JSON.stringify(inputs));
+  }
+  assert.equal(checkInputsHash({ inputs: ["src"] }, { ...files, "src/a.js": null }), null, "every declared file was deleted");
+  assert.equal(checkInputsHash({ inputs: ["."] }, {}), null);
+  assert.match(checkInputsHash({ inputs: ["src", "packages/app"] }, files), /^[0-9a-f]{64}$/);
+});
+
+test("only a check's latest execution can stand for unchanged inputs", () => {
+  const files = { "src/a.js": { type: "file", blob: "a", mode: 0o644 }, "README.md": { type: "file", blob: "r", mode: 0o644 } };
+  const check = { id: "unit", inputs: ["src"] }, inputsHash = checkInputsHash(check, files);
+  const record = (assignmentId, extra = {}) => ({ purpose: "validation", checkId: "unit", assignmentId, execution: "completed", outcome: "succeeded", exitCode: 0, inputsHash, ...extra });
+  const failure = { outcome: "failed", exitCode: 1 };
+  const pass = record("1-validate");
+  assert.equal(unchangedInputsResult([pass], check, files), pass);
+  assert.equal(unchangedInputsResult([pass], check, { ...files, "README.md": { type: "file", blob: "edited", mode: 0o644 } }), pass);
+  assert.equal(unchangedInputsResult([pass], check, { ...files, "src/a.js": { type: "file", blob: "edited", mode: 0o644 } }), null);
+  assert.equal(unchangedInputsResult([], check, files), null);
+  assert.equal(unchangedInputsResult([pass], { id: "unit" }, files), null, "no declared inputs");
+  // Records of other checks and prerequisites do not count as this check's history.
+  assert.equal(unchangedInputsResult([pass, record("2-validate", { checkId: "lint", ...failure }), record("3-validate", { purpose: "prerequisite", ...failure })], check, files), pass);
+  // Any later execution withdraws the pass.
+  for (const [reason, later] of [
+    ["a failure on the same inputs", record("2-validate", failure)],
+    // Recorded while the source drifted or during cleanup: no digest at all.
+    ["a failure recorded without a digest", record("2-validate", { ...failure, inputsHash: undefined })],
+    ["a pass recorded without a digest", record("2-validate", { inputsHash: undefined })],
+    ["a pass on other inputs", record("2-validate", { inputsHash: "0".repeat(64) })],
+    ["a timeout", record("2-validate", { outcome: "timed_out", exitCode: null, signal: "SIGKILL" })],
+    ["an execution that never started", record("2-validate", { execution: "not_started", outcome: "failed", exitCode: 127 })],
+  ]) assert.equal(unchangedInputsResult([pass, later], check, files), null, reason);
+  const again = record("3-validate");
+  assert.equal(unchangedInputsResult([pass, record("2-validate", failure), again], check, files), again);
 });
 
 function isolatedAvailable() {

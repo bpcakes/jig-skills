@@ -1,7 +1,7 @@
 import "./fixtures/no-default-launcher.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -63,12 +63,21 @@ test("an unusable transcript location fails before the provider runs, without bl
   assert.throws(() => openTranscript(path.join(directory, TRANSCRIPT_FILE), { provider: "claude", kind: "chat" }), /Unsupported transcript kind/);
 });
 
+test("a record cut short by a write error is left unsettled, not reported as size-capped", { skip: !existsSync("/dev/full") }, t => {
+  const file = path.join(scratch(t), TRANSCRIPT_FILE);
+  symlinkSync("/dev/full", file);
+  const transcript = openTranscript(file, { provider: "claude", kind: "event-stream" });
+  assert.throws(() => transcript.write("an event the device refuses\n"), error => /^Review transcript write failed/.test(error.message) && error.providerError === "");
+  assert.equal(transcript.close(), null);
+  assert.equal(existsSync(transcriptMetaPath(file)), false);
+});
+
 test("the transcript location never reaches a provider process", () => {
   const environment = childEnvironment({ PATH: "/usr/bin", [TRANSCRIPT_VARIABLE]: "/run/assignments/1/transcript.jsonl" });
   assert.deepEqual(environment, { PATH: "/usr/bin" });
 });
 
-async function controllerFixture(t, scenario) {
+async function controllerFixture(t, scenario, config = {}, args = []) {
   const directory = scratch(t), root = path.join(directory, "repo");
   const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
   execFileSync("git", ["init", "-q", "-b", "main", root]);
@@ -76,7 +85,7 @@ async function controllerFixture(t, scenario) {
   writeFileSync(path.join(root, "value.cjs"), "module.exports = 2;\n");
   git("add", "."); git("commit", "-qm", "base");
   const argv = [process.execPath, reviewer, scenario];
-  const run = await createRun({ cwd: root, options: parseArgs([]), config: { reviewers: [{ id: "codex", command: argv }], triageCommand: argv, repairCommand: argv, validationSandbox: "host" },
+  const run = await createRun({ cwd: root, options: parseArgs(args), config: { reviewers: [{ id: "codex", command: argv }], triageCommand: argv, repairCommand: argv, validationSandbox: "host", ...config },
     contract: { goal: "Export 2", acceptanceCriteria: [{ id: "value", description: "Export 2" }], nonGoals: [], compatibilityConstraints: [], permittedBehaviorChanges: [],
       requiredValidation: [{ id: "unit", argv: [process.execPath, "-e", "require('node:assert/strict').equal(require('./value.cjs'),2)"] }] } });
   t.after(() => rmSync(path.dirname(run.workspaceRoot), { recursive: true, force: true }));
@@ -127,4 +136,29 @@ test("a reviewer that dies mid-session still leaves its partial transcript linke
   for (const attempt of done.attempts) {
     assert.equal(Boolean(attempt.transcript), existsSync(path.join(done.directory, "assignments", attempt.id, TRANSCRIPT_FILE)), attempt.id);
   }
+});
+
+for (const [scenario, expected] of [
+  ["forged", file => ({ provider: "codex", kind: "event-stream", bytes: 7, retainedBytes: 7, truncated: false, path: file })],
+  ["malformed", file => ({ retainedBytes: statSync(file).size, settled: false, path: file })],
+]) test(`a ${scenario} facts file cannot move the link or add fields to the run record`, async t => {
+  const done = await finish(await controllerFixture(t, scenario));
+  assert.equal(done.phase, "CONVERGED", JSON.stringify(status(done)));
+  assert.ok(done.attempts.length >= 2);
+  for (const attempt of done.attempts) {
+    const file = path.join(done.directory, "assignments", attempt.id, TRANSCRIPT_FILE);
+    assert.deepEqual(attempt.transcript, expected(file));
+  }
+});
+
+test("a concurrent review wave reserves a transcript for every outstanding reviewer", async t => {
+  const argv = [process.execPath, reviewer, "settled"], mebibyte = 1024 * 1024;
+  // Room for one 32 MiB transcript, not two.
+  const storage = { maxSourceBytes: mebibyte, maxRunBytes: 48 * mebibyte, maxRetainedBytes: 48 * mebibyte };
+  const reviewers = [{ id: "codex", command: argv }, { id: "claude", command: argv }];
+  const serial = await finish(await controllerFixture(t, "settled", { reviewers, storage, reviewConcurrency: 1 }, ["--reviewers", "codex,claude"]));
+  assert.equal(serial.phase, "CONVERGED", JSON.stringify(status(serial)));
+  const wave = await finish(await controllerFixture(t, "settled", { reviewers, storage, reviewConcurrency: 2 }, ["--reviewers", "codex,claude"]));
+  assert.equal(wave.outcome.code, "STORAGE_LIMIT", JSON.stringify(status(wave)));
+  assert.match(wave.outcome.reason, /maxRunBytes/);
 });
