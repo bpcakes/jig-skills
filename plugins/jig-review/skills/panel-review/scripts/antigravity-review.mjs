@@ -15,7 +15,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
+import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment } from "./provider-launch.mjs";
@@ -431,7 +431,11 @@ async function runAntigravityReview(options, dependencies = {}) {
     const workspace = realpathSync(evidence.directory);
     assertOutsideRepository(workspace, scope.repoRoot);
     await assertOutsideWorkTrees(workspace, { deadlineAt, signal });
-    const promptPath = path.join(workspace, "review-prompt.md");
+    // The prompt and the file listing hold repository source, so they go with
+    // the pages at the first cancellation signal. Antigravity is given their
+    // paths under the resolved directory.
+    const sourceFile = (name) => path.join(workspace, path.basename(evidence.sourcePath(name)));
+    const promptPath = sourceFile("review-prompt.md");
     const readPaths = grantedReadPaths(options.readPaths, scope.repoRoot);
     const settings = buildAntigravitySettings(options, scope, {
       evidenceDirectory: workspace,
@@ -448,13 +452,16 @@ async function runAntigravityReview(options, dependencies = {}) {
     } : collected;
     if (dependencies.parseReport) evidence.requireComplete(context);
     let listing = null;
+    // A cancelled run has already discarded its directory.
+    signal?.throwIfAborted();
     if (sandbox) {
       // The sandbox keeps $TMPDIR and $XDG_CACHE_HOME writable; both point at
       // a scratch directory inside the private one, which stays read-only.
       mkdirSync(path.join(workspace, SCRATCH_NAME), { mode: 0o700 });
     } else {
       const files = await repositoryFileListing(scope, { deadlineAt, signal });
-      listing = { path: path.join(workspace, FILE_LISTING_NAME), truncated: files.truncated };
+      signal?.throwIfAborted();
+      listing = { path: sourceFile(FILE_LISTING_NAME), truncated: files.truncated };
       writeFileSync(listing.path, files.text, { encoding: "utf8", flag: "wx", mode: 0o600 });
     }
     const prompt = buildReviewPrompt(scope, context, {
@@ -533,6 +540,7 @@ function removeEvidence(evidence) {
 }
 
 async function main() {
+  sweepStaleEvidence();
   const cancellation = installAdapterCancellation();
   try {
     const report = await runAntigravityReview(
