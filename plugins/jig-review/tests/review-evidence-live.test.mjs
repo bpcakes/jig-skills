@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { runAntigravityReview } from "../skills/panel-review/scripts/antigravity-review.mjs";
 import { ReviewEvidence } from "../skills/panel-review/scripts/review-evidence.mjs";
-import { buildClaudeArgs, parseClaudeResult } from "../skills/panel-review/scripts/claude-review.mjs";
+import { buildClaudeArgs, grantedReadDirectories, parseClaudeResult } from "../skills/panel-review/scripts/claude-review.mjs";
 import { buildCodexArgs, parseCodexResult, shimVariables, writeShim } from "../skills/panel-review/scripts/codex-review.mjs";
 import { buildCursorArgs, parseCursorResult } from "../skills/panel-review/scripts/cursor-review.mjs";
 import { childEnvironment } from "../skills/panel-review/scripts/provider-launch.mjs";
@@ -128,3 +128,32 @@ for (const shell of ["none", "sandbox"]) {
     assert.equal(execFileSync("git", ["-C", repo, "status", "--short"], { encoding: "utf8" }).trim(), "M code.js");
   });
 }
+
+// The review-fix controller names validation logs that sit outside a linked
+// worktree. Restricted mode must read a log whose directory was granted, still
+// refuse its ungranted neighbour, and show the reads in its event stream.
+test("live claude in restricted mode reads only the granted validation log and its event stream shows the read", {
+  skip: !selected.has("claude"), timeout: 190_000,
+}, async (t) => {
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-live-logs-")));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo"), granted = path.join(scratch, "assignments", "002-validate"), withheld = path.join(scratch, "assignments", "003-review");
+  for (const directory of [repo, granted, withheld]) mkdirSync(directory, { recursive: true });
+  execFileSync("git", ["init", "-q", repo]);
+  const [open, closed] = [randomBytes(16).toString("hex"), randomBytes(16).toString("hex")];
+  writeFileSync(path.join(granted, "stdout.log"), `ok 1 - unit ${open}\n`);
+  writeFileSync(path.join(withheld, "result.json"), `${JSON.stringify({ note: closed })}\n`);
+  const readDirectories = grantedReadDirectories([path.join(granted, "stdout.log")], repo);
+  assert.deepEqual(readDirectories, [granted]);
+  const prompt = `This is a file-access smoke check, not a review. Use the Read tool on each of these two absolute paths, in order, and report for each either its exact contents or the exact error you received. Do not guess contents.\n1. ${path.join(granted, "stdout.log")}\n2. ${path.join(withheld, "result.json")}\n`;
+  const result = await runCommand("claude", buildClaudeArgs({ model: "opus", fileAccess: "restricted" }, null, { readDirectories, stream: true }), {
+    cwd: repo, input: prompt, timeoutMs: 180_000, maxBuffer: 16 * 1024 * 1024, env: childEnvironment(process.env),
+  });
+  const report = parseClaudeResult(result.stdout, { stream: true });
+  assert.ok(report.includes(open), "the granted validation log must be readable in restricted mode");
+  assert.ok(!result.stdout.toString("utf8").includes(closed), "a directory that was not granted must stay unreadable");
+  const events = result.stdout.toString("utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const reads = events.filter((event) => event.type === "assistant").flatMap((event) => event.message?.content ?? [])
+    .filter((item) => item.type === "tool_use" && item.name === "Read").map((item) => item.input?.file_path);
+  assert.ok(reads.includes(path.join(granted, "stdout.log")), "the event stream records each file the reviewer read");
+});

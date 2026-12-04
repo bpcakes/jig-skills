@@ -3,6 +3,7 @@
 // adapters spawn the provider executable directly. The same resolution serves
 // capability preflight, so the controller checks the executable that will run.
 import { spawnSync } from "node:child_process";
+import { TRANSCRIPT_VARIABLE } from "./review-transcript.mjs";
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
 const LAUNCHER_COMMANDS = Object.freeze({ claude: "claude", codex: "codex" });
@@ -29,6 +30,10 @@ const PARENT_SESSION_VARIABLES = Object.freeze([
   "CODEX_SANDBOX",
   "CODEX_SANDBOX_NETWORK_DISABLED",
 ]);
+
+// Names the file where an adapter records its provider session. It addresses
+// the adapter alone; the reviewer has no reason to learn where its record is.
+const ADAPTER_VARIABLES = Object.freeze([TRANSCRIPT_VARIABLE]);
 
 function normalizeLauncher(value, flag = "--launcher") {
   if (value == null) return "none";
@@ -103,10 +108,11 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 }
 
 // Environment for an independent provider process: the parent's session markers
-// removed, explicit overrides applied (null removes a variable).
+// and the adapter's own variables removed, explicit overrides applied (null
+// removes a variable).
 function childEnvironment(inherited = process.env, overrides = {}) {
   const environment = { ...inherited };
-  for (const name of PARENT_SESSION_VARIABLES) delete environment[name];
+  for (const name of [...PARENT_SESSION_VARIABLES, ...ADAPTER_VARIABLES]) delete environment[name];
   for (const [name, value] of Object.entries(overrides)) {
     if (value == null) delete environment[name];
     else environment[name] = value;
