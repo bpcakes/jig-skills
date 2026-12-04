@@ -918,11 +918,14 @@ function triageResult(run, result) {
   if (Object.values(run.ledger).some(f => !ids.has(f.id))) throw new Error("Triage must address every persisted finding; omission is not resolution.");
   const remaining = result.decisions.filter(d => inThreshold(run, run.ledger[d.id]) && !["fixed", "rejected"].includes(d.status));
   const stallSignals = triagedStallSignals(run, remaining);
+  // A diagnosis gates the next repair. At the round limit none can start, unless
+  // a reserved round is still unstarted, so no diagnosis or coverage is owed there.
+  const repairCanFollow = !atRoundLimit(run) || reservedRepairRound(run);
   // A worker owes a diagnosis for each signal its assignment showed. A signal
   // first raised by these dispositions reopens triage instead of costing an attempt.
   const assignedSignals = run.pending.assignment.recoveryContext.signals;
   const unseen = signal => !assignedSignals.some(assigned => assigned.id === signal.id);
-  if (stallSignals.length && !result.recovery && !atRoundLimit(run)) {
+  if (stallSignals.length && !result.recovery && repairCanFollow) {
     if (stallSignals.some(unseen)) { run.triageReopened = true; return; }
     throw new Error("Stalled repair requires an evidence-backed recovery diagnosis before another attempt.");
   }
@@ -930,9 +933,6 @@ function triageResult(run, result) {
     throw new Error("Productive continuation requires successful validation of the current published source.");
   }
   const recovery = result.recovery && recoveryDecision(run, result.recovery, run.pending.assignment, result.decisions, f => inThreshold(run, f));
-  // Coverage gates the next repair. At the round limit none can start, unless a
-  // reserved round is still unstarted, so an uncovered signal is no error there.
-  const repairCanFollow = !atRoundLimit(run) || reservedRepairRound(run);
   if (recovery && ["repair", "reimplement", "follow-up"].includes(recovery.route) && repairCanFollow) {
     const uncovered = stallSignals.filter(s => !recovery.signalIds.includes(s.id));
     if (uncovered.some(unseen)) { run.triageReopened = true; return; }

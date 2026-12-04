@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
-import { answer, runUntilBoundary, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
+import { advance, answer, runUntilBoundary, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
 import { resultFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { reviewAssignment } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
@@ -618,6 +618,50 @@ test("at the round limit a partial diagnosis is accepted like an omitted one, an
   assert.equal(run.round, 2);
   assert.equal(run.assignmentAttempts.filter(a => a.error).length, 1);
   assert.equal(status(run).recovery.diagnosis, "budget");
+});
+
+test("a reserved repair round at the limit still owes the stall diagnosis, omitted or partial", async t => {
+  const report = { complete: true,
+    findings: ["A", "B", "C"].map(key => ({ key, path: "value.txt", severity: "medium", title: key, evidence: `Stage ${key} is incomplete` })),
+    acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Inspected stage completion", validationIds: ["unit"] }] };
+  let run = await fixture(t, ["--max-rounds", "2"]);
+  run = await runUntilBoundary(run.directory);
+  for (let i = 0; i < 2; i++) run = await submitAndAdvance(run, "review", report);
+  const ids = Object.fromEntries(run.pending.assignment.findings.map(f => [f.key, f.id]));
+  const decisions = stageC => [{ id: ids.A, status: "actionable", evidence: "Stage A is incomplete" },
+    { id: ids.B, status: "actionable", evidence: "Stage B is incomplete" }, { id: ids.C, status: stageC, evidence: "Checked stage C" }];
+  const recovery = (strategy, findingIds) => ({ diagnosis: "local-repair", strategy, findingIds,
+    evidence: `Diagnosed ${findingIds.length} of the stages kept actionable`, nextAction: "Complete the named stages" });
+  run = await submitAndAdvance(run, "triage", { decisions: decisions("actionable") });
+  run = await submitAndAdvance(run, "repair", { edits: [{ path: "value.txt", content: "1", reason: "Partial mitigation", findingIds: Object.values(ids) }] });
+  run = await submitAndAdvance(run, "review", report);
+  const [signal] = countSignals(run.pending.assignment.recoveryContext);
+  assert.deepEqual(signal.findingIds, Object.values(ids).sort());
+  // Triage rejects C, so the count falls and no diagnosis is owed. The one it gives names A only, which leaves the signal pending for B.
+  await submit(run.directory, run.pending.id, { assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
+    decisions: decisions("rejected"), recovery: recovery("complete-stage-a", [ids.A]) });
+  // Enter the last round, then change the source before its repair assignment is issued: the round stays reserved.
+  for (let n = 0; n < 20 && !(run.phase === "REPAIR" && !run.pending); n++) run = await advance(run.directory);
+  assert.deepEqual([run.phase, run.round, run.pending], ["REPAIR", 2, null]);
+  writeFileSync(path.join(run.root, "value.txt"), "1\n");
+  run = await runUntilBoundary(run.directory);
+  assert.equal(run.pending.role, "triage");
+  assert.equal(run.round, 2);
+  assert.equal(run.assignmentAttempts.some(a => a.role === "repair" && a.round === 2), false);
+  assert.ok(run.pending.assignment.recoveryContext.signals.some(s => s.id === signal.id), "The reassessment shows the pending count signal");
+  // A repair can still follow in the reserved round, so the limit does not waive the diagnosis. Omitting it is rejected...
+  run = await submitAndAdvance(run, "triage", { decisions: decisions("rejected") });
+  assert.equal(run.pending.role, "triage", JSON.stringify(run.outcome));
+  assert.match(run.pending.assignment.previousAttempt.error, /Stalled repair requires an evidence-backed recovery diagnosis/);
+  // ...a partial one is rejected as well...
+  run = await submitAndAdvance(run, "triage", { decisions: decisions("rejected"), recovery: recovery("complete-stage-a-then-b", [ids.A]) });
+  assert.equal(run.pending.role, "triage", JSON.stringify(run.outcome));
+  assert.match(run.pending.assignment.previousAttempt.error, /every still-actionable stall signal/);
+  // ...and a covering one starts the reserved repair.
+  run = await submitAndAdvance(run, "triage", { decisions: decisions("rejected"), recovery: recovery("complete-stages-a-and-b", [ids.A, ids.B]) });
+  assert.equal(run.pending.role, "repair");
+  assert.equal(run.round, 2);
+  assert.deepEqual(run.pending.assignment.findings.map(f => f.id).sort(), [ids.A, ids.B].sort());
 });
 
 test("a finding reopened with new adjudication evidence counts toward the stall before triage is reissued", async t => {
