@@ -7,6 +7,7 @@ import { runClaudeReview } from "../../panel-review/scripts/claude-review.mjs";
 import { runCodexReview } from "../../panel-review/scripts/codex-review.mjs";
 import { runCursorReview } from "../../panel-review/scripts/cursor-review.mjs";
 import { installAdapterCancellation } from "../../panel-review/scripts/adapter-runtime.mjs";
+import { TRANSCRIPT_VARIABLE } from "../../panel-review/scripts/review-transcript.mjs";
 import { sweepStaleEvidence } from "../../panel-review/scripts/review-evidence.mjs";
 import { assertResult } from "./assignment-schema.mjs";
 import { reviewAdapterTimeout } from "./review-timeouts.mjs";
@@ -54,7 +55,11 @@ export async function reviewAssignment(assignment, dependencies = {}) {
   const scope = assignment.scope;
   // runtime is the controller's native-versus-CLI decision, not an adapter option.
   const { runtime, ...providerOptions } = assignment.providerOptions ?? {};
-  const options = { ...providerOptions, readPaths: validationLogs(assignment), cwd: assignment.repository, scope: scope.scope,
+  // The transcript location is the worker's, never an assignment or provider
+  // option: the assignment is shown to the reviewer, which must not be told
+  // where its own record is kept.
+  const options = { ...providerOptions, readPaths: validationLogs(assignment), transcriptPath: dependencies.transcriptPath ?? null,
+    cwd: assignment.repository, scope: scope.scope,
     base: scope.baseOid, includeWorkingTree: scope.includeWorkingTree === true,
     excludePaths: scope.explicitExcludePaths ?? scope.excludePaths ?? [], expectedFingerprint: assignment.fingerprint,
     timeoutMs: reviewAdapterTimeout(assignment.timeoutMs) };
@@ -102,7 +107,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     cancellation.signal.removeEventListener("abort", abortInput);
     const assignment = JSON.parse(input);
     if (assignment.provider !== process.argv[2]) throw new Error("Bridge provider does not match assignment.");
-    process.stdout.write(JSON.stringify(await reviewAssignment(assignment, { signal: cancellation.signal })) + "\n");
+    process.stdout.write(JSON.stringify(await reviewAssignment(assignment, { signal: cancellation.signal,
+      transcriptPath: process.env[TRANSCRIPT_VARIABLE] || null })) + "\n");
   } catch (error) {
     if (cancellation.parentSignal) error.parentSignal = cancellation.parentSignal;
     process.stdout.write(JSON.stringify(failureResult(error)) + "\n");

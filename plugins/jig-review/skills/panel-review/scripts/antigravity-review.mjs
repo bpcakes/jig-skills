@@ -19,6 +19,7 @@ import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment } from "./provider-launch.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 
 import { resolveAntigravityOptions } from "./review-options.mjs";
 import {
@@ -423,6 +424,7 @@ async function runAntigravityReview(options, dependencies = {}) {
     ? await gitText(scope.repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { deadlineAt, signal })
     : null;
   const evidence = new ReviewEvidence({ deadlineAt, signal });
+  let transcript = null;
 
   try {
     // The temporary directory is often reached through a symbolic link, as on
@@ -475,6 +477,9 @@ async function runAntigravityReview(options, dependencies = {}) {
       scope.repoRoot,
     );
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
+    // The JSON result names the outcome and any denied action, not each step;
+    // Antigravity keeps the steps in its own local conversation history.
+    transcript = openTranscript(options.transcriptPath, { provider: "antigravity", kind: "final-output" });
     const result = await runCommand(
       antigravityBin,
       buildAntigravityArgs(options, promptPath, settings),
@@ -488,6 +493,7 @@ async function runAntigravityReview(options, dependencies = {}) {
         })),
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_ANTIGRAVITY_OUTPUT_BYTES,
+        onStdout: (chunk) => transcript?.write(chunk),
         signal,
       },
     ).catch((error) => {
@@ -509,6 +515,7 @@ async function runAntigravityReview(options, dependencies = {}) {
     const report = parseAntigravityResult(result.stdout);
     return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
   } finally {
+    transcript?.close();
     removeEvidence(evidence);
   }
 }
