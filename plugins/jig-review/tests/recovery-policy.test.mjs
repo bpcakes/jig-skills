@@ -664,8 +664,11 @@ test("a reserved repair round at the limit still owes the stall diagnosis, omitt
   assert.deepEqual(run.pending.assignment.findings.map(f => f.id).sort(), [ids.A, ids.B].sort());
 });
 
-test("a finding reopened with new adjudication evidence counts toward the stall before triage is reissued", async t => {
-  const directory = mkdtempSync(path.join(os.tmpdir(), "jig-reopen-"));
+// A claim rejected before the repair, which the post-repair pass does not
+// re-report, goes to an independent judge. Returns the triage reissued after
+// the verdict, still in the round of that repair.
+async function adjudicatedAfterPartialRepair(t, verdict) {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "jig-judged-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const report = value => ({ complete: true, findings: [
     { key: "stage-4", path: "value.txt", severity: "medium", title: "Stage incomplete", evidence: "All four stages are required" },
@@ -677,7 +680,7 @@ const chunks = []; for await (const c of process.stdin) chunks.push(c);
 const a = JSON.parse(Buffer.concat(chunks));
 const report = ${report.toString()};
 const result = a.role === 'adjudicate'
-  ? {verdicts:a.findings.map(f=>({findingId:f.id,verdict:'rejected',evidence:'Independent consumer probe disproves the claim'}))}
+  ? {verdicts:a.findings.map(f=>({findingId:f.id,verdict:${JSON.stringify(verdict)},evidence:'Independent consumer probe establishes the claim verdict'}))}
   : report(Number(readFileSync(a.repository+'/value.txt','utf8')));
 process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint,...result}));`);
   let run = await fixture(t, ["--reviewers", "codex,claude"], { reviewers: [{ id: "codex" }, { id: "claude", command: [process.execPath, adapter] }] });
@@ -691,19 +694,43 @@ process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint
   // The fresh pass reports stage-4 only: one open finding, as before the repair. Nobody re-reports the rejected claim.
   run = await submitAndAdvance(run, "review", report(1));
   assert.deepEqual(countSignals(run.pending.assignment.recoveryContext).map(s => s.findingIds), [[ids["stage-4"]]]);
-  // Triage sends the rejected claim to an independent judge, then reopens it with new evidence in the same pass.
   run = await submitAndAdvance(run, "triage", { decisions, recovery: { diagnosis: "disputed-finding", findingIds: [ids.noise],
     evidence: "A maintainer disputes the rejection; compare both readings", nextAction: "Adjudicate the consumer contract" } });
   assert.equal(run.pending.role, "triage");
-  assert.deepEqual(run.pending.assignment.adjudications.map(a => [a.findingId, a.verdict]), [[ids.noise, "rejected"]]);
+  assert.equal(run.round, 1);
+  assert.deepEqual(run.pending.assignment.adjudications.map(a => [a.findingId, a.verdict]), [[ids.noise, verdict]]);
+  assert.equal(run.ledger[ids.noise].history.some(h => h.pass === run.pass && h.event === "reported"), false);
+  return { run, ids };
+}
+const countsBoth = (run, ids) => countSignals(run.pending.assignment.recoveryContext).some(s => s.findingIds.includes(ids.noise)
+  && s.findingIds.includes(ids["stage-4"]) && /2 potentially blocking findings remain; previously 1\b/.test(s.evidence));
+
+test("a finding reopened with new adjudication evidence counts toward the stall before triage is reissued", async t => {
+  let { run, ids } = await adjudicatedAfterPartialRepair(t, "rejected");
+  // The judge confirmed the rejection, so the claim stays out of the count until triage reopens it with new evidence in the same pass.
+  assert.deepEqual(countSignals(run.pending.assignment.recoveryContext).map(s => s.findingIds), [[ids["stage-4"]]]);
   run = await submitAndAdvance(run, "triage", { reopen: { findingId: ids.noise, evidence: "A newly located production caller depends on the disputed behavior" } });
   assert.equal(run.pending.role, "triage");
   assert.equal(run.round, 1);
-  const counted = countSignals(run.pending.assignment.recoveryContext).flatMap(s => s.findingIds);
-  assert.ok(counted.includes(ids.noise), "The reopened finding is part of the count shown to the reissued triage");
-  assert.ok(countSignals(run.pending.assignment.recoveryContext).some(s => /2 potentially blocking findings remain; previously 1\b/.test(s.evidence)));
+  assert.ok(countsBoth(run, ids), "The reopened finding is part of the count shown to the reissued triage");
   const reopened = run.ledger[ids.noise].history.find(h => h.event === "adjudication-reopened");
   assert.deepEqual([reopened.pass, reopened.round], [run.pass, run.round]);
+});
+
+for (const verdict of ["upheld", "needs-input"]) test(`a finding with an applicable ${verdict} adjudication counts toward the stall although the fresh review did not report it`, async t => {
+  let { run, ids } = await adjudicatedAfterPartialRepair(t, verdict);
+  assert.equal(run.ledger[ids.noise].status, verdict === "upheld" ? "actionable" : "blocked");
+  assert.ok(countsBoth(run, ids), `The ${verdict} finding is part of the count shown to the next triage of the same repair`);
+  if (verdict !== "upheld") return;
+  // Another repair of both findings then needs a diagnosis that names the upheld one too.
+  const decisions = [ids["stage-4"], ids.noise].map(id => ({ id, status: "actionable", evidence: "Still open on the repaired source" }));
+  const recovery = findingIds => ({ diagnosis: "local-repair", strategy: "complete-stage-and-consumer-contract", findingIds,
+    evidence: "The partial repair left the stage and the upheld consumer claim open", nextAction: "Repair both" });
+  run = await submitAndAdvance(run, "triage", { decisions, recovery: recovery([ids["stage-4"]]) });
+  assert.match(run.pending.assignment.previousAttempt.error, /every still-actionable stall signal/);
+  run = await submitAndAdvance(run, "triage", { decisions, recovery: recovery([ids["stage-4"], ids.noise]) });
+  assert.equal(run.pending.role, "repair");
+  assert.equal(run.round, 2);
 });
 
 test("a repeated uncertain acceptance criterion signals a stall on the first post-repair triage assignment", async t => {
