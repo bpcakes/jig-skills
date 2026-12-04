@@ -11,7 +11,7 @@ import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { childEnvironment } from "../skills/panel-review/scripts/provider-launch.mjs";
-import { MAX_TRANSCRIPT_BYTES, TRANSCRIPT_FILE, TRANSCRIPT_VARIABLE, openTranscript, transcriptMetaPath } from "../skills/panel-review/scripts/review-transcript.mjs";
+import { MAX_TRANSCRIPT_BYTES, TRANSCRIPT_FILE, TRANSCRIPT_VARIABLE, openTranscript, retainedTranscriptBytes, transcriptFacts, transcriptLink, transcriptMetaPath, transcriptReservation } from "../skills/panel-review/scripts/review-transcript.mjs";
 
 const reviewer = fileURLToPath(new URL("./fixtures/transcript-reviewer.mjs", import.meta.url));
 function scratch(t) {
@@ -70,6 +70,67 @@ test("a record cut short by a write error is left unsettled, not reported as siz
   assert.throws(() => transcript.write("an event the device refuses\n"), error => /^Review transcript write failed/.test(error.message) && error.providerError === "");
   assert.equal(transcript.close(), null);
   assert.equal(existsSync(transcriptMetaPath(file)), false);
+});
+
+test("facts count only as a small regular file that agrees with the transcript", { timeout: 30000 }, t => {
+  const directory = scratch(t), file = path.join(directory, TRANSCRIPT_FILE), meta = transcriptMetaPath(file);
+  writeFileSync(file, "0123456789");
+  const facts = (fields = {}) => JSON.stringify({ provider: "claude", kind: "event-stream", bytes: 10, retainedBytes: 10, truncated: false, ...fields });
+  const unsettled = { retainedBytes: 10, settled: false };
+  writeFileSync(meta, facts());
+  assert.deepEqual(transcriptFacts(file), { provider: "claude", kind: "event-stream", bytes: 10, retainedBytes: 10, truncated: false });
+  writeFileSync(meta, facts({ bytes: 12, truncated: true }));
+  assert.deepEqual(transcriptFacts(file), { provider: "claude", kind: "event-stream", bytes: 12, retainedBytes: 10, truncated: true });
+  for (const [reason, fields] of [
+    ["a size the transcript does not have", { bytes: 7, retainedBytes: 7 }],
+    ["fewer bytes printed than kept", { bytes: 9 }],
+    ["truncation the counts contradict", { truncated: true }],
+    ["no truncation flag", { truncated: undefined }],
+    ["an unknown kind", { kind: "chat" }],
+  ]) {
+    writeFileSync(meta, facts(fields));
+    assert.deepEqual(transcriptFacts(file), unsettled, reason);
+  }
+  writeFileSync(meta, `${" ".repeat(5000)}${facts()}`);
+  assert.deepEqual(transcriptFacts(file), unsettled, "a facts file is a few short fields");
+  // Neither a link nor a pipe is followed or read; a pipe must not block.
+  const elsewhere = path.join(directory, "facts.json");
+  writeFileSync(elsewhere, facts());
+  rmSync(meta);
+  symlinkSync(elsewhere, meta);
+  assert.deepEqual(transcriptFacts(file), unsettled, "a link");
+  rmSync(meta);
+  execFileSync("mkfifo", [meta]);
+  assert.deepEqual(transcriptFacts(file), unsettled, "a pipe");
+  // The retained size is the transcript's own, and only a regular file has one.
+  assert.equal(retainedTranscriptBytes(file), 10);
+  assert.equal(retainedTranscriptBytes(path.join(directory, "missing.jsonl")), 0);
+  assert.equal(retainedTranscriptBytes(meta), 0);
+});
+
+test("a provisional transcript link is read again once its session settles", t => {
+  const file = path.join(scratch(t), TRANSCRIPT_FILE);
+  writeFileSync(file, "partial");
+  const provisional = transcriptLink(undefined, file);
+  assert.deepEqual(provisional, { path: file, retainedBytes: 7, settled: false });
+  // A worker lost while its adapter was still finishing: the adapter later
+  // completes the record and writes its facts.
+  writeFileSync(file, "partial and the rest\n");
+  writeFileSync(transcriptMetaPath(file), JSON.stringify({ provider: "codex", kind: "event-stream", bytes: 21, retainedBytes: 21, truncated: false }));
+  const settled = transcriptLink(provisional, file);
+  assert.deepEqual(settled, { path: file, provider: "codex", kind: "event-stream", bytes: 21, retainedBytes: 21, truncated: false });
+  writeFileSync(file, "rewritten");
+  rmSync(transcriptMetaPath(file));
+  assert.equal(transcriptLink(settled, file), settled, "settled facts are final");
+});
+
+test("a reviewer's reservation covers only what running siblings may still add", () => {
+  const mebibyte = 1024 * 1024;
+  assert.equal(transcriptReservation(), MAX_TRANSCRIPT_BYTES);
+  assert.equal(transcriptReservation([0]), 2 * MAX_TRANSCRIPT_BYTES);
+  // Bytes a sibling already wrote are counted by storage itself.
+  assert.equal(transcriptReservation([10 * mebibyte]), 2 * MAX_TRANSCRIPT_BYTES - 10 * mebibyte);
+  assert.equal(transcriptReservation([MAX_TRANSCRIPT_BYTES, 0]), 2 * MAX_TRANSCRIPT_BYTES);
 });
 
 test("the transcript location never reaches a provider process", () => {
@@ -139,7 +200,8 @@ test("a reviewer that dies mid-session still leaves its partial transcript linke
 });
 
 for (const [scenario, expected] of [
-  ["forged", file => ({ provider: "codex", kind: "event-stream", bytes: 7, retainedBytes: 7, truncated: false, path: file })],
+  // Facts that disagree with the transcript on disk are not taken at their word.
+  ["forged", file => ({ retainedBytes: statSync(file).size, settled: false, path: file })],
   ["malformed", file => ({ retainedBytes: statSync(file).size, settled: false, path: file })],
 ]) test(`a ${scenario} facts file cannot move the link or add fields to the run record`, async t => {
   const done = await finish(await controllerFixture(t, scenario));
@@ -151,14 +213,15 @@ for (const [scenario, expected] of [
   }
 });
 
-test("a concurrent review wave reserves a transcript for every outstanding reviewer", async t => {
-  const argv = [process.execPath, reviewer, "settled"], mebibyte = 1024 * 1024;
+test("a concurrent review wave reserves a transcript for every reviewer still recording", async t => {
+  // Each reviewer is still recording when its sibling is issued.
+  const argv = [process.execPath, reviewer, "slow"], mebibyte = 1024 * 1024;
   // Room for one 32 MiB transcript, not two.
   const storage = { maxSourceBytes: mebibyte, maxRunBytes: 48 * mebibyte, maxRetainedBytes: 48 * mebibyte };
   const reviewers = [{ id: "codex", command: argv }, { id: "claude", command: argv }];
-  const serial = await finish(await controllerFixture(t, "settled", { reviewers, storage, reviewConcurrency: 1 }, ["--reviewers", "codex,claude"]));
+  const serial = await finish(await controllerFixture(t, "slow", { reviewers, storage, reviewConcurrency: 1 }, ["--reviewers", "codex,claude"]));
   assert.equal(serial.phase, "CONVERGED", JSON.stringify(status(serial)));
-  const wave = await finish(await controllerFixture(t, "settled", { reviewers, storage, reviewConcurrency: 2 }, ["--reviewers", "codex,claude"]));
+  const wave = await finish(await controllerFixture(t, "slow", { reviewers, storage, reviewConcurrency: 2 }, ["--reviewers", "codex,claude"]));
   assert.equal(wave.outcome.code, "STORAGE_LIMIT", JSON.stringify(status(wave)));
   assert.match(wave.outcome.reason, /maxRunBytes/);
 });

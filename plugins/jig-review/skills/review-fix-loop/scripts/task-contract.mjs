@@ -35,8 +35,7 @@ export function validateContract(contract) {
         if (item.timeoutMs !== undefined) timeout(item.timeoutMs);
         if (item.inputs !== undefined) {
           if (name === "prerequisites") throw new Error("Prerequisites cannot declare inputs; they are not reused.");
-          if (!Array.isArray(item.inputs) || !item.inputs.length || new Set(item.inputs).size !== item.inputs.length) throw new Error("inputs must be a nonempty array of unique repository-relative paths, or [\".\"].");
-          for (const input of item.inputs) if (input !== ".") safePath(input);
+          assertInputs(item.inputs);
         }
       }
     }
@@ -51,6 +50,17 @@ export function validateContract(contract) {
   return normalized;
 }
 
+// Declared inputs are a nonempty list of unique repository-relative paths, or
+// ["."]. Admission rejects anything else; a contract frozen by a release that
+// did not know the field may still carry it, so the digest applies the same rule.
+function assertInputs(inputs) {
+  if (!Array.isArray(inputs) || !inputs.length || new Set(inputs).size !== inputs.length) throw new Error("inputs must be a nonempty array of unique repository-relative paths, or [\".\"].");
+  for (const input of inputs) if (input !== ".") safePath(input);
+}
+function admissibleInputs(inputs) {
+  try { assertInputs(inputs); return true; } catch { return false; }
+}
+
 // A check that declares inputs asserts that its outcome is a function of those
 // paths' contents alone: each names a file or a directory with its descendants,
 // and "." names every source file. This digest identifies exactly that content,
@@ -58,9 +68,11 @@ export function validateContract(contract) {
 // history, the index, ignored files, and undeclared paths are outside it.
 // An input that selects no file identifies nothing: a pattern, a misspelt or
 // ignored path, or one relative to the check's cwd would otherwise give every
-// source state the same digest. Such a check has no digest and always executes.
+// source state the same digest. Such a check has no digest and always executes,
+// as does one whose declaration admission would refuse: an empty list selects
+// nothing yet would otherwise match every state.
 export function checkInputsHash(check, files) {
-  if (!Array.isArray(check?.inputs)) return null;
+  if (check?.inputs === undefined || !admissibleInputs(check.inputs)) return null;
   const selected = dictionary(), matched = new Set();
   for (const name of Object.keys(files).sort()) {
     if (files[name] === null) continue;
@@ -81,6 +93,22 @@ export function unchangedInputsResult(records, check, files) {
   if (!inputsHash) return null;
   const latest = records.findLast(record => record.purpose === "validation" && record.checkId === check.id);
   return latest?.inputsHash === inputsHash && latest.execution === "completed" && commandSucceeded(latest) ? latest : null;
+}
+
+// The record that proves a check for this source state, if any: the latest one
+// executed on exactly that state, or one an accepted reuse binding attaches to
+// it. A declared-inputs binding stands only while the check's latest execution
+// is still the one it bound, as when it was made: any later execution of the
+// check, including a failure recorded while the source was changing, withdraws
+// it, and returning to the bound state does not restore it. A binding accepted
+// by triage is its own assessment and keeps standing. records must already be
+// limited to those after the latest upstream landing.
+export function applicableValidation(records, checkId, { fingerprint, candidateHash, reuse = [] }) {
+  const latest = records.findLast(record => record.purpose === "validation" && record.checkId === checkId);
+  return records.findLast(record => record.checkId === checkId &&
+    (record.fingerprint === fingerprint && record.candidateHash === candidateHash ||
+      reuse.some(binding => binding.assignmentId === record.assignmentId && binding.fingerprint === fingerprint && binding.candidateHash === candidateHash
+        && (binding.basis !== "declared-inputs" || latest?.assignmentId === record.assignmentId))));
 }
 
 // Discovery is evidence for the planner, never authority to execute arbitrary

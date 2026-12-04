@@ -19,6 +19,8 @@ if (a.role !== "review") {
   transcript.write(`${JSON.stringify({ type: "command", assignment: a.id, command: "rg value" })}\n`);
   // A session killed before its adapter settles leaves no facts file.
   if (scenario === "killed") process.exit(1);
+  // A session still recording while its siblings are issued.
+  if (scenario === "slow") await new Promise(resolve => setTimeout(resolve, 3000));
   transcript.close();
   // Facts are this command's own claim; the controller must not take a
   // location or unknown fields from them.

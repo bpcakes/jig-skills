@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -629,6 +630,19 @@ test("restricted Claude is given the directories of granted files outside the re
   assert.deepEqual(grantedReadDirectories(readPaths, repo), [first, second]);
   assert.deepEqual(grantedReadDirectories(undefined, repo), []);
   assert.deepEqual(grantedReadDirectories("stdout.log", repo), []);
+  // A grant reaches only the job's own directory. A job directory replaced by a
+  // link would carry it elsewhere, and a named log that is not a regular file is
+  // not a log; neither grants anything.
+  const elsewhere = path.join(scratch, "elsewhere"), jobs = path.dirname(first);
+  mkdirSync(elsewhere);
+  writeFileSync(path.join(elsewhere, "stdout.log"), "not a job\n");
+  symlinkSync(elsewhere, path.join(jobs, "004-validate"));
+  mkdirSync(path.join(jobs, "005-validate", "stdout.log"), { recursive: true });
+  mkdirSync(path.join(jobs, "006-validate"));
+  symlinkSync(path.join(elsewhere, "stdout.log"), path.join(jobs, "006-validate", "stdout.log"));
+  writeFileSync(path.join(second, "stdout.log"), "ok 1 - unit\n");
+  assert.deepEqual(grantedReadDirectories(["004-validate", "005-validate", "006-validate", "003-validate"]
+    .map((job) => path.join(jobs, job, "stdout.log")), repo), [second]);
 
   const args = buildClaudeArgs({ model: "opus", effort: null }, "/tmp/evidence", { readDirectories: [first, second] });
   assert.deepEqual(args.filter((argument, index) => args[index - 1] === "--add-dir"), ["/tmp/evidence", first, second]);
@@ -682,11 +696,15 @@ test("with a transcript the adapter records Claude's event stream and still retu
     "let prompt = '';",
     "for await (const chunk of process.stdin) prompt += chunk;",
     "writeFileSync(process.env.FAKE_CLAUDE_CAPTURE, JSON.stringify({ argv, env: process.env }));",
+    "const write = (event) => new Promise((resolve) => process.stdout.write(JSON.stringify(event) + '\\n', resolve));",
+    "const pages = async () => { for (let page = 0; page < 6; page += 1) await write({ type: 'user', message: { content: [{ type: 'tool_result', content: 'x'.repeat(1024 * 1024) }] } }); };",
+    // A long session that then fails ends with Claude's own error result.
+    "if (process.env.FAKE_CLAUDE_FAIL === 'after-stream') { await write({ type: 'system', subtype: 'init' }); await pages();",
+    "  await write({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached' }); process.exit(1); }",
     "if (process.env.FAKE_CLAUDE_FAIL) { process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init' }) + '\\n'); process.exit(1); }",
     "if (!argv.includes('stream-json')) { process.stdout.write(JSON.stringify({ result: 'single' })); process.exit(0); }",
-    "const write = (event) => new Promise((resolve) => process.stdout.write(JSON.stringify(event) + '\\n', resolve));",
     "await write({ type: 'system', subtype: 'init', tools: ['Read', 'Glob', 'Grep'] });",
-    "for (let page = 0; page < 6; page += 1) await write({ type: 'user', message: { content: [{ type: 'tool_result', content: 'x'.repeat(1024 * 1024) }] } });",
+    "await pages();",
     "await write({ type: 'result', subtype: 'success', is_error: false, result: 'No actionable findings from Claude.' });",
     "",
   ].join("\n"));
@@ -721,6 +739,17 @@ test("with a transcript the adapter records Claude's event stream and still retu
   await assert.rejects(runClaudeReview(options, { claudeBin: fakeClaude }), /exited with 1/);
   assert.equal(readFileSync(transcriptPath, "utf8"), `${JSON.stringify({ type: "system", subtype: "init" })}\n`);
   assert.equal(JSON.parse(readFileSync(transcriptMetaPath(transcriptPath), "utf8")).retainedBytes, 35);
+
+  // Its error result lies past the start of the output the command buffer
+  // keeps; it is still the stated failure, and it still classifies.
+  process.env.FAKE_CLAUDE_FAIL = "after-stream";
+  await assert.rejects(runClaudeReview(options, { claudeBin: fakeClaude }), (error) => {
+    assert.match(error.message, /^claude exited with 1: Claude AI usage limit reached/);
+    assert.equal(error.providerError, "Claude AI usage limit reached");
+    assert.equal(failureResult(error).retryable, false);
+    return true;
+  });
+  assert.ok(JSON.parse(readFileSync(transcriptMetaPath(transcriptPath), "utf8")).retainedBytes > 6 * 1024 * 1024);
   delete process.env.FAKE_CLAUDE_FAIL;
 
   // Without a transcript the standalone adapter is unchanged.

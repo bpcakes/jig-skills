@@ -10,7 +10,7 @@ import { parseArgs } from "./loop-options.mjs";
 import { DEFAULT_FIX_MODE, repairPolicy } from "./repair-policy.mjs";
 import { contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
 import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
-import { checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
+import { applicableValidation, checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
 import { reviewApplicability } from "../../panel-review/scripts/review-applicability.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-runtime.mjs";
@@ -27,7 +27,7 @@ import { assertCommitScope, assertNoGitOperation, checkoutDirty, prepareRoundCom
 import { normalizeCommitMessage, roundCommitMessage } from "./commit-messages.mjs";
 import { atRoundLimit, currentAdjudication, findingAnchor, parkedRecovery, recordRecovery, recoveryContext, recoveryDecision, signalRecovery } from "./recovery-policy.mjs";
 import { withControllerLease, withControllerLeaseSync } from "./controller-lease.mjs";
-import { MAX_TRANSCRIPT_BYTES, TRANSCRIPT_FILE, transcriptMetaPath } from "../../panel-review/scripts/review-transcript.mjs";
+import { retainedTranscriptBytes, TRANSCRIPT_FILE, transcriptLink, transcriptReservation } from "../../panel-review/scripts/review-transcript.mjs";
 
 export const TERMINAL = new Set(["CONVERGED", "THRESHOLD_MET", "ROUND_LIMIT", "RECOVERY_REQUIRED", "BLOCKED", "VALIDATION_FAILED", "REVIEW_INCOMPLETE", "SCOPE_CHANGED"]);
 const transitions = {
@@ -722,19 +722,25 @@ function completeIssue(run) {
     if (assignment.validationRetryAvailable) assignment.instructions += " A completed required check failed and one validation retry remains available. Inspect its logs and use safe local diagnostics to distinguish a source defect, missing prerequisite, and plausible transient fixture or service failure. A passing isolated rerun supports a full-check retry but does not satisfy the required gate. When evidence supports a transient failure and rerunning is safe, return validationRetry: { evidence: <diagnosis and why a retry is justified> } instead of decisions. This reruns the full validation plan in this run without edits, another repair round, or user confirmation. Do not invent a source change to obtain a rerun. The original failure remains recorded; a repeated failure requires repair or a concrete blocker. Uncertain executions and missing prerequisites cannot use this path.";
     assignment.validationPending = run.validationPending ?? contractOf(run).requiredValidation
       .filter(check => !matchingValidation(run, check.id, baseline.contentHash)).map(check => check.id);
+    // A declared-inputs binding that a later execution withdrew is not offered.
+    const reuseCheck = reuse => run.validation.find(v => v.assignmentId === reuse.assignmentId)?.checkId;
     assignment.validationReuse = (run.validationReuse ?? []).filter(reuse => reuse.fingerprint === assignment.fingerprint
-      && reuse.candidateHash === baseline.contentHash && !assignment.validationPending.includes(run.validation.find(v => v.assignmentId === reuse.assignmentId)?.checkId));
+      && reuse.candidateHash === baseline.contentHash && !assignment.validationPending.includes(reuseCheck(reuse))
+      && (reuse.basis !== "declared-inputs" || matchingValidation(run, reuseCheck(reuse), baseline.contentHash)?.assignmentId === reuse.assignmentId));
     assignment.instructions += " Match original validation records using both fingerprint and contentHash (the record calls this candidateHash), or use the supplied validationReuse binding for that record's assignmentId. A binding whose basis is declared-inputs was accepted by the controller because every path in that check's contract inputs is unchanged since it passed. validationPending lists checks still awaiting execution; old results for those checks are not current proof. Reuse does not change the original outcome: failed checks remain failed. Optional checks must still be attempted, though their failures do not block acceptance.";
     assignment.instructions += " The controller runs outstanding validation after triage when no repair or blocker remains. Unrun checks alone are not unavailable capabilities and do not require execution-blocked recovery. When findings is empty, return an empty decisions array; do not invent a finding or recovery merely to request those scheduled checks. This does not waive validation or establish acceptance.";
     assignment.instructions += " For requirement-<criterionId> findings, inspect every current report's acceptance concern for that criterion. Mark fixed only when source, coverage, and applicable controller receipts establish the criterion; explain how those concerns are resolved in the decision evidence. Passing checks alone do not refute a coverage concern, and rejected does not satisfy a requirement. The controller records a separate acceptance resolution for each assessed report without rewriting it. Resolve evidence-only uncertainty here; do not restart discovery or a new run to seek a different verdict.";
   }
   assignment.resultSchema = resultSchema(assignment);
   // A launched reviewer or adjudicator records its provider session beside its
-  // result, up to this size; an execution boundary keeps its own record.
-  // Siblings of a concurrent wave are still writing theirs, so the reservation
-  // covers every outstanding one, this assignment included.
+  // result, up to a fixed size; an execution boundary keeps its own record.
+  // Siblings of a concurrent wave that have not settled may still grow theirs,
+  // so the reservation also covers what each could yet add.
   const recording = item => item.command && ["review", "adjudicate"].includes(item.role);
-  if (recording(run.pending) && !run.config.executionBoundary) assertStorage(run, MAX_TRANSCRIPT_BYTES * assignments(run).filter(recording).length);
+  if (recording(run.pending) && !run.config.executionBoundary) {
+    const running = assignments(run).filter(item => item.id !== run.pending.id && recording(item) && !hasResult(run, item.id));
+    assertStorage(run, transcriptReservation(running.map(item => retainedTranscriptBytes(path.join(run.directory, "assignments", item.id, TRANSCRIPT_FILE)))));
+  }
   run.pending = { id, role, assignment, overlay, before: baseline.files, metadata: baseline.repositories, command: argv };
   const directory = path.join(run.directory, "assignments", id);
   json(path.join(directory, "request.json"), { role, cwd: overlay, command: argv, assignment, environmentFrom: run.config.environmentFrom?.[role === "adjudicate" ? "review" : role],
@@ -935,7 +941,13 @@ function triageResult(run, result) {
   if (assessment) {
     const reused = result.validationImpact.filter(item => item.status === "unaffected");
     const retainedChecks = new Set(assessment.checks.filter(check => reused.some(item => item.assignmentId === check.assignmentId)).map(check => check.checkId));
-    run.validationPending = contractOf(run).requiredValidation.filter(check => !retainedChecks.has(check.id)).map(check => check.id);
+    const assessedChecks = new Set(assessment.checks.map(check => check.checkId));
+    // A check triage assessed and did not retain must run. One the interrupted
+    // cycle had not reached was never offered for assessment: it stays eligible
+    // for declared-inputs reuse when its inputs are unchanged since its latest
+    // pass, unless a retry or landing had already made it pending.
+    run.validationPending = contractOf(run).requiredValidation.filter(check => !retainedChecks.has(check.id)
+      && (assessedChecks.has(check.id) || !reusableValidation(run, check, run.candidate?.files ?? run.expected.files))).map(check => check.id);
     for (const item of reused) (run.validationReuse ??= []).push({ ...item, fingerprint: run.fingerprint.fingerprint,
       candidateHash: run.expected.contentHash, triageAssignmentId: run.pending.id, sourceEvidence: assessment.evidence });
     const reconciliation = run.sourceReconciliations.find(item => item.evidence === assessment.evidence);
@@ -1148,28 +1160,16 @@ function assignmentStopped(run, reason, code, inspection = inspectRepairCheckout
   // not an accepted repair, and must be saved with the terminal verdict itself.
   transition(run, role === "review" ? "REVIEW_INCOMPLETE" : "BLOCKED", reason, { role, code, ...inspection });
 }
-// Link a reviewer's or adjudicator's provider transcript from its attempt once
-// its job has settled, whatever the outcome: a failed, lost, or cancelled
-// session is the one most worth auditing. Without the adapter's facts file the
-// session did not settle and the record may be partial.
+// Link a reviewer's or adjudicator's provider transcript from its attempt,
+// whatever the outcome: a failed, lost, or cancelled session is the one most
+// worth auditing. Without valid facts from its adapter the session did not
+// settle and the record may be partial. A link made before the job settled, as
+// on worker loss, is read again when its cleanup completes.
 function recordTranscript(run, id) {
   const attempt = run.attempts.find(item => item.id === id) ?? run.assignmentAttempts?.find(item => item.id === id && item.role === "adjudicate");
   const file = path.join(run.directory, "assignments", id, TRANSCRIPT_FILE);
-  if (!attempt || attempt.transcript || !existsSync(file)) return;
-  attempt.transcript = { ...transcriptFacts(file), path: file };
-}
-// The facts file is written by the reviewer's command. Only its known fields,
-// with the expected types, enter the run record; anything else reads as a
-// session that did not settle.
-function transcriptFacts(file) {
-  let facts;
-  try { facts = readJSON(transcriptMetaPath(file)); } catch { facts = null; }
-  const count = value => Number.isSafeInteger(value) && value >= 0;
-  if (facts && typeof facts === "object" && typeof facts.provider === "string" && ["event-stream", "final-output"].includes(facts.kind)
-    && count(facts.bytes) && count(facts.retainedBytes) && typeof facts.truncated === "boolean") {
-    return { provider: facts.provider, kind: facts.kind, bytes: facts.bytes, retainedBytes: facts.retainedBytes, truncated: facts.truncated };
-  }
-  return { retainedBytes: statSync(file).size, settled: false };
+  if (!attempt || !existsSync(file)) return;
+  attempt.transcript = transcriptLink(attempt.transcript, file);
 }
 async function consume(run, { sourceChanged = false } = {}) {
   const pending = run.pending;
@@ -1233,9 +1233,8 @@ async function consume(run, { sourceChanged = false } = {}) {
 }
 function matchingValidation(run, checkId, candidateHash = run.expected.contentHash) {
   if (run.validationPending?.includes(checkId)) return;
-  return run.validation.slice(run.landingValidationStart ?? 0).findLast(record => record.checkId === checkId &&
-    (record.fingerprint === run.fingerprint.fingerprint && record.candidateHash === candidateHash ||
-      (run.validationReuse ?? []).some(reuse => reuse.assignmentId === record.assignmentId && reuse.fingerprint === run.fingerprint.fingerprint && reuse.candidateHash === candidateHash)));
+  return applicableValidation(run.validation.slice(run.landingValidationStart ?? 0), checkId,
+    { fingerprint: run.fingerprint.fingerprint, candidateHash, reuse: run.validationReuse ?? [] });
 }
 // A check the run must execute again (a retry, an upstream landing, or a
 // reconciliation marked rerun) is never served from an earlier result, and no
@@ -1263,12 +1262,17 @@ function reviewValidationEvidence(run, candidateHash) {
     checks: contractOf(run).requiredValidation.map(check => {
       const record = matchingValidation(run, check.id, candidateHash);
       if (!record) return { checkId: check.id, optional: check.optional === true, receipt: null };
-      const { assignmentId, outcome, execution, exitCode, signal, error, fingerprint, candidateHash: originalHash, argv, context, log, stdoutBytes, stdoutDecodingLoss, logTruncated, stderrBytes, stderrRetainedBytes, stderrDecodingLoss, stderrTruncated } = record;
+      const reuse = reuseFacts(run, record, candidateHash);
+      // A reused receipt names the state the command actually ran on: the first
+      // record of that execution, not a copy published under a later fingerprint.
+      const executed = reuse.reused ? run.validation.find(item => item.assignmentId === record.assignmentId) ?? record : record;
+      const { assignmentId, outcome, execution, exitCode, signal, error, argv, context, log, stdoutBytes, stdoutDecodingLoss, logTruncated, stderrBytes, stderrRetainedBytes, stderrDecodingLoss, stderrTruncated } = record;
+      const { fingerprint, candidateHash: originalHash } = executed;
       const stderrLog = path.join(run.directory, "assignments", assignmentId, "stderr.json");
       return { checkId: check.id, optional: check.optional === true, receipt: {
         assignmentId, outcome, execution, exitCode, signal, error, fingerprint, candidateHash: originalHash, argv, context, log, stdoutBytes, stdoutDecodingLoss, logTruncated, stderrBytes, stderrRetainedBytes, stderrDecodingLoss, stderrTruncated,
         ...(existsSync(stderrLog) ? { stderrLog } : {}),
-        ...reuseFacts(run, record, candidateHash),
+        ...reuse,
       } };
     }) };
 }

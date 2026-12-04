@@ -8,7 +8,7 @@ import test from "node:test";
 import { advance, createRun, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
-import { checkInputsHash, unchangedInputsResult, validateContract } from "../skills/review-fix-loop/scripts/task-contract.mjs";
+import { applicableValidation, checkInputsHash, unchangedInputsResult, validateContract } from "../skills/review-fix-loop/scripts/task-contract.mjs";
 
 const contract = checks => ({ goal: "Export 2 with final notes", acceptanceCriteria: [{ id: "value", description: "Export 2 and finish the note" }],
   nonGoals: [], compatibilityConstraints: [], permittedBehaviorChanges: [], requiredValidation: checks });
@@ -88,14 +88,54 @@ test("only a check's latest execution can stand for unchanged inputs", () => {
   assert.equal(unchangedInputsResult([pass, record("2-validate", failure), again], check, files), again);
 });
 
+test("a declaration admission would refuse gives no digest, even in a contract frozen before inputs existed", () => {
+  const file = blob => ({ type: "file", blob, mode: 0o644 });
+  const files = { "src/a.js": file("a"), "README.md": file("r") };
+  // Releases before 0.22 kept unknown contract fields and resume never
+  // re-admits a frozen contract, so these can reach the digest.
+  for (const inputs of [[], "src", ["src", "src"], [""], ["/etc"], ["../src"], ["src/"], [".git"], [7], null]) {
+    assert.equal(checkInputsHash({ id: "unit", inputs }, files), null, JSON.stringify(inputs));
+    assert.equal(checkInputsHash({ id: "unit", inputs }, { ...files, "src/a.js": file("changed") }), null, JSON.stringify(inputs));
+  }
+  assert.match(checkInputsHash({ id: "unit", inputs: ["src"] }, files), /^[0-9a-f]{64}$/);
+});
+
+test("a declared-inputs binding stands only while the check's latest execution is the one it bound", () => {
+  const record = (assignmentId, fields = {}) => ({ purpose: "validation", checkId: "unit", assignmentId, execution: "completed", outcome: "succeeded", exitCode: 0,
+    fingerprint: "F", candidateHash: "A", inputsHash: "inputs-1", ...fields });
+  const pass = record("1-validate");
+  // Bound when the run reached contents B with unit's inputs unchanged.
+  const declared = { assignmentId: "1-validate", status: "unaffected", basis: "declared-inputs", fingerprint: "F", candidateHash: "B" };
+  const at = (records, candidateHash, reuse = [declared]) => applicableValidation(records, "unit", { fingerprint: "F", candidateHash, reuse });
+  assert.equal(at([pass], "B"), pass);
+  assert.equal(at([pass], "A", []), pass, "an execution proves the contents it ran on");
+  assert.equal(at([pass], "C"), undefined);
+  // Any later execution withdraws the binding; returning to B does not restore it.
+  for (const [reason, later] of [
+    ["a failure on changed inputs", record("2-validate", { candidateHash: "C", inputsHash: "inputs-2", outcome: "failed", exitCode: 1 })],
+    ["a failure recorded without a digest while the source drifted", record("2-validate", { candidateHash: "C", inputsHash: undefined, outcome: "failed", exitCode: 1 })],
+    ["a later pass, which can be bound afresh", record("2-validate", { candidateHash: "C" })],
+  ]) assert.equal(at([pass, later], "B"), undefined, reason);
+  // A triage binding is its own assessment and is unaffected.
+  const assessed = { ...declared, basis: undefined };
+  assert.equal(at([pass, record("2-validate", { candidateHash: "C", outcome: "failed", exitCode: 1 })], "B", [assessed]), pass);
+  // The published copy of the bound execution is the same execution.
+  const published = { ...pass, fingerprint: "G", candidateHash: "P", applied: true, reused: true, reuseBasis: "declared-inputs" };
+  assert.equal(at([pass, published], "B"), published);
+  assert.equal(applicableValidation([pass], "other", { fingerprint: "F", candidateHash: "B", reuse: [declared] }), undefined);
+});
+
 function isolatedAvailable() {
   return process.platform !== "linux" || spawnSync("bwrap", ["--unshare-net", "--ro-bind", "/", "/", "--", "true"]).status === 0;
 }
+// Checkout-mode checks also append their ID to a log outside the repository. An
+// isolated check may write only inside its workspace and scratch (Seatbelt
+// refuses anything else), so it logs nothing; its records still count.
 const recorded = code => (id, calls) => [process.execPath, "-e",
-  `const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(calls)},${JSON.stringify(id + "\n")});${code}`];
+  `const fs=require('node:fs');${calls ? `fs.appendFileSync(${JSON.stringify(calls)},${JSON.stringify(id + "\n")});` : ""}${code}`];
 const valueIsTwo = "require('node:assert/strict').equal(require('./value.cjs'),2);";
 
-async function fixture(t, checks, { args = [], config = {} } = {}) {
+async function fixture(t, checks, { args = [], config = {}, files = {} } = {}) {
   const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-validation-reuse-")));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = path.join(directory, "repo"), calls = path.join(directory, "checks.log");
@@ -104,9 +144,10 @@ async function fixture(t, checks, { args = [], config = {} } = {}) {
   git("init", "-q", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.invalid");
   writeFileSync(path.join(root, "value.cjs"), "module.exports = 1;\n");
   writeFileSync(path.join(root, "docs/note.txt"), "draft\n");
+  for (const [name, content] of Object.entries(files)) writeFileSync(path.join(root, name), content);
   git("add", "."); git("commit", "-qm", "base");
   const run = await createRun({ cwd: root, options: parseArgs(["--max-rounds", "3", ...args]), config,
-    contract: contract(checks.map(({ id, code, inputs }) => ({ id, argv: recorded(code)(id, calls), ...(inputs ? { inputs } : {}) }))) });
+    contract: contract(checks.map(({ id, code, inputs }) => ({ id, argv: recorded(code)(id, config.validationMode === "isolated" ? null : calls), ...(inputs ? { inputs } : {}) }))) });
   t.after(() => rmSync(path.dirname(run.workspaceRoot), { recursive: true, force: true }));
   return { run, root, directory, git, reviews: [], triages: [],
     calls: () => existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [] };
@@ -143,8 +184,12 @@ async function drive(f, { retry = false } = {}) {
         if (retry && a.validationRetryAvailable) result = { validationRetry: { evidence: "The fixture marker was absent on the first execution and now exists; a full rerun is safe." } };
         else {
           const right = finding => finding.key === "value" ? valueRight : finding.key === "note" ? noteRight : valueRight && noteRight;
-          result = { decisions: a.findings.map(finding => ({ id: finding.id, status: failing || !right(finding) ? "actionable" : passed ? "fixed" : "actionable",
-            evidence: "Compared the files with the contract and the applicable receipts" })) };
+          // After a checkout change, a right file awaiting its checks is provisional.
+          const pending = a.sourceChanges ? "needs-validation" : "actionable";
+          result = { decisions: a.findings.map(finding => ({ id: finding.id, status: failing || !right(finding) ? "actionable" : passed ? "fixed" : pending,
+            evidence: "Compared the files with the contract and the applicable receipts" })),
+            ...(a.validationAssessment ? { validationImpact: a.validationAssessment.checks.map(check => ({ assignmentId: check.assignmentId, status: "unaffected",
+              evidence: "The checkout change is the check's own receipt append, which no check reads" })) } : {}) };
           const actionable = result.decisions.filter(decision => decision.status === "actionable").map(decision => decision.id);
           if (actionable.length && a.recoveryContext?.signals.length) result.recovery = { diagnosis: "local-repair", strategy: "finish-the-remaining-file",
             evidence: "The remaining defect is confined to the file that is still wrong.", nextAction: "Correct the remaining file.", findingIds: actionable };
@@ -175,8 +220,9 @@ for (const [name, options] of [
   assert.equal(done.round, 2);
   // Round one runs everything; round two changes only docs/, so unit is served
   // by its round-one pass while docs and the undeclared check run again.
-  // An isolated command cannot write the shared log; its records still count.
-  if (!options.isolated) assert.deepEqual(f.calls(), ["unit", "docs", "plain", "docs", "plain"]);
+  // An isolated command does not write the shared log; its records still count.
+  if (options.isolated) assert.deepEqual(f.calls(), []);
+  else assert.deepEqual(f.calls(), ["unit", "docs", "plain", "docs", "plain"]);
   const executed = id => done.validation.filter(record => record.checkId === id && !record.applied);
   assert.deepEqual(done.validation.filter(record => !record.applied).map(record => record.checkId), ["unit", "docs", "plain", "docs", "plain"]);
   assert.equal(new Set(done.validation.filter(record => !record.applied).map(record => record.assignmentId)).size, 5);
@@ -198,6 +244,10 @@ for (const [name, options] of [
     assert.deepEqual({ reused: receipt(review, "unit").reused, basis: receipt(review, "unit").reuseBasis, id: receipt(review, "unit").assignmentId, outcome: receipt(review, "unit").outcome },
       { reused: true, basis: "declared-inputs", id: executed("unit")[0].assignmentId, outcome: "succeeded" });
     for (const id of ["docs", "plain"]) assert.deepEqual({ reused: receipt(review, id).reused, basis: receipt(review, id).reuseBasis }, { reused: false, basis: undefined }, id);
+    // It names the state its command ran on, also after isolated publication
+    // copied the result under the published checkout's fingerprint.
+    assert.deepEqual({ fingerprint: receipt(review, "unit").fingerprint, candidateHash: receipt(review, "unit").candidateHash },
+      { fingerprint: executed("unit")[0].fingerprint, candidateHash: executed("unit")[0].candidateHash });
     assert.match(review.instructions, /reuseBasis declared-inputs/);
     assert.deepEqual(review.contract.requiredValidation.map(check => check.inputs), [["value.cjs"], ["docs"], undefined]);
   }
@@ -253,4 +303,26 @@ test("runs without declared inputs execute every check after every repair", asyn
   assert.equal(done.validationReuse, undefined);
   assert.ok(done.validation.every(record => record.inputsHash === undefined));
   assert.equal(readJSON(path.join(done.directory, "validation.json")).length, 6);
+});
+
+test("a check validation had not reached keeps its declared-inputs pass across a mid-cycle checkout change", async t => {
+  // writer declares no inputs and runs first. Once the note is final it appends
+  // to a tracked file, so round two's cycle accepts a checkout change before it
+  // reaches unit, which only reads value.cjs and passed in round one.
+  const writer = "if(fs.readFileSync('docs/note.txt','utf8')==='final\\n')fs.appendFileSync('receipts.jsonl',JSON.stringify({check:'writer'})+'\\n');";
+  const f = await fixture(t, [{ id: "writer", code: writer }, { id: "unit", code: valueIsTwo, inputs: ["value.cjs"] }],
+    { args: ["--commit-mode", "none"], files: { "receipts.jsonl": "" } });
+  const done = await drive(f);
+  assert.equal(done.phase, "CONVERGED", JSON.stringify(status(done)));
+  assert.equal(done.round, 2);
+  // Triage was offered only writer's result; unit is served by its round-one
+  // pass instead of being forced to run again.
+  assert.deepEqual(f.calls(), ["writer", "unit", "writer"]);
+  assert.equal(done.sourceReconciliations.length, 1);
+  assert.ok(done.sourceReconciliations[0].validationOnly);
+  const unit = done.validation.filter(record => record.checkId === "unit");
+  assert.equal(unit.length, 1);
+  assert.ok(done.validationReuse.some(reuse => reuse.basis === "declared-inputs" && reuse.assignmentId === unit[0].assignmentId
+    && reuse.fingerprint === done.fingerprint.fingerprint));
+  assert.equal(readFileSync(path.join(f.root, "receipts.jsonl"), "utf8").trim().split("\n").length, 1);
 });

@@ -2,7 +2,7 @@
 
 import { readBrief } from "./review-brief.mjs";
 
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeClaudeConfigDir } from "./claude-config.mjs";
@@ -165,21 +165,36 @@ function assertLauncherSelection(options) {
 // repository, such as its validation logs. Restricted mode confines the file
 // tools to the working directory and added directories, and takes directories,
 // not files. One inside the repository is already readable and is not repeated.
+// A grant covers only the file's own directory, the validation job that wrote
+// it: that directory must be a real one, not a link that would carry the grant
+// elsewhere, and the named file, when it exists, a regular file.
 function grantedReadDirectories(readPaths, repoRoot) {
   const root = resolved(repoRoot);
   const directories = new Set();
   for (const file of Array.isArray(readPaths) ? readPaths : []) {
     if (typeof file !== "string" || !path.isAbsolute(file) || /[\0\r\n]/.test(file)) continue;
-    const directory = resolved(path.dirname(file));
+    const job = path.dirname(path.resolve(file));
+    try {
+      if (!lstatSync(job).isDirectory() || !regularOrAbsent(path.resolve(file))) continue;
+    } catch {
+      // A log whose directory does not exist grants nothing.
+      continue;
+    }
+    const directory = resolved(job);
     const relative = path.relative(root, directory);
     const inside = relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-    try {
-      if (!inside && statSync(directory).isDirectory()) directories.add(directory);
-    } catch {
-      // A log that does not exist grants nothing.
-    }
+    if (!inside) directories.add(directory);
   }
   return [...directories];
+}
+
+function regularOrAbsent(file) {
+  try {
+    return lstatSync(file).isFile();
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
 }
 
 function resolved(directory) {
@@ -279,11 +294,13 @@ function parseClaudeResult(stdout, { stream = false } = {}) {
 // at most a terse tag. Claude's own statement there classifies the failure.
 // Without one the command failure classifies, stderr included, exactly as it
 // does when the result says nothing; logged errors only add to the message.
-function claudeFailure(error) {
-  if (error.exitCode == null || !error.stdout?.length) return error;
+// A stream ends with that result event, so a streamed failure is read from the
+// tail the adapter kept, never from the command's buffer, which holds the start.
+function claudeFailure(error, { stdout = error.stdout, stream = false } = {}) {
+  if (error.exitCode == null || !stdout?.length) return error;
   let result;
   try {
-    parseClaudeResult(error.stdout);
+    parseClaudeResult(stdout, { stream });
   } catch (failure) {
     result = failure;
   }
@@ -369,7 +386,7 @@ async function runClaudeReview(options, dependencies = {}) {
           }
           : {}),
       })),
-    }).catch((error) => { throw claudeFailure(error); });
+    }).catch((error) => { throw claudeFailure(error, stream ? { stdout: tail, stream } : {}); });
     await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
     const report = parseClaudeResult(stream ? tail : result.stdout, { stream });
     return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
