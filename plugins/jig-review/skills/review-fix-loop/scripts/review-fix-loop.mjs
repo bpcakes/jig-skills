@@ -607,6 +607,7 @@ function eligible(run) { return Object.values(run.ledger).filter(f => f.status =
 const roundAttempted = (run, previous = run.progress?.at(-1)) => Boolean(previous && run.round > previous.round
   && (run.mutations.some(m => m.round > previous.round)
     || run.validation.some(v => v.purpose === "validation" && v.round > previous.round)));
+const unprovedCriteria = report => report.acceptance.filter(criterion => criterion.status !== "satisfied");
 function detectStall(run) {
   const previous = run.progress?.at(-1);
   if (!roundAttempted(run, previous)) return;
@@ -614,15 +615,33 @@ function detectStall(run) {
   const currentReports = !run.candidate && validationsPass(run)
     ? run.reports.filter(r => r.pass === run.pass && reportApplies(run, r) && r.contentHash === run.expected.contentHash && r.complete)
     : [];
+  const reportedRequirements = new Set(currentReports.flatMap(r => unprovedCriteria(r).map(a => `requirement-${a.criterionId}`)));
   const active = currentReports.length
     ? open.filter(f => f.history.some(h => h.pass === run.pass && ["reported", "adjudication-reopened"].includes(h.event))
-        || currentReports.some(r => r.acceptance.some(a => `requirement-${a.criterionId}` === f.id && a.status === "unsatisfied"))
+        || reportedRequirements.has(f.id)
         || ["upheld", "needs-input"].includes(currentAdjudication(run, f)?.verdict))
     : open;
   if (active.length && active.length >= previous.findingIds.length) {
     signalRecovery(run, "blocking-findings-not-falling", active.map(f => f.id),
       `After repair ${run.round}, ${active.length} potentially blocking findings remain; previously ${previous.findingIds.length}. Verify applicability before diagnosing a stall.`);
   }
+}
+function triagedStallSignals(run, remaining) {
+  const previous = run.progress?.at(-1);
+  const countNotFalling = remaining.length >= (previous?.findingIds.length ?? 0);
+  const actionableIds = remaining.filter(d => d.status === "actionable").map(d => d.id);
+  if (countNotFalling && roundAttempted(run, previous) && actionableIds.length) {
+    // A question can already have covered a signal from this pass. Keep its
+    // finding coverage when deciding whether triage identified a new stall.
+    const signaledIds = new Set((run.recoverySignals ?? []).filter(s => s.kind === "blocking-findings-not-falling"
+      && s.round === run.round && s.pass === run.pass).flatMap(s => s.findingIds));
+    if (actionableIds.some(id => !signaledIds.has(id))) {
+      signalRecovery(run, "blocking-findings-not-falling", remaining.map(d => d.id),
+        `After repair ${run.round}, triage kept ${remaining.length} in-threshold findings open; previously ${previous.findingIds.length}. Diagnose the stall before another repair.`);
+    }
+  }
+  return recoveryContext(run).signals.filter(signal => signal.findingIds.some(id => actionableIds.includes(id))
+    && (signal.kind !== "blocking-findings-not-falling" || countNotFalling));
 }
 function reservedRepairRound(run) {
   // Entering REPAIR reserves a round; issuing its first assignment consumes it.
@@ -812,7 +831,7 @@ function reviewResult(run, result) {
     safePath(finding.path);
     if (isExcludedPath(finding.path, run.fingerprint.excludePaths)) throw new Error("Finding outside included scope.");
   }
-  for (const evidence of result.acceptance.filter(e => e.status !== "satisfied")) {
+  for (const evidence of unprovedCriteria(result)) {
     const id = `requirement-${evidence.criterionId}`, previous = run.ledger[id];
     if (previous?.status === "fixed") signalRecovery(run, "finding-returned", [id], evidence.evidence);
     run.ledger[id] = { id, key: id, required: true, path: "task-contract.json", severity: "high", title: `Unproved requirement: ${evidence.criterionId}`,
@@ -887,21 +906,13 @@ function triageResult(run, result) {
     ids.add(decision.id);
   }
   if (Object.values(run.ledger).some(f => !ids.has(f.id))) throw new Error("Triage must address every persisted finding; omission is not resolution.");
-  const previous = run.progress?.at(-1);
-  const actionable = result.decisions.filter(d => d.status === "actionable" && inThreshold(run, run.ledger[d.id]));
   const remaining = result.decisions.filter(d => inThreshold(run, run.ledger[d.id]) && !["fixed", "rejected"].includes(d.status));
-  const pendingSignals = [...run.pending.assignment.recoveryContext.signals];
-  if (roundAttempted(run, previous) && actionable.length && remaining.length >= previous.findingIds.length
-      && !pendingSignals.some(s => s.kind === "blocking-findings-not-falling" && s.findingIds.some(id => actionable.some(d => d.id === id)))) {
-    const signal = signalRecovery(run, "blocking-findings-not-falling", remaining.map(d => d.id),
-      `After repair ${run.round}, triage kept ${remaining.length} in-threshold findings open; previously ${previous.findingIds.length}. Diagnose the stall before another repair.`);
-    if (!result.recovery && !atRoundLimit(run)) { run.triageReopened = true; return; }
-    pendingSignals.push(signal);
-  }
-  const stallSignals = pendingSignals.filter(signal =>
-    signal.findingIds.some(id => actionable.some(d => d.id === id))
-    && (signal.kind !== "blocking-findings-not-falling" || remaining.length >= (previous?.findingIds.length ?? 0)));
-  if (stallSignals.length && actionable.length && !result.recovery && !atRoundLimit(run)) {
+  const stallSignals = triagedStallSignals(run, remaining);
+  if (stallSignals.length && !result.recovery && !atRoundLimit(run)) {
+    const assignedSignals = run.pending.assignment.recoveryContext.signals;
+    if (stallSignals.some(s => !assignedSignals.some(assigned => assigned.id === s.id))) {
+      run.triageReopened = true; return;
+    }
     throw new Error("Stalled repair requires an evidence-backed recovery diagnosis before another attempt.");
   }
   if (result.recovery?.diagnosis === "productive" && (run.candidate || !triagedValidationPasses)) {
@@ -916,7 +927,7 @@ function triageResult(run, result) {
     finding.history.push({ pass: run.pass, round: run.round, ...decision });
   }
   (run.progress ??= []).push({ round: run.round, pass: run.pass, assignmentId: run.pending.id,
-    findingIds: result.decisions.filter(d => inThreshold(run, run.ledger[d.id]) && !["fixed", "rejected"].includes(d.status)).map(d => d.id) });
+    findingIds: remaining.map(d => d.id) });
   if (recovery) {
     recordRecovery(run, recovery);
     json(path.join(run.directory, "recoveries", `${recovery.id}.json`), recovery);
@@ -937,7 +948,7 @@ function triageResult(run, result) {
   const triagedHash = contentHash(run.pending.before);
   for (const report of run.pending.assignment.reports) {
     if (report.fingerprint !== run.fingerprint.fingerprint || report.contentHash !== triagedHash) continue;
-    for (const criterion of report.acceptance.filter(item => item.status !== "satisfied")) {
+    for (const criterion of unprovedCriteria(report)) {
       const decision = result.decisions.find(item => item.id === `requirement-${criterion.criterionId}` && item.status === "fixed");
       if (!decision) continue;
       (run.acceptanceResolutions ??= []).push({ reportAssignmentId: report.assignmentId, criterionId: criterion.criterionId,

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
-import { runUntilBoundary, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
+import { answer, runUntilBoundary, status, submit, TERMINAL } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
 import { resultFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
 import { reviewAssignment } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
@@ -408,33 +408,29 @@ test("clean post-repair review emits no false stall signal and submit rejects lo
   assert.deepEqual(run.recoveries ?? [], []);
 });
 
-test("post-repair triage keeping findings actionable after a clean review reopens with a stall signal and surfaces stateful retry errors", async t => {
+async function submitAndAdvance(run, role, result) {
+  const assignment = run.pending.assignment;
+  assert.equal(assignment.role, role);
+  await submit(run.directory, assignment.id, { assignmentId: assignment.id, fingerprint: assignment.fingerprint, ...result });
+  return runUntilBoundary(run.directory);
+}
+async function triageAfterPartialRepair(t, initialKeys, reviewedKeys, acceptanceStatus = "satisfied") {
+  const report = keys => ({
+    complete: true,
+    findings: keys.map(key => ({ key, path: "value.txt", severity: "medium", title: key, evidence: `Stage ${key} is incomplete` })),
+    acceptance: [{ criterionId: "stages", status: acceptanceStatus, evidence: "Inspected stage completion", validationIds: ["unit"] }],
+  });
   let run = await fixture(t);
-  for (let i = 0; i < 2; i++) {
-    run = await runUntilBoundary(run.directory);
-    await submit(run.directory, run.pending.id, {
-      assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
-      findings: [{ key: "stage-4", path: "value.txt", severity: "medium", title: "Stage incomplete", evidence: "Stage is below 4" }],
-      acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Checked", validationIds: ["unit"] }],
-    });
-  }
   run = await runUntilBoundary(run.directory);
-  await submit(run.directory, run.pending.id, {
-    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
-    decisions: run.pending.assignment.findings.map(f => ({ id: f.id, status: "actionable", evidence: "Needs stage 4" })),
-  });
-  run = await runUntilBoundary(run.directory);
-  await submit(run.directory, run.pending.id, {
-    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint,
-    edits: [{ path: "value.txt", content: "1", reason: "Partial mitigation", findingIds: run.pending.assignment.findings.map(f => f.id) }],
-  });
-  // Reviewer misses the residual cause and returns a clean report.
-  run = await runUntilBoundary(run.directory);
-  await submit(run.directory, run.pending.id, {
-    assignmentId: run.pending.id, fingerprint: run.pending.assignment.fingerprint, complete: true,
-    findings: [], acceptance: [{ criterionId: "stages", status: "satisfied", evidence: "Missed residual cause", validationIds: ["unit"] }],
-  });
-  run = await runUntilBoundary(run.directory);
+  for (let i = 0; i < 2; i++) run = await submitAndAdvance(run, "review", report(initialKeys));
+  const ids = run.pending.assignment.findings.map(f => f.id);
+  run = await submitAndAdvance(run, "triage", { decisions: ids.map(id => ({ id, status: "actionable", evidence: "Needs stage 4" })) });
+  run = await submitAndAdvance(run, "repair", { edits: [{ path: "value.txt", content: "1", reason: "Partial mitigation", findingIds: ids }] });
+  return submitAndAdvance(run, "review", report(reviewedKeys));
+}
+
+test("post-repair triage keeping findings actionable after a clean review reopens with a stall signal and surfaces stateful retry errors", async t => {
+  let run = await triageAfterPartialRepair(t, ["stage-4"], []);
   assert.equal(run.pending.role, "triage");
   assert.deepEqual(run.pending.assignment.recoveryContext.signals, []);
   // Triage keeps the finding actionable without recovery; controller records the stall signal and reopens triage without an error penalty.
@@ -448,7 +444,7 @@ test("post-repair triage keeping findings actionable after a clean review reopen
   assert.equal(run.pending.assignment.recoveryContext.signals[0].kind, "blocking-findings-not-falling");
   assert.equal(run.assignmentAttempts.some(a => a.error), false);
   assert.equal(status(run).assignments[0].previousError, undefined);
-  // Omitting recovery now fails stateful triage validation and surfaces previousError in status.assignments and assignment.previousAttempt.
+  // Omitting recovery now fails stateful triage validation. Both retry interfaces carry the reason.
   const failedTriageId = run.pending.id;
   await submit(run.directory, failedTriageId, {
     assignmentId: failedTriageId, fingerprint: run.pending.assignment.fingerprint, decisions: actionableDecisions,
@@ -477,4 +473,50 @@ test("post-repair triage keeping findings actionable after a clean review reopen
   run = await drive(run);
   assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
   assert.equal(run.round, 2);
+});
+
+test("answering a reopened triage question consumes the stall signal and allows the next repair", async t => {
+  let run = await triageAfterPartialRepair(t, ["stage-4"], []);
+  const decisions = run.pending.assignment.findings.map(f => ({ id: f.id, status: "actionable", evidence: "Stage 4 is still missing" }));
+  run = await submitAndAdvance(run, "triage", { decisions });
+  const [signal] = run.pending.assignment.recoveryContext.signals;
+  assert.equal(signal.kind, "blocking-findings-not-falling");
+  run = await submitAndAdvance(run, "triage", {
+    question: { text: "Should stage 4 require the legacy input?", evidence: "The contract leaves legacy inputs unspecified", recommended: "Include them" },
+  });
+  assert.equal(run.waitingForAnswer, true);
+  assert.deepEqual(run.recovery.signalIds, [signal.id]);
+  await answer(run.directory, "Include legacy inputs");
+  run = await runUntilBoundary(run.directory);
+  assert.deepEqual(run.pending.assignment.recoveryContext.signals, []);
+  run = await submitAndAdvance(run, "triage", { decisions });
+  assert.equal(run.pending.role, "repair");
+  assert.equal(run.round, 2);
+});
+
+test("triage requires recovery for every actionable finding when a fresh report only partially overlaps", async t => {
+  let run = await triageAfterPartialRepair(t, ["A", "B"], ["A", "C"]);
+  const { findings, recoveryContext } = run.pending.assignment;
+  const ids = Object.fromEntries(findings.map(f => [f.key, f.id]));
+  const reviewSignal = recoveryContext.signals.find(s => s.kind === "blocking-findings-not-falling");
+  assert.deepEqual(reviewSignal.findingIds, [ids.A, ids.C].sort());
+  const decisions = findings.map(f => ({ id: f.id, status: f.key === "C" ? "rejected" : "actionable", evidence: `Checked stage ${f.key}` }));
+  const recovery = { diagnosis: "local-repair", strategy: "complete-missing-stages", findingIds: [ids.A],
+    evidence: "The partial repair did not complete stage A", nextAction: "Complete the missing stages" };
+  run = await submitAndAdvance(run, "triage", { decisions, recovery });
+  assert.equal(run.pending.role, "triage");
+  assert.match(run.pending.assignment.previousAttempt.error, /every still-actionable stall signal/);
+  assert.ok(run.pending.assignment.recoveryContext.signals.some(s => s.kind === "blocking-findings-not-falling"
+    && s.findingIds.includes(ids.A) && s.findingIds.includes(ids.B)));
+  run = await submitAndAdvance(run, "triage", { decisions, recovery: { ...recovery, findingIds: [ids.A, ids.B],
+    evidence: "The partial repair left both stages A and B incomplete" } });
+  assert.equal(run.pending.role, "repair");
+  assert.deepEqual(run.pending.assignment.findings.map(f => f.id).sort(), [ids.A, ids.B].sort());
+});
+
+test("a repeated uncertain acceptance criterion signals a stall on the first post-repair triage assignment", async t => {
+  const run = await triageAfterPartialRepair(t, [], [], "uncertain");
+  assert.equal(run.pending.role, "triage");
+  const signals = run.pending.assignment.recoveryContext.signals;
+  assert.deepEqual(signals.map(s => [s.kind, s.findingIds]), [["blocking-findings-not-falling", ["requirement-stages"]]]);
 });
