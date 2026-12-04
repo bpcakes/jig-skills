@@ -8,6 +8,10 @@ export const RECOVERY_ROUTES = Object.freeze({
   "disputed-finding": "adjudicate", "execution-blocked": "park",
 });
 export const atRoundLimit = run => run.options.maxRounds !== null && run.round >= run.options.maxRounds;
+// A strategy key is lowercase words joined by hyphens once trimmed and
+// lowercased. STRATEGY_PATTERN publishes the same rule for the raw wire value.
+export const STRATEGY_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const STRATEGY_PATTERN = "^\\s*[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\\s*$";
 export function signalRecovery(run, kind, findingIds, evidence) {
   const signal = { kind, round: run.round, pass: run.pass, findingIds: [...new Set(findingIds)].sort(), evidence };
   signal.id = `signal-${hash(signal).slice(0, 16)}`;
@@ -33,7 +37,7 @@ export function recoveryDecision(run, decision, assignment, decisions, inThresho
     !actionableIds.has(id) || decision.findingIds.includes(id)));
   if (!route || findings.some(item => !item)) throw new Error("Recovery must name a supported diagnosis and existing findings.");
   if (["repair", "reimplement"].includes(route)) {
-    if (!decision.strategy || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(decision.strategy)) throw new Error("Local recovery requires a stable strategy key (lowercase words joined by hyphens); change it only for a causally different approach.");
+    if (!decision.strategy || !STRATEGY_KEY.test(decision.strategy)) throw new Error("Local recovery requires a stable strategy key (lowercase words joined by hyphens); change it only for a causally different approach.");
     if (!findings.length || findings.some(f => !decisions.some(d => d.id === f.id && d.status === "actionable") || !inThreshold(f))) throw new Error("Local recovery must address actionable in-threshold findings.");
     const strategies = (run.recoveries ?? []).filter(item => ["repair", "reimplement"].includes(item.route));
     const repeats = strategies.filter(item => item.strategy === decision.strategy

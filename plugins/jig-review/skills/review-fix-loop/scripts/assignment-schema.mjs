@@ -1,9 +1,10 @@
 import { normalizeCommitMessage } from "./commit-messages.mjs";
-import { RECOVERY_ROUTES } from "./recovery-policy.mjs";
+import { RECOVERY_ROUTES, STRATEGY_PATTERN } from "./recovery-policy.mjs";
 
 export const SEVERITY_RANK = Object.freeze({ critical: 0, high: 1, medium: 2, low: 3 });
 
 const text = { type: "string", minLength: 1 };
+const strategyKey = { ...text, pattern: STRATEGY_PATTERN };
 const object = (properties, required = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
 const array = (items, extra = {}) => ({ type: "array", items, ...extra });
 const choice = values => values.length ? { type: "string", enum: values } : false;
@@ -27,7 +28,7 @@ export function resultSchema(assignment) {
     const otherDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => !["repair", "reimplement", "adjudicate"].includes(RECOVERY_ROUTES[k]));
     const recovery = { oneOf: [
       object({ diagnosis: choice(localDiagnoses), evidence: text, nextAction: text,
-        findingIds: array(findingId, { minItems: 1, uniqueItems: true }), strategy: text }),
+        findingIds: array(findingId, { minItems: 1, uniqueItems: true }), strategy: strategyKey }),
       object({ diagnosis: choice(adjudicateDiagnoses), evidence: text, nextAction: text,
         findingIds: array(findingId, { minItems: 1, uniqueItems: true }), strategy: text },
       ["diagnosis", "evidence", "nextAction", "findingIds"]),
@@ -69,7 +70,7 @@ export function resultSchema(assignment) {
 
 // Execute precisely the small schema vocabulary generated above. Fail closed
 // if that vocabulary grows: a new keyword must acquire runtime semantics too.
-const keywords = new Set(["$schema", "type", "const", "enum", "oneOf", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "uniqueItems", "minLength"]);
+const keywords = new Set(["$schema", "type", "const", "enum", "oneOf", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "uniqueItems", "minLength", "pattern"]);
 function matches(schema, value) {
   if (typeof schema === "boolean") return schema;
   for (const key of Object.keys(schema)) if (!keywords.has(key)) throw new Error(`Unsupported result schema keyword: ${key}`);
@@ -77,7 +78,8 @@ function matches(schema, value) {
   if (Object.hasOwn(schema, "const") && value !== schema.const) return false;
   if (schema.enum && !schema.enum.includes(value)) return false;
   if (schema.type === "boolean" && typeof value !== "boolean") return false;
-  if (schema.type === "string" && (typeof value !== "string" || [...value].length < (schema.minLength ?? 0))) return false;
+  if (schema.type === "string" && (typeof value !== "string" || [...value].length < (schema.minLength ?? 0)
+      || schema.pattern !== undefined && !new RegExp(schema.pattern, "u").test(value))) return false;
   if (schema.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     if (schema.required.some(key => !Object.hasOwn(value, key))) return false;
@@ -91,8 +93,20 @@ function matches(schema, value) {
   }
   return true;
 }
+const STRATEGY_HINT = "Malformed triage result: local recovery requires a stable strategy key (lowercase words joined by hyphens).";
+const LOCAL_FINDINGS_HINT = "Malformed triage result: local recovery must address actionable in-threshold findings in decisions; omit recovery when dispositions resolve all findings.";
+// The schema rejects these two local-recovery mistakes. Name the correction
+// instead of the generic mismatch; the result is refused before freezing either way.
+function localRecoveryHint(assignment, result) {
+  const recovery = assignment.role === "triage" ? result?.recovery : null;
+  if (!recovery || typeof recovery !== "object" || !["repair", "reimplement"].includes(RECOVERY_ROUTES[recovery.diagnosis])) return;
+  if (typeof recovery.strategy === "string" && !new RegExp(STRATEGY_PATTERN, "u").test(recovery.strategy)) return STRATEGY_HINT;
+  if (Array.isArray(recovery.findingIds) && !recovery.findingIds.length) return LOCAL_FINDINGS_HINT;
+}
 export function assertResult(assignment, result) {
-  if (!matches(resultSchema(assignment), result)) throw new Error(`Malformed ${assignment.role} result: does not match the assignment result schema.`);
+  if (!matches(resultSchema(assignment), result)) {
+    throw new Error(localRecoveryHint(assignment, result) ?? `Malformed ${assignment.role} result: does not match the assignment result schema.`);
+  }
   if (result.commitMessage !== undefined) normalizeCommitMessage(result.commitMessage);
   for (const [field, key] of [["acceptance", "criterionId"], ["decisions", "id"], ["validationImpact", "assignmentId"], ["verdicts", "findingId"]]) {
     if (result[field] && new Set(result[field].map(item => item[key])).size !== result[field].length) throw new Error(`Malformed ${assignment.role} result: duplicate ${key}.`);
@@ -102,13 +116,9 @@ export function assertResult(assignment, result) {
     const inThreshold = f => Boolean(f?.required) || !assignment.minSeverity || !f?.severity
       || SEVERITY_RANK[f.severity] <= SEVERITY_RANK[assignment.minSeverity];
     const findings = result.recovery.findingIds.map(id => assignment.findings.find(f => f.id === id));
-    if (["repair", "reimplement"].includes(route)) {
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(result.recovery.strategy.trim().toLowerCase())) {
-        throw new Error("Malformed triage result: local recovery requires a stable strategy key (lowercase words joined by hyphens).");
-      }
-      if (!findings.length || findings.some(f => !result.decisions.some(d => d.id === f.id && d.status === "actionable") || !inThreshold(f))) {
-        throw new Error("Malformed triage result: local recovery must address actionable in-threshold findings in decisions; omit recovery when dispositions resolve all findings.");
-      }
+    if (["repair", "reimplement"].includes(route)
+        && findings.some(f => !result.decisions.some(d => d.id === f.id && d.status === "actionable") || !inThreshold(f))) {
+      throw new Error(LOCAL_FINDINGS_HINT);
     }
     if (route === "follow-up" && findings.some(f => f.required || assignment.minSeverity && f.severity && inThreshold(f)
         && !result.decisions.some(d => d.id === f.id && d.status === "rejected" && !f.required))) {

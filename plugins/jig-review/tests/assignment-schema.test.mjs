@@ -178,3 +178,45 @@ test("triage schema and assertResult reject local recovery without actionable in
   assert.throws(() => assertResult(assignment, { ...envelope, decisions: decisions("rejected"),
     recovery: { diagnosis: "disputed-finding", findingIds: ["f-low"], evidence: "Never rejected", nextAction: "Judge" } }), /Malformed triage/);
 });
+
+test("the published triage schema states the strategy key syntax that submit enforces", () => {
+  const assignment = { ...base, role: "triage", findings: [{ id: "f-1", severity: "medium", history: [] }] };
+  const local = resultSchema(assignment).oneOf[0].oneOf[0].properties.recovery.oneOf[0];
+  assert.deepEqual(local.properties.diagnosis.enum, ["productive", "local-repair", "wrong-design"]);
+  assert.ok(local.required.includes("strategy"));
+  // Read the rule from the wire schema a worker receives, independently of the controller's validator.
+  const published = new RegExp(local.properties.strategy.pattern, "u");
+  const submitted = strategy => () => assertResult(assignment, { assignmentId: base.id, fingerprint: base.fingerprint,
+    decisions: [{ id: "f-1", status: "actionable", evidence: "Verified" }],
+    recovery: { diagnosis: "local-repair", strategy, findingIds: ["f-1"], evidence: "Verified cause", nextAction: "Repair boundary" } });
+  // Case and surrounding whitespace are normalized after submission, so the published syntax admits them.
+  for (const strategy of ["bind-cleanup-identities", "v2", "RETRY-3", "  Bind-Cleanup-Identities\n"]) {
+    assert.equal(published.test(strategy), true, JSON.stringify(strategy));
+    assert.doesNotThrow(submitted(strategy), JSON.stringify(strategy));
+  }
+  for (const strategy of ["Invalid_Strategy!", "two words", "-leading", "trailing-", "double--hyphen", " ", "stratégie"]) {
+    assert.equal(published.test(strategy), false, JSON.stringify(strategy));
+    assert.throws(submitted(strategy), /stable strategy key \(lowercase words joined by hyphens\)/, JSON.stringify(strategy));
+  }
+  // Diagnoses that take no repair strategy keep a free-form optional label.
+  const routed = resultSchema(assignment).oneOf[0].oneOf[0].properties.recovery.oneOf.slice(1);
+  assert.ok(routed.every(branch => branch.properties.strategy.pattern === undefined && !branch.required.includes("strategy")));
+});
+
+test("a local recovery that names no finding is told to omit recovery, not given a generic schema error", () => {
+  const assignment = { ...base, role: "triage", minSeverity: "low", findings: [{ id: "f-1", severity: "medium", history: [{ status: "rejected" }] }] };
+  const result = (status, recovery) => ({ assignmentId: base.id, fingerprint: base.fingerprint,
+    decisions: [{ id: "f-1", status, evidence: "Checked current source and receipts" }], recovery });
+  for (const diagnosis of ["productive", "local-repair", "wrong-design"]) for (const status of ["fixed", "rejected", "actionable"]) {
+    assert.throws(() => assertResult(assignment, result(status, { diagnosis, strategy: "bind-cleanup-identities", findingIds: [],
+      evidence: "Nothing left to name", nextAction: "Finish" })),
+    /local recovery must address actionable in-threshold findings in decisions; omit recovery when dispositions resolve all findings/);
+  }
+  // A malformed strategy is named first; other shapes keep the generic diagnostic and never crash the hint.
+  assert.throws(() => assertResult(assignment, result("fixed", { diagnosis: "local-repair", strategy: "Not A Key", findingIds: [],
+    evidence: "Nothing left to name", nextAction: "Finish" })), /stable strategy key/);
+  for (const recovery of [null, "local-repair", [], { diagnosis: "local-repair" }, { diagnosis: "local-repair", findingIds: "f-1", strategy: 7 },
+    { diagnosis: "disputed-finding", findingIds: [], evidence: "Empty", nextAction: "Judge" }, { diagnosis: "constructor", findingIds: [] }]) {
+    assert.throws(() => assertResult(assignment, result("fixed", recovery)), /does not match the assignment result schema/, JSON.stringify(recovery));
+  }
+});

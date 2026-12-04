@@ -604,13 +604,23 @@ function nextPass(run) {
 const inThreshold = (run, finding) => finding.required || severity[finding.severity] <= severity[run.options.minSeverity];
 const blockers = run => Object.values(run.ledger).some(f => inThreshold(run, f) && ["blocked", "unresolved", "needs-validation", "awaiting-validation"].includes(f.status));
 function eligible(run) { return Object.values(run.ledger).filter(f => f.status === "actionable" && inThreshold(run, f)); }
-const roundAttempted = (run, previous = run.progress?.at(-1)) => Boolean(previous && run.round > previous.round
-  && (run.mutations.some(m => m.round > previous.round)
-    || run.validation.some(v => v.purpose === "validation" && v.round > previous.round)));
+const sequenceOf = id => Number.parseInt(id, 10);
+// A repair is compared with the dispositions that authorized it: the last
+// accepted triage before the round's first repair assignment. Every later
+// review, triage and adjudication of that repair keeps this baseline, so an
+// intervening triage of the same repair cannot reset the comparison.
+function repairBaseline(run) {
+  const repair = (run.assignmentAttempts ?? []).find(a => a.role === "repair" && a.round === run.round);
+  if (!repair) return;
+  const issued = sequenceOf(repair.id);
+  const attempted = run.mutations.some(m => m.round === run.round)
+    || run.validation.some(v => v.purpose === "validation" && v.round === run.round && sequenceOf(v.assignmentId) > issued);
+  return attempted ? (run.progress ?? []).findLast(p => sequenceOf(p.assignmentId) < issued) : undefined;
+}
 const unprovedCriteria = report => report.acceptance.filter(criterion => criterion.status !== "satisfied");
 function detectStall(run) {
-  const previous = run.progress?.at(-1);
-  if (!roundAttempted(run, previous)) return;
+  const previous = repairBaseline(run);
+  if (!previous) return;
   const open = Object.values(run.ledger).filter(f => inThreshold(run, f) && !["fixed", "rejected"].includes(f.status));
   const currentReports = !run.candidate && validationsPass(run)
     ? run.reports.filter(r => r.pass === run.pass && reportApplies(run, r) && r.contentHash === run.expected.contentHash && r.complete)
@@ -627,10 +637,10 @@ function detectStall(run) {
   }
 }
 function triagedStallSignals(run, remaining) {
-  const previous = run.progress?.at(-1);
+  const baseline = repairBaseline(run), previous = baseline ?? run.progress?.at(-1);
   const countNotFalling = remaining.length >= (previous?.findingIds.length ?? 0);
   const actionableIds = remaining.filter(d => d.status === "actionable").map(d => d.id);
-  if (countNotFalling && roundAttempted(run, previous) && actionableIds.length) {
+  if (countNotFalling && baseline && actionableIds.length) {
     // A question can already have covered a signal from this pass. Keep its
     // finding coverage when deciding whether triage identified a new stall.
     const signaledIds = new Set((run.recoverySignals ?? []).filter(s => s.kind === "blocking-findings-not-falling"
@@ -868,7 +878,7 @@ function triageResult(run, result) {
       throw new Error("Reopening adjudication requires distinct new material claim evidence.");
     }
     finding.status = "unresolved";
-    finding.history.push({ event: "adjudication-reopened", evidence: result.reopen.evidence, assignment: run.pending.id });
+    finding.history.push({ pass: run.pass, round: run.round, event: "adjudication-reopened", evidence: result.reopen.evidence, assignment: run.pending.id });
     signalRecovery(run, "rejection-disputed", [finding.id], result.reopen.evidence);
     run.triageReopened = true; return;
   }
@@ -908,19 +918,26 @@ function triageResult(run, result) {
   if (Object.values(run.ledger).some(f => !ids.has(f.id))) throw new Error("Triage must address every persisted finding; omission is not resolution.");
   const remaining = result.decisions.filter(d => inThreshold(run, run.ledger[d.id]) && !["fixed", "rejected"].includes(d.status));
   const stallSignals = triagedStallSignals(run, remaining);
+  // A worker owes a diagnosis for each signal its assignment showed. A signal
+  // first raised by these dispositions reopens triage instead of costing an attempt.
+  const assignedSignals = run.pending.assignment.recoveryContext.signals;
+  const unseen = signal => !assignedSignals.some(assigned => assigned.id === signal.id);
   if (stallSignals.length && !result.recovery && !atRoundLimit(run)) {
-    const assignedSignals = run.pending.assignment.recoveryContext.signals;
-    if (stallSignals.some(s => !assignedSignals.some(assigned => assigned.id === s.id))) {
-      run.triageReopened = true; return;
-    }
+    if (stallSignals.some(unseen)) { run.triageReopened = true; return; }
     throw new Error("Stalled repair requires an evidence-backed recovery diagnosis before another attempt.");
   }
   if (result.recovery?.diagnosis === "productive" && (run.candidate || !triagedValidationPasses)) {
     throw new Error("Productive continuation requires successful validation of the current published source.");
   }
   const recovery = result.recovery && recoveryDecision(run, result.recovery, run.pending.assignment, result.decisions, f => inThreshold(run, f));
-  if (recovery && ["repair", "reimplement", "follow-up"].includes(recovery.route)
-      && stallSignals.some(s => !recovery.signalIds.includes(s.id))) throw new Error("Recovery must address every still-actionable stall signal before another repair.");
+  // Coverage gates the next repair. At the round limit none can start, unless a
+  // reserved round is still unstarted, so an uncovered signal is no error there.
+  const repairCanFollow = !atRoundLimit(run) || reservedRepairRound(run);
+  if (recovery && ["repair", "reimplement", "follow-up"].includes(recovery.route) && repairCanFollow) {
+    const uncovered = stallSignals.filter(s => !recovery.signalIds.includes(s.id));
+    if (uncovered.some(unseen)) { run.triageReopened = true; return; }
+    if (uncovered.length) throw new Error("Recovery must address every still-actionable stall signal before another repair.");
+  }
   for (const decision of result.decisions) {
     const finding = run.ledger[decision.id];
     finding.status = decision.status; finding.evidence = decision.evidence;
