@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
+import { tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { CODEX_CLI_EFFORTS } from "./review-options.mjs";
 import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
@@ -128,11 +129,6 @@ function writeShim(directory) {
   const privateHome = path.join(directory, PRIVATE_HOME_DIR);
   mkdirSync(privateHome, { mode: 0o700 });
   return { shim, privateHome };
-}
-
-function tailBuffer(previous, chunk, limit) {
-  const combined = previous.length ? Buffer.concat([previous, chunk]) : Buffer.from(chunk);
-  return combined.length <= limit ? combined : combined.subarray(combined.length - limit);
 }
 
 // With --json, stdout carries Codex's JSONL event stream. A partial first line

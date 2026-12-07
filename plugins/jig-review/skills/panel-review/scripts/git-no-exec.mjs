@@ -10,11 +10,13 @@ export const filterConfigArgs = ["config", "--null", "--name-only", "--get-regex
 
 export function nonExecutingGitArgs(args, options) {
   let names = "";
-  try {
-    names = execFileSync("git", gitSafetyArgs(filterConfigArgs),
-      { ...options, input: undefined, encoding: "utf8", maxBuffer: 1024 * 1024,
-        timeout: Math.min(options?.timeout ?? 30000, 30000) }).toString();
-  } catch (error) { if (error.status !== 1) throw error; }
+  if (enforcedGit()) {
+    try {
+      names = execFileSync("git", gitSafetyArgs(filterConfigArgs),
+        { ...options, input: undefined, encoding: "utf8", maxBuffer: 1024 * 1024,
+          timeout: Math.min(options?.timeout ?? 30000, 30000) }).toString();
+    } catch (error) { if (error.status !== 1) throw error; }
+  }
   return gitSafetyArgs(args, names);
 }
 
