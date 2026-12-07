@@ -2,11 +2,10 @@
 
 import { readBrief } from "./review-brief.mjs";
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
-import { normalizeExcludePaths } from "./review-exclusions.mjs";
+import { ReviewEvidence } from "./review-evidence.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
@@ -31,13 +30,13 @@ import {
 import {
   assertSupportedAdapterPlatform,
   assertScopeMatchesFingerprint,
-  installAdapterCancellation,
+  parseScopedArgs,
   providerTimeout,
   remainingAdapterTime,
+  runAdapterCli,
   verifyScopeFingerprint,
 } from "./adapter-runtime.mjs";
 
-const DEFAULT_TIMEOUT_MS = 28 * 60 * 1000;
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const LAST_MESSAGE_FILE = "codex-last-message.txt";
 // Environment credentials that Codex would use instead of the selected home's,
@@ -185,88 +184,11 @@ function classifyFailure(error, transcript, started = null) {
 }
 
 function parseArgs(argv) {
-  const options = {
-    cwd: process.cwd(),
-    scope: null,
-    base: null,
-    includeWorkingTree: false,
-    model: null,
-    effort: null,
-    launcher: "none",
-    expectedFingerprint: null,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
-    excludePaths: [],
-  };
-  const supported = new Set([
-    "--cwd",
-    "--scope",
-    "--base",
-    "--include-working-tree",
-    "--model",
-    "--effort",
-    "--launcher",
-    "--task-brief",
-    "--task-brief-hash",
-    "--expected-fingerprint",
-    "--timeout-ms",
-    "--exclude-path",
-  ]);
-  const seen = new Set();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (!supported.has(argument)) throw new Error(`Unsupported argument: ${argument}`);
-    if (seen.has(argument) && argument !== "--exclude-path") {
-      throw new Error(`Duplicate argument: ${argument}`);
-    }
-    seen.add(argument);
-    if (argument === "--include-working-tree") {
-      options.includeWorkingTree = true;
-      continue;
-    }
-    const value = argv[index + 1];
-    if (value == null || value === "") throw new Error(`Missing value for ${argument}`);
-    index += 1;
-    if (argument === "--task-brief") {
-      options.taskBrief = value;
-    } else if (argument === "--task-brief-hash") {
-      options.taskBriefHash = value;
-    } else if (argument === "--exclude-path") {
-      options.excludePaths.push(value);
-    } else if (argument === "--timeout-ms") {
-      options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) {
-        throw new Error("--timeout-ms must be a positive integer.");
-      }
-    } else if (argument === "--expected-fingerprint") {
-      options.expectedFingerprint = value;
-    } else {
-      options[argument.slice(2)] = value;
-    }
-  }
-
-  if (!options.scope) throw new Error("Missing required --scope.");
-  if (!new Set(["working-tree", "branch"]).has(options.scope)) {
-    throw new Error("--scope must be working-tree or branch.");
-  }
-  if (options.scope === "branch" && !options.base) {
-    throw new Error("Branch scope requires --base.");
-  }
-  if (options.scope === "working-tree" && options.base) {
-    throw new Error("Working-tree scope does not accept --base.");
-  }
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
-  if (!options.expectedFingerprint) {
-    throw new Error("Missing required --expected-fingerprint.");
-  }
-  if (!/^[0-9a-f]{64}$/i.test(options.expectedFingerprint)) {
-    throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
-  }
-  options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
-  options.excludePaths = normalizeExcludePaths(options.excludePaths);
-  return { ...options, ...resolveCodexCliOptions(options) };
+  return parseScopedArgs(argv, {
+    defaults: { model: null, effort: null, launcher: "none" },
+    extraFlags: { "--model": "model", "--effort": "effort", "--launcher": "launcher" },
+    finalize: (options) => ({ ...options, ...resolveCodexCliOptions(options) }),
+  });
 }
 
 // A read-only, ephemeral Codex session that uses the selected home's model
@@ -402,39 +324,7 @@ async function runCodexReview(options, dependencies = {}) {
   }
 }
 
-async function main() {
-  sweepStaleEvidence();
-  const cancellation = installAdapterCancellation();
-  try {
-    const report = await runCodexReview(
-      parseArgs(process.argv.slice(2)),
-      { signal: cancellation.signal },
-    );
-    process.stdout.write(`${report}\n`);
-  } catch (error) {
-    if (cancellation.parentSignal && !error.parentSignal) {
-      error.parentSignal = cancellation.parentSignal;
-    }
-    throw error;
-  } finally {
-    cancellation.dispose();
-  }
-}
-
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
-  main().catch((error) => {
-    if (error.parentSignal) {
-      process.kill(process.pid, error.parentSignal);
-      return;
-    }
-    const prefix = error.timedOut ? "codex-review timed out" : "codex-review failed";
-    process.stderr.write(`${prefix}: ${error.message}\n`);
-    process.exitCode = error.timedOut ? 124 : 1;
-  });
-}
+runAdapterCli(import.meta.url, "codex-review", parseArgs, runCodexReview);
 
 export {
   API_KEY_VARIABLES,

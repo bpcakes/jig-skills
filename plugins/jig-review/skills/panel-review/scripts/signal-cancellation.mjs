@@ -1,3 +1,6 @@
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
 // Signal handling shared by the command-line entry points. Each of them runs
 // child process groups that outlive this process unless it stops them, so a
 // signal becomes an abort the running work observes, and the entry point
@@ -52,4 +55,27 @@ function installSignalCancellation({ subject = "process", settleMs = SIGNAL_SETT
   };
 }
 
-export { CANCELLATION_SIGNALS, installSignalCancellation };
+function runCliMain(metaUrl, { subject, formatError, before, run }) {
+  if (!process.argv[1] || realpathSync(process.argv[1]) !== fileURLToPath(metaUrl)) return;
+  before?.();
+  const cancellation = installSignalCancellation({ subject });
+  Promise.resolve()
+    .then(() => run(cancellation.signal))
+    .then((output) => {
+      if (output !== undefined) process.stdout.write(`${output}\n`);
+    })
+    .catch((error) => {
+      if (cancellation.parentSignal && !error.parentSignal) error.parentSignal = cancellation.parentSignal;
+      if (error.parentSignal) return error.parentSignal;
+      process.stderr.write(`${formatError(error)}\n`);
+      process.exitCode = error.timedOut ? 124 : 1;
+      return null;
+    })
+    .then((signal) => {
+      cancellation.dispose();
+      const finalSignal = signal ?? cancellation.parentSignal;
+      if (finalSignal) process.kill(process.pid, finalSignal);
+    });
+}
+
+export { CANCELLATION_SIGNALS, installSignalCancellation, runCliMain };
