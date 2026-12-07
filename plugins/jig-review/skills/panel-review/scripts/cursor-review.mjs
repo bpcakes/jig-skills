@@ -12,10 +12,11 @@ import {
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { assertIndependentWorkspace, prepareCursorSession, resolveCursorPolicy } from "./cursor-session.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 
 import { restrictedCursorCommand } from "./cursor-sandbox.mjs";
 import { stageValidationLogs } from "./cursor-validation-logs.mjs";
@@ -161,6 +162,10 @@ class CursorTranscript {
   lastAssistantText = null;
   permissionMode = null;
 
+  constructor(onResult) {
+    this.onResult = onResult;
+  }
+
   write(chunk) {
     let start = 0;
     while (start < chunk.length) {
@@ -212,6 +217,7 @@ class CursorTranscript {
         success: event.subtype === "success" && event.is_error !== true,
         report: this.lastAssistantText && report.endsWith(this.lastAssistantText) ? this.lastAssistantText : report,
       };
+      this.onResult?.(this.terminal.report);
     }
   }
 
@@ -260,7 +266,8 @@ async function runCursorReview(options, dependencies = {}) {
   assertIndependentWorkspace(os.tmpdir(), scope.repoRoot);
   const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true, isolatedWorkspace: true, omitEnvFiles: options.fileAccess !== "host" });
   const promptDirectory = evidence.directory;
-  const promptPath = path.join(promptDirectory, "review-prompt.md");
+  const promptPath = evidence.sourcePath("review-prompt.md");
+  let record = null;
 
   try {
     assertIndependentWorkspace(promptDirectory, options.sourceRepository ?? scope.repoRoot);
@@ -276,13 +283,14 @@ async function runCursorReview(options, dependencies = {}) {
     const logs = stageValidationLogs(options.readPaths, promptDirectory);
     const suffix = dependencies.promptForLogs ? dependencies.promptForLogs(logs) : dependencies.promptSuffix;
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
+    signal?.throwIfAborted();
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
     const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin, options.sourceRepository);
     if (!cursor) throw new Error("ENOENT: Cursor executable unavailable.");
     const session = await prepareCursorSession(evidence.root, policy, cursor, { deadlineAt, signal });
     const restricted = options.fileAccess !== "host";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
-    const transcript = new CursorTranscript();
+    const transcript = new CursorTranscript(report => record?.write(report));
     const metaFile = dependencies.metaFile ?? metaDestination(options.metaFile, scope.repoRoot);
     const metaFd = openSync(metaFile, "wx", 0o600);
     const metadata = { provider: "Cursor", requestedModel: options.model ?? resolveCursorOptions(options, "--").model,
@@ -294,6 +302,7 @@ async function runCursorReview(options, dependencies = {}) {
       const launch = restricted
         ? restrictedCursorCommand(cursor, args, { root: evidence.root, repository: scope.repoRoot, sourceRepository: options.sourceRepository, callerHome: process.env.HOME })
         : { command: cursor.executable, args };
+      record = openTranscript(options.transcriptPath, { provider: "cursor", kind: "final-output" });
       await runCommand(
         launch.command, launch.args,
         {
@@ -307,7 +316,8 @@ async function runCursorReview(options, dependencies = {}) {
       );
       let assessment;
       try {
-        assessment = evidence.assessReport(transcript.finish().report, context);
+        const { report } = transcript.finish();
+        assessment = evidence.assessReport(report, context);
         metadata.coverage = assessment.coverage;
       } finally {
         await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
@@ -333,11 +343,13 @@ async function runCursorReview(options, dependencies = {}) {
       }
     }
   } finally {
+    record?.close();
     evidence.cleanup();
   }
 }
 
 async function main() {
+  sweepStaleEvidence();
   const cancellation = installAdapterCancellation();
   try {
     const report = await runCursorReview(

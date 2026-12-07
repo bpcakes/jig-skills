@@ -12,10 +12,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, findExecutable } from "./provider-launch.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 
 import { resolveAntigravityOptions } from "./review-options.mjs";
 import {
@@ -401,6 +402,7 @@ async function runAntigravityReview(options, dependencies = {}) {
     ? await gitText(scope.repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { deadlineAt, signal })
     : null;
   const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
+  let transcript = null;
 
   try {
     // The temporary directory is often reached through a symbolic link, as on
@@ -409,7 +411,11 @@ async function runAntigravityReview(options, dependencies = {}) {
     const workspace = realpathSync(evidence.directory);
     assertOutsideRepository(workspace, scope.repoRoot);
     await assertOutsideWorkTrees(workspace, { deadlineAt, signal });
-    const promptPath = path.join(workspace, "review-prompt.md");
+    // The prompt and the file listing hold repository source, so they go with
+    // the pages at the first cancellation signal. Antigravity is given their
+    // paths under the resolved directory.
+    const sourceFile = (name) => path.join(workspace, path.basename(evidence.sourcePath(name)));
+    const promptPath = sourceFile("review-prompt.md");
     const readPaths = grantedReadPaths(options.readPaths, scope.repoRoot);
     const settings = buildAntigravitySettings(options, scope, {
       evidenceDirectory: workspace,
@@ -426,13 +432,16 @@ async function runAntigravityReview(options, dependencies = {}) {
     } : collected;
     if (dependencies.parseReport) requireCompleteCapture(context);
     let listing = null;
+    // A cancelled run has already discarded its directory.
+    signal?.throwIfAborted();
     if (sandbox) {
       // The sandbox keeps $TMPDIR and $XDG_CACHE_HOME writable; both point at
       // a scratch directory inside the private one, which stays read-only.
       mkdirSync(path.join(workspace, SCRATCH_NAME), { mode: 0o700 });
     } else {
       const files = await repositoryFileListing(scope, { deadlineAt, signal });
-      listing = { path: path.join(workspace, FILE_LISTING_NAME), truncated: files.truncated };
+      signal?.throwIfAborted();
+      listing = { path: sourceFile(FILE_LISTING_NAME), truncated: files.truncated };
       writeFileSync(listing.path, files.text, { encoding: "utf8", flag: "wx", mode: 0o600 });
     }
     const prompt = buildReviewPrompt(scope, context, {
@@ -447,6 +456,9 @@ async function runAntigravityReview(options, dependencies = {}) {
     );
     if (!antigravityBin) throw new Error("ENOENT: Antigravity executable unavailable.");
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
+    // The JSON result names the outcome and any denied action, not each step;
+    // Antigravity keeps the steps in its own local conversation history.
+    transcript = openTranscript(options.transcriptPath, { provider: "antigravity", kind: "final-output" });
     const result = await runCommand(
       antigravityBin,
       buildAntigravityArgs(options, promptPath, settings),
@@ -461,6 +473,7 @@ async function runAntigravityReview(options, dependencies = {}) {
         providerExecution: true,
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_ANTIGRAVITY_OUTPUT_BYTES,
+        onStdout: (chunk) => transcript?.write(chunk),
         signal,
       },
     ).catch((error) => {
@@ -482,6 +495,7 @@ async function runAntigravityReview(options, dependencies = {}) {
     const report = parseAntigravityResult(result.stdout);
     return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
+    transcript?.close();
     removeEvidence(evidence);
   }
 }
@@ -513,6 +527,7 @@ function removeEvidence(evidence) {
 }
 
 async function main() {
+  sweepStaleEvidence();
   const cancellation = installAdapterCancellation();
   try {
     const report = await runAntigravityReview(

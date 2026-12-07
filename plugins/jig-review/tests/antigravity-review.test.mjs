@@ -649,7 +649,7 @@ test("Antigravity process is terminated at the adapter deadline and its prompt i
   assert.equal(existsSync(readFileSync(capturePath, "utf8")), false);
 });
 
-test("Antigravity prompt is removed when the adapter receives SIGTERM", async (t) => {
+test("Antigravity prompt and file listing are removed at SIGTERM, before the provider is stopped", async (t) => {
   const repo = makeRepository();
   const temporaryDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-antigravity-signal-"));
   t.after(() => {
@@ -657,17 +657,28 @@ test("Antigravity prompt is removed when the adapter receives SIGTERM", async (t
     rmSync(temporaryDirectory, { recursive: true, force: true });
   });
   const capturePath = path.join(temporaryDirectory, "prompt-directory.txt");
+  const stoppedPath = path.join(temporaryDirectory, "provider-stopped.json");
+  // The adapter sweeps old evidence from its temporary directory when it
+  // starts; a test must not do that to the developer's.
+  const adapterTemporary = path.join(temporaryDirectory, "tmp");
+  mkdirSync(adapterTemporary);
   const fake = path.join(temporaryDirectory, "signal-agy.mjs");
   writeFileSync(fake, [
     "#!/usr/bin/env node",
     'import { spawn } from "node:child_process";',
-    'import { writeFileSync } from "node:fs";',
+    'import { existsSync, writeFileSync } from "node:fs";',
+    // Told to stop, the provider records which source files it could still see.
+    "process.on('SIGTERM', () => {",
+    `  writeFileSync(${JSON.stringify(stoppedPath)}, JSON.stringify(['review-prompt.md', 'repository-files.txt'].filter((name) => existsSync(name))));`,
+    "  process.exit(0);",
+    "});",
     "const descendant = spawn(process.execPath, [",
     "  '-e',",
     "  \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\",",
     "], { stdio: 'inherit' });",
     `writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({`,
     "  promptDirectory: process.cwd(),",
+    "  sourceFiles: ['review-prompt.md', 'repository-files.txt'].filter((name) => existsSync(name)),",
     "  providerPid: process.pid,",
     "  descendantPid: descendant.pid,",
     "}));",
@@ -681,10 +692,13 @@ test("Antigravity prompt is removed when the adapter receives SIGTERM", async (t
     "--cwd", repo,
     "--scope", "working-tree",
     "--expected-fingerprint", await workingTreeFingerprint(repo),
-    "--timeout-ms", "5000",
+    // Well past the wait below, so the adapter's own deadline never stops the
+    // provider before the test has signalled it.
+    "--timeout-ms", "60000",
   ], {
     env: {
       ...process.env,
+      TMPDIR: adapterTemporary,
       JIG_ANTIGRAVITY_BIN: fake,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -693,8 +707,10 @@ test("Antigravity prompt is removed when the adapter receives SIGTERM", async (t
     if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
   });
 
-  // The file exists before its content does, so wait for the content.
-  const deadlineAt = Date.now() + 3_000;
+  // The file exists before its content does, so wait for the content. The loop
+  // ends as soon as it is there; the budget only bounds a run that would never
+  // get there, with room for a loaded host.
+  const deadlineAt = Date.now() + 20_000;
   let captured = "";
   while (!captured) {
     if (Date.now() >= deadlineAt) throw new Error("fake Antigravity did not start");
@@ -703,11 +719,17 @@ test("Antigravity prompt is removed when the adapter receives SIGTERM", async (t
   }
   const capture = JSON.parse(captured);
   assert.equal(existsSync(capture.promptDirectory), true);
+  assert.equal(path.dirname(capture.promptDirectory), realpathSync(adapterTemporary));
+  assert.deepEqual(capture.sourceFiles, ["review-prompt.md", "repository-files.txt"]);
 
   const exitPromise = once(child, "exit");
   child.kill("SIGTERM");
-  await exitPromise;
+  const [, signal] = await exitPromise;
 
+  assert.equal(signal, "SIGTERM", "the adapter ends by the signal it was sent");
+  // A supervisor may kill the adapter while it waits for the provider, so the
+  // source has to be gone before that wait begins.
+  assert.deepEqual(JSON.parse(readFileSync(stoppedPath, "utf8")), []);
   assert.equal(existsSync(capture.promptDirectory), false);
   await waitForProcessGone(capture.providerPid);
   await waitForProcessGone(capture.descendantPid);

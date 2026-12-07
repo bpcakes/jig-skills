@@ -3,6 +3,8 @@ import { validateEvidenceOutputs } from "./evidence-outputs.mjs";
 import { normalizeCommitMessage } from "./commit-messages.mjs";
 import path from "node:path";
 import { safePath, git, repositoryRoot, readRegularFile, unsupported } from "./repository.mjs";
+import { dictionary, hash } from "./run-store.mjs";
+import { commandSucceeded } from "./job-runtime.mjs";
 
 export function nonempty(value) { return typeof value === "string" && value.trim().length > 0; }
 export function command(value) {
@@ -31,6 +33,10 @@ export function validateContract(contract) {
         if (item.cwd && item.cwd !== ".") safePath(item.cwd);
         if (item.optional !== undefined && typeof item.optional !== "boolean") throw new Error("optional must be boolean.");
         if (item.timeoutMs !== undefined) timeout(item.timeoutMs);
+        if (item.inputs !== undefined) {
+          if (name === "prerequisites") throw new Error("Prerequisites cannot declare inputs; they are not reused.");
+          assertInputs(item.inputs);
+        }
       }
     }
   }
@@ -42,6 +48,67 @@ export function validateContract(contract) {
   if (contract.prerequisites?.some(check => validationIds.has(check.id))) throw new Error("Prerequisite IDs must differ from validation IDs.");
   for (const check of [...normalized.requiredValidation, ...(normalized.prerequisites ?? [])]) if (check.cwd === ".") delete check.cwd;
   return normalized;
+}
+
+// Declared inputs are a nonempty list of unique repository-relative paths, or
+// ["."]. Admission rejects anything else; a contract frozen by a release that
+// did not know the field may still carry it, so the digest applies the same rule.
+function assertInputs(inputs) {
+  if (!Array.isArray(inputs) || !inputs.length || new Set(inputs).size !== inputs.length) throw new Error("inputs must be a nonempty array of unique repository-relative paths, or [\".\"].");
+  for (const input of inputs) if (input !== ".") safePath(input);
+}
+function admissibleInputs(inputs) {
+  try { assertInputs(inputs); return true; } catch { return false; }
+}
+
+// A check that declares inputs asserts that its outcome is a function of those
+// paths' contents alone: each names a file or a directory with its descendants,
+// and "." names every source file. This digest identifies exactly that content,
+// so a passing result can serve any later state that leaves it unchanged. Git
+// history, the index, ignored files, and undeclared paths are outside it.
+// An input that selects no file identifies nothing: a pattern, a misspelt or
+// ignored path, or one relative to the check's cwd would otherwise give every
+// source state the same digest. Such a check has no digest and always executes,
+// as does one whose declaration admission would refuse: an empty list selects
+// nothing yet would otherwise match every state.
+export function checkInputsHash(check, files) {
+  if (check?.inputs === undefined || !admissibleInputs(check.inputs)) return null;
+  const selected = dictionary(), matched = new Set();
+  for (const name of Object.keys(files).sort()) {
+    if (files[name] === null) continue;
+    const inputs = check.inputs.filter(input => input === "." || name === input || name.startsWith(`${input}/`));
+    if (!inputs.length) continue;
+    selected[name] = files[name];
+    for (const input of inputs) matched.add(input);
+  }
+  return matched.size === check.inputs.length ? hash(selected) : null;
+}
+
+// The earlier result that can stand for a check on these files: its latest
+// execution among records, when that one passed on the same declared-input
+// content. Any later execution withdraws an earlier pass, including a failure
+// recorded without a digest while the source was drifting.
+export function unchangedInputsResult(records, check, files) {
+  const inputsHash = checkInputsHash(check, files);
+  if (!inputsHash) return null;
+  const latest = records.findLast(record => record.purpose === "validation" && record.checkId === check.id);
+  return latest?.inputsHash === inputsHash && latest.execution === "completed" && commandSucceeded(latest) ? latest : null;
+}
+
+// The record that proves a check for this source state, if any: the latest one
+// executed on exactly that state, or one an accepted reuse binding attaches to
+// it. A declared-inputs binding stands only while the check's latest execution
+// is still the one it bound, as when it was made: any later execution of the
+// check, including a failure recorded while the source was changing, withdraws
+// it, and returning to the bound state does not restore it. A binding accepted
+// by triage is its own assessment and keeps standing. records must already be
+// limited to those after the latest upstream landing.
+export function applicableValidation(records, checkId, { fingerprint, candidateHash, reuse = [] }) {
+  const latest = records.findLast(record => record.purpose === "validation" && record.checkId === checkId);
+  return records.findLast(record => record.checkId === checkId &&
+    (record.fingerprint === fingerprint && record.candidateHash === candidateHash ||
+      reuse.some(binding => binding.assignmentId === record.assignmentId && binding.fingerprint === fingerprint && binding.candidateHash === candidateHash
+        && (binding.basis !== "declared-inputs" || latest?.assignmentId === record.assignmentId))));
 }
 
 // Discovery is evidence for the planner, never authority to execute arbitrary

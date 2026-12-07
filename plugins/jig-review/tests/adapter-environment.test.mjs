@@ -23,6 +23,9 @@ for (const provider of ["claude", "cursor", "antigravity"]) for (const redirect 
     const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-adapter-env-")));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     const requested = repository(directory, "REQUESTED"), other = repository(directory, "UNRELATED_SECRET");
+    // An adapter removes old evidence from its temporary directory when it
+    // starts; a test must not do that to the developer's.
+    const temporary = path.join(directory, "tmp"); mkdirSync(temporary);
     const excludePaths = redirect === "pathspecs" ? ["excluded.txt"] : [];
     if (excludePaths.length) { writeFileSync(path.join(requested, "excluded.txt"), "EXCLUDED_SYNTHETIC_CONTENT\n"); git(requested, "add", "excluded.txt"); }
     const fingerprint = await captureFingerprint({ cwd: requested, scope: "working-tree", excludePaths });
@@ -52,7 +55,7 @@ sendReport(${JSON.stringify(provider)}, withCoverage(observation, evidence.revie
     chmodSync(fake, 0o755);
     const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
     const result = spawnSync(process.execPath, [cli, "--cwd", requested, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "15000", ...excludePaths.flatMap(p => ["--exclude-path", p])], {
-      env: { ...process.env, TMPDIR: directory, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
+      env: { ...process.env, TMPDIR: temporary, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
         ...(redirect === "pathspecs" ? { GIT_LITERAL_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" } : { GIT_INDEX_FILE: redirect === "index" ? alternate : path.join(other, ".git/index") }),
         ...(redirect === "repository" ? { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other } : {}),
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.filemode", GIT_CONFIG_VALUE_0: "false" },
@@ -94,6 +97,7 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} re
   const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-partial-adapter-")));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = repository(directory, "requested");
+  const temporary = path.join(directory, "tmp"); mkdirSync(temporary);
   writeFileSync(path.join(root, ".gitmodules"), '[submodule "module"]\n\tpath = module\n\turl = https://example.invalid/module.git\n');
   git(root, "add", ".gitmodules");
   git(root, "update-index", "--add", "--cacheinfo", `160000,${git(root, "rev-parse", "HEAD")},module`);
@@ -105,7 +109,7 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} re
   writeFileSync(fake, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)},'unexpected');\n`); chmodSync(fake, 0o755);
   const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
   const result = spawnSync(process.execPath, [cli, "--cwd", root, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint], {
-    env: { ...process.env, [`JIG_${provider.toUpperCase()}_BIN`]: fake }, encoding: "utf8", timeout: 15000,
+    env: { ...process.env, TMPDIR: temporary, [`JIG_${provider.toUpperCase()}_BIN`]: fake }, encoding: "utf8", timeout: 15000,
   });
   assert.equal(result.status, 1, result.stderr); assert.match(result.stderr, /CAPTURE_INCOMPLETE/);
   assert.match(result.stderr, /module/); assert.doesNotMatch(result.stderr, /scope.*changed|does not match/);

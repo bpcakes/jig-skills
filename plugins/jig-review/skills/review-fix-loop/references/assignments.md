@@ -6,10 +6,10 @@ Read the `assignment` object in the returned request file. For native reviews, w
 
 Native assignments already include the shared [tool-output guidance](../../panel-review/references/native-tool-output.md) in their frozen instructions; pass those instructions through without appending a second copy. It applies to native review, triage, and repair diagnostics. Full diagnostic logs remain available outside the checkout; compact tool output does not replace required controller validation.
 
-Save the result outside the checkout and submit it:
+Save the result in a private directory outside the checkout, shown here as `<artifacts>`, and submit it:
 
 ```sh
-node <skill>/scripts/review-fix-loop.mjs submit --run <run> --assignment <id> --result /tmp/result.json
+node <skill>/scripts/review-fix-loop.mjs submit --run <run> --assignment <id> --result <artifacts>/result.json
 ```
 
 Each result includes `assignmentId` and `fingerprint` copied from the assignment. Submit one immutable JSON result for each pending assignment ID, in any completion order. Malformed native results are rejected before freezing or consuming an attempt; correct the result and resubmit the same ID. Do not regenerate an already accepted result. Do not manually rerun a claimed job; uncertain execution stops without replay. For startup, transport, or cleanup failures, read [recovery.md](recovery.md).
@@ -46,7 +46,13 @@ Triage includes `recoveryContext` (pending signals, prior diagnoses, progress, m
 {"diagnosis":"wrong-design","evidence":"The same race returned after two caller guards; the owner probe reproduces it.","nextAction":"Serialize publication at the owning boundary; preserve the consumer contract and prior rejection constraints.","findingIds":["<finding-id>"],"strategy":"serialize-publication-at-owner"}
 ```
 
-The controller derives the route from the diagnosis; see [stall recovery](recovery.md#stall-recovery). `strategy` is required for `productive`, `local-repair` and `wrong-design`, and identifies the causal approach across rounds. It is not a per-attempt nonce. Research answers belong in the evidence and resulting next action, not an unrelated list of questions. A recovery handoff preserves the frozen contract, evidence and budgets; it does not itself create tracker tasks or reset source.
+The controller derives the route from the diagnosis; see [stall recovery](recovery.md#stall-recovery). `strategy` is required for `productive`, `local-repair` and `wrong-design`, and identifies the causal approach across rounds. It is not a per-attempt nonce. Omit `recovery` when dispositions leave no actionable in-threshold findings (unless routing to `disputed-finding`, `reviewer-noise`, `scope-dependency`, or `execution-blocked`); the controller settles resolved signals automatically. `submit` rejects three recovery forms before freezing the result or consuming an attempt; correct the result and submit it again under the same assignment ID:
+
+- Local recovery (`productive`, `local-repair`, `wrong-design`) that names no finding, names a finding that `decisions` does not keep actionable and in threshold, or has a `strategy` outside the schema's `pattern`. Case and surrounding whitespace in `strategy` are normalized after submission.
+- `reviewer-noise` that names a required finding, or an in-threshold finding that `decisions` does not reject.
+- `disputed-finding` that names a required finding or one with no earlier rejection.
+
+A stateful policy check can still reject a submitted result during `run` or `advance`, which counts as an attempt. The retried entry then shows the reason in `status.assignments[].previousError`. A retried triage, repair or adjudication assignment also carries it in `assignment.previousAttempt.error`; a retried review shows it in the status output only. A triage that reopens for a stall signal its assignment did not show records no error; read the new signal from `recoveryContext.signals`. Research answers belong in the evidence and resulting next action, not an unrelated list of questions. A recovery handoff preserves the frozen contract, evidence and budgets; it does not itself create tracker tasks or reset source.
 
 An `adjudicate` assignment is a separate read-only role with a selected provider other than the triage host. Run it in a fresh context containing only its assignment and current repository. It receives the disputed claims and their rejection histories. Return one verdict per supplied finding:
 
@@ -62,7 +68,7 @@ For `requirement-<criterionId>` findings, address every current report’s accep
 
 When triage includes `validationAssessment`, also return `validationImpact`, with one `{ "assignmentId": "<completed-check-id>", "status": "unaffected" | "rerun", "evidence": "<specific dependency and diff evidence>" }` entry per listed check. Inspect its recorded before/after snapshots and commands. Receipt appends can leave a check applicable; state consumed by code, tests, or configuration can invalidate it. The original execution result keeps its fingerprint. Accepted reuse is recorded separately, and failed checks remain failed. Use `needs-validation` for apparent fixes while reuse is still being assessed; the controller accepts reuse after this submission. This is local triage, without another discovery pass or permission request.
 
-Triage receives the actual assignment `contentHash`, current `validationReuse` bindings, and `validationPending` check IDs. Match a validation record's `fingerprint` and `candidateHash` to the assignment's fingerprint and content hash, or use a supplied reuse binding for that record's `assignmentId`. A pending check's older result is not current proof. All selected checks must be attempted, including optional checks left unstarted or marked `rerun` during reconciliation. Optional failures remain recorded without blocking acceptance; uncertainty still stops execution.
+Triage receives the actual assignment `contentHash`, current `validationReuse` bindings, and `validationPending` check IDs. A binding with `basis: "declared-inputs"` was accepted by the controller, without triage, because every path in that check's contract `inputs` is unchanged since it passed (see [Declared inputs](controller.md#declared-inputs)); it carries the `inputsHash` it matched. Such a binding is supplied only while that execution is still the check's latest; a later execution withdraws it. After an isolated candidate is published, the same fact appears on the published copy of the result as `reused: true` with its `reuseBasis`. Match a validation record's `fingerprint` and `candidateHash` to the assignment's fingerprint and content hash, or use a supplied reuse binding for that record's `assignmentId`. A pending check's older result is not current proof. All selected checks must be attempted, including optional checks left unstarted or marked `rerun` during reconciliation. Optional failures remain recorded without blocking acceptance; uncertainty still stops execution.
 
 Every validation-impact entry needs evidence with non-whitespace content. A blank entry rejects the whole submission before any disposition or reuse binding is accepted.
 

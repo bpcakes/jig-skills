@@ -5,6 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { json, readJSON } from "./run-store.mjs";
 import { bundledProviderBridge, commandEnvironment, resultEnvelope } from "./job-runtime.mjs";
+import { TRANSCRIPT_FILE, TRANSCRIPT_VARIABLE } from "../../panel-review/scripts/review-transcript.mjs";
 
 // This process anchors the command's group until its result has been saved.
 // The claiming worker publishes its identity before granting start over IPC.
@@ -138,6 +139,10 @@ try {
   if (request.assignment?.provider === "cursor" && ["review", "adjudicate"].includes(request.role)) {
     environment.JIG_CURSOR_REVIEW_META_FILE = path.join(directory, "cursor-meta.json");
   }
+  // A reviewer or adjudicator command is told where to record its provider
+  // session. An execution boundary selects the environment itself and keeps
+  // its own record of the model's output, so none is named for it.
+  if (["review", "adjudicate"].includes(request.role) && !request.executionBoundary) environment[TRANSCRIPT_VARIABLE] = path.join(directory, TRANSCRIPT_FILE);
   const missing = (request.requiredEnvironment ?? []).filter(name => !environment[name]);
   if (missing.length && !request.executionBoundary) throw new Error(`Required worker environment missing: ${missing.join(", ")}`);
   child = spawn(argv[0], argv.slice(1), { cwd: request.cwd,

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { captureDiff } from "./diff-evidence.mjs";
@@ -7,6 +7,94 @@ import { captureDiff } from "./diff-evidence.mjs";
 const PAGE_BYTES = 16 * 1024;
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVIDENCE_PAGES = 2048;
+const EVIDENCE_PREFIX = "jig-review-evidence-";
+// A live store renews its directory's time several times within this age, so a
+// directory this old has no live owner.
+const STALE_EVIDENCE_MS = 24 * 60 * 60 * 1000;
+const COVERAGE_OPEN = "<review-coverage>";
+const COVERAGE_CLOSE = "</review-coverage>";
+
+// A killed adapter cannot remove its evidence, which holds repository source.
+// Each adapter process removes what earlier ones left behind when it starts.
+// Age alone decides: a process ID proves nothing about a reviewer running in
+// another process namespace. The age is the time since the directory itself
+// last changed: when its adapter last added or removed a file there, or last
+// renewed it while the review was still running.
+// Creating a store never sweeps, so only a process that is itself a review run
+// deletes anything outside its own directory.
+function sweepStaleEvidence(root = os.tmpdir(), now = Date.now()) {
+  const removed = [];
+  let names;
+  try {
+    names = readdirSync(root);
+  } catch {
+    return removed;
+  }
+  const user = process.getuid?.();
+  for (const name of names) {
+    if (!name.startsWith(EVIDENCE_PREFIX)) continue;
+    const directory = path.join(root, name);
+    try {
+      const stat = lstatSync(directory);
+      if (!stat.isDirectory() || (user != null && stat.uid !== user)) continue;
+      if (now - stat.mtimeMs < STALE_EVIDENCE_MS) continue;
+      rmSync(directory, { recursive: true, force: true });
+      removed.push(directory);
+    } catch {
+      // Another run may be removing the same directory.
+    }
+  }
+  return removed;
+}
+
+// Capture limitations name repository paths, which may hold line breaks. The
+// coverage notes and the prompt's instructions are the adapter's own lines, so
+// repository text placed among them stays on one.
+function singleLine(text) {
+  return String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+// The tag pair whose closing tag is the last text before `end`: that tag and
+// the last opening tag before it.
+function coverageTagsBefore(report, end) {
+  while (end > 0 && /\s/.test(report[end - 1])) end -= 1;
+  const close = end - COVERAGE_CLOSE.length;
+  if (close < 0 || !report.startsWith(COVERAGE_CLOSE, close)) return null;
+  const open = report.lastIndexOf(COVERAGE_OPEN, close);
+  if (open < 0) return null;
+  return { index: open, body: report.slice(open + COVERAGE_OPEN.length, close).trim() };
+}
+
+// The coverage statement that ends at `end`: a tag pair with nothing but JSON
+// between the tags. Anything else between them is the report's own text, where
+// the tags are mentioned in prose or in quoted repository code, or where a
+// reviewer left out its opening tag, so no statement ends there and nothing is
+// removed.
+function coverageStatementBefore(report, end) {
+  const tags = coverageTagsBefore(report, end);
+  if (!tags) return null;
+  try {
+    return { index: tags.index, value: JSON.parse(tags.body) };
+  } catch {
+    return null;
+  }
+}
+
+// The coverage statement ends the report. A reviewer states its coverage once:
+// statements that end where the final one begins leave the report with it, and
+// `repeated` tells the caller that none of them counts.
+function trailingCoverage(report) {
+  const last = coverageStatementBefore(report, report.length);
+  if (!last) return null;
+  let index = last.index;
+  for (;;) {
+    const earlier = coverageStatementBefore(report, index);
+    if (!earlier) break;
+    index = earlier.index;
+  }
+  return { index, value: last.value, repeated: index !== last.index };
+}
 
 // Provider formatting failures may improve on the controller's next attempt.
 // Keep quoted model text and metadata out of provider error classification.
@@ -14,20 +102,11 @@ function responseError(message) {
   return Object.assign(new Error(message), { providerError: "", reportError: true });
 }
 
-// Anchor the trailer at the last opening tag. Findings may quote the prompt
-// or a repository file containing an earlier example of the same protocol.
-function coverageFooter(report) {
-  const end = report.trimEnd();
-  const start = end.lastIndexOf("<review-coverage>");
-  if (start < 0 || !end.endsWith("</review-coverage>")) return null;
-  return { start, json: end.slice(start + "<review-coverage>".length, -"</review-coverage>".length) };
-}
-
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
-  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, requireReceipts = false, isolatedWorkspace = false, omitEnvFiles = false } = {}) {
-    this.root = mkdtempSync(path.join(os.tmpdir(), "jig-review-evidence-"));
+  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, renewMs = STALE_EVIDENCE_MS / 4, requireReceipts = false, isolatedWorkspace = false, omitEnvFiles = false } = {}) {
+    this.root = mkdtempSync(path.join(os.tmpdir(), EVIDENCE_PREFIX));
     if (isolatedWorkspace) this.root = realpathSync(this.root);
     this.directory = isolatedWorkspace ? path.join(this.root, "workspace") : this.root;
     if (isolatedWorkspace) mkdirSync(this.directory, { mode: 0o700 });
@@ -39,12 +118,62 @@ class ReviewEvidence {
     this.limitations = new Set();
     this.required = requireReceipts;
     this.omitEnvFiles = omitEnvFiles;
+    // Delimits verbatim untracked files in pages. File content was written
+    // before this run chose the token, so it cannot imitate a boundary.
+    this.boundary = randomBytes(8).toString("hex");
+    // The files here that hold repository source: every page, the manifest,
+    // and whatever an adapter names through sourcePath().
+    this.sourceFiles = new Set();
+    // A review's timeout has no upper bound, so a review may outlast the stale
+    // age with nothing new written here. Renewing the directory's time keeps
+    // another adapter's startup sweep from removing evidence still in use.
+    this.renewal = setInterval(() => {
+      try {
+        const now = new Date();
+        utimesSync(this.root, now, now);
+      } catch {
+        // Already removed.
+      }
+    }, renewMs);
+    this.renewal.unref();
     this.cleanup = () => {
+      clearInterval(this.renewal);
       rmSync(this.root, { recursive: true, force: true });
       process.removeListener("exit", this.cleanup);
+      signal?.removeEventListener("abort", this.discardSource);
+    };
+    // Cancellation removes the source before provider termination starts, so a
+    // supervisor that kills this process during that wait leaves none behind.
+    // The provider is still running then: what it owns here, such as Codex's
+    // private home and the link to its credentials, stays until cleanup(). And
+    // nothing here may throw, because an exception in an abort listener ends
+    // the process before it has stopped the provider.
+    this.discardSource = () => {
+      for (const file of this.sourceFiles) {
+        try {
+          rmSync(file, { force: true });
+        } catch {
+          // cleanup() removes the directory once the provider has stopped.
+        }
+      }
+      try {
+        if (isolatedWorkspace) rmSync(this.directory, { recursive: true, force: true });
+        else rmdirSync(this.directory);
+      } catch {
+        // Not empty: the provider's own files are still in use.
+      }
     };
     process.once("exit", this.cleanup);
+    signal?.addEventListener("abort", this.discardSource, { once: true });
     chmodSync(this.directory, 0o700);
+  }
+
+  // The path of a file in this directory that will hold repository source, such
+  // as a prompt. It goes with the pages at the first cancellation signal.
+  sourcePath(name) {
+    const file = path.join(this.directory, name);
+    this.sourceFiles.add(file);
+    return file;
   }
 
   checkTime() {
@@ -82,7 +211,7 @@ class ReviewEvidence {
       for (let offset = 0; offset < text.length; offset += 200) {
         textFragments.push(text.slice(offset, offset + 200));
       }
-      writeFileSync(path.join(this.directory, `${id}.json`), JSON.stringify({
+      writeFileSync(this.sourcePath(`${id}.json`), JSON.stringify({
         id, section, part: ++part, textFragments, receipt,
       }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
       this.receipts.set(id, receipt);
@@ -177,12 +306,13 @@ class ReviewEvidence {
     }
     const limitations = [...new Set([...context.limitations, ...this.limitations])];
     const incomplete = Boolean(context.incomplete || limitations.length);
-    const manifestPath = path.join(this.directory, "manifest.json");
+    const manifestPath = this.sourcePath("manifest.json");
     writeFileSync(manifestPath, JSON.stringify({
       version: 1, repository: scope.repoRoot, target: scope.label,
       pageCount: this.receipts.size,
       pages: "page-0001.json through page-NNNN.json, numbered consecutively",
-      encoding: "Join textFragments without separators, then consecutive parts of each section. Diff paths are relative to the named repository/submodule, not this temporary directory.",
+      encoding: "Join textFragments without separators, then consecutive parts of each section. Diff paths are relative to the named repository/submodule, not this temporary directory. In untracked-file sections each file sits between <untracked-file-TOKEN ...> and </untracked-file-TOKEN>, where TOKEN is untrackedBoundary below; the text between them is that file's verbatim content, and any tag without the token is file content. Only the path, kind and omitted attributes write &, <, >, quotes and line breaks as entities.",
+      untrackedBoundary: this.boundary,
       captureComplete: !incomplete, limitations,
     }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
     return {
@@ -196,30 +326,55 @@ class ReviewEvidence {
   }
 
   assessReport(report, context) {
-    const match = coverageFooter(report);
+    const footer = trailingCoverage(report);
     const reviewed = new Set();
-    let verdict;
-    let invalid = !match;
-    if (match) {
-      try {
-        const footer = JSON.parse(match.json);
-        verdict = footer.verdict;
-        const entries = footer.reviewed;
-        if (!Array.isArray(entries)) throw new Error("Missing reviewed pages");
-        for (const entry of entries) {
-          if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
-              || this.receipts.get(entry.id) !== entry.receipt || reviewed.has(entry.id)) {
-            invalid = true;
-          } else reviewed.add(entry.id);
-        }
-      } catch { invalid = true; }
-      report = report.slice(0, match.start).trim();
+    const verdict = footer?.value?.verdict;
+    let invalid = !footer || footer.repeated;
+    if (footer) {
+      const entries = footer.repeated ? [] : footer.value?.reviewed;
+      if (!Array.isArray(entries)) invalid = true;
+      else for (const entry of entries) {
+        if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
+            || this.receipts.get(entry.id) !== entry.receipt || reviewed.has(entry.id)) {
+          invalid = true;
+        } else reviewed.add(entry.id);
+      }
+      report = report.slice(0, footer.index).trim();
     }
+    // A reply that holds nothing outside coverage tags is no review, whether or
+    // not what the tags hold could be read as a statement. Statements are gone
+    // from the report by now, so the tag pairs that end it hold other text.
+    let outside = report.length;
+    for (let tags = coverageTagsBefore(report, outside); tags; tags = coverageTagsBefore(report, outside)) outside = tags.index;
+    if (!report.slice(0, outside).trim()) report = "";
     const missing = [...this.receipts.keys()].filter(id => !reviewed.has(id));
     const total = this.receipts.size;
     const complete = reviewed.size > 0 && !missing.length && !invalid && !context.incomplete;
     const coverage = complete ? "reviewer-attested" : reviewed.size ? "limited" : "none";
     return { body: report, verdict, coverage, reviewed: reviewed.size, total, invalid, missing, context };
+  }
+
+  structuredReport(report, context) {
+    requireCompleteCapture(context);
+    if (!context.evidence) return report;
+    const assessment = this.assessReport(report, context);
+    if (!assessment.body) throw responseError("Reviewer returned coverage without a review report.");
+    if (assessment.coverage !== "reviewer-attested") throw responseError("Structured review requires complete valid coverage receipts.");
+    return assessment.body;
+  }
+
+  annotateReport(report, context) {
+    if (!context.evidence) {
+      // Inline evidence has no page receipts. What capture omitted is the one
+      // coverage fact the adapter knows, so state it rather than rely on the
+      // reviewer to repeat the notice from its prompt.
+      if (!context.incomplete) return report;
+      const limitations = context.limitations?.length ? context.limitations.map(singleLine).join("; ") : "capture omitted part of the scope";
+      return `${report}\n\nEvidence coverage: limited; inline evidence was captured with omissions.\nCapture limitations: ${limitations}.`;
+    }
+    const assessment = this.assessReport(report, context);
+    if (!assessment.body) throw responseError("Reviewer returned coverage without a review report.");
+    return annotatedReport(assessment);
   }
 }
 
@@ -234,7 +389,7 @@ export function requireCompleteCapture(context) {
 // Structured assignments define success/refusal in their result schema. Panel
 // reports use the footer verdict. Both consume the same receipt assessment.
 export function reviewResult(assessment, parseReport) {
-  const { body, verdict, coverage, reviewed, total, invalid, missing, context } = assessment;
+  const { body, verdict, coverage, reviewed, total, context } = assessment;
   if (!body) throw responseError("Reviewer returned coverage without a review report.");
   if (parseReport) {
     const result = parseReport(body);
@@ -246,14 +401,18 @@ export function reviewResult(assessment, parseReport) {
   }
   if (!reviewed) throw responseError(`No review: evidence coverage limited; 0/${total} pages verified.`);
   if (!["clean", "findings"].includes(verdict)) throw responseError("No review: missing completion verdict or reviewer refused the assignment.");
+  return annotatedReport(assessment);
+}
+
+function annotatedReport({ body, coverage, reviewed, total, invalid, missing, context }) {
   const notes = [
-    `Evidence coverage: ${coverage}; ${reviewed}/${total} pages reported reviewed with valid receipts.`,
+    `Evidence coverage: ${coverage === "none" ? "limited" : coverage}; ${reviewed}/${total} pages reported reviewed with valid receipts.`,
     "Receipts attest page access and the reviewer's coverage claim, not review quality. Scope fingerprint status is separate.",
   ];
   if (invalid) notes.push("Coverage receipt missing or invalid; complete coverage is not verified.");
   if (missing.length) notes.push(`Pages without review attestation: ${missing.join(", ")}.`);
-  if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.join("; ")}.`);
+  if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.map(singleLine).join("; ")}.`);
   return `${body}\n\n${notes.join("\n")}`;
 }
 
-export { ReviewEvidence };
+export { ReviewEvidence, singleLine, sweepStaleEvidence };

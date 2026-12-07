@@ -5,12 +5,13 @@ import { readBrief } from "./review-brief.mjs";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { CODEX_CLI_EFFORTS } from "./review-options.mjs";
 import { CHANNEL_SETTINGS, channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
+import { openTranscript } from "./review-transcript.mjs";
 import {
   MISSING_CREDENTIALS,
   prepareSessionHome,
@@ -364,17 +365,22 @@ async function runCodexReview(options, dependencies = {}) {
   assertScopeMatchesFingerprint(scope, initialFingerprint);
   options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
   const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
+  let record = null;
   try {
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
     const prompt = buildReviewPrompt(scope, context, { taskBrief, tooling: "codex", orchestrationChannel: options.orchestrationChannel,
       orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
+    signal?.throwIfAborted();
     const lastMessagePath = path.join(evidence.directory, LAST_MESSAGE_FILE);
     const launch = await prepareLaunch(options, scope, evidence.directory, dependencies, deadlineAt, signal);
     const environment = childEnvironment(process.env, { ...channelEnvironment(options.orchestrationChannel), ...launch.overrides }, "codex");
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
     let transcript = Buffer.alloc(0);
     let started = false;
+    // --json already puts every command Codex runs, with its output, on stdout;
+    // the durable record keeps that stream, not only the tail used on failure.
+    record = openTranscript(options.transcriptPath, { provider: "codex", kind: "event-stream" });
     try {
       await runCommand(launch.command, launch.args, {
         cwd: scope.repoRoot,
@@ -383,7 +389,11 @@ async function runCodexReview(options, dependencies = {}) {
         timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
         maxBuffer: MAX_CODEX_OUTPUT_BYTES,
         overflow: "truncate",
-        onStdout: (chunk) => { if (chunk.length) started = true; transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES); },
+        onStdout: (chunk) => {
+          if (chunk.length) started = true;
+          transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
+          record?.write(chunk);
+        },
         signal,
         env: gitEnvironment(environment),
       });
@@ -399,11 +409,13 @@ async function runCodexReview(options, dependencies = {}) {
     }
     return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
   } finally {
+    record?.close();
     evidence.cleanup();
   }
 }
 
 async function main() {
+  sweepStaleEvidence();
   const cancellation = installAdapterCancellation();
   try {
     const report = await runCodexReview(
