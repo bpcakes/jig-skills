@@ -4,6 +4,7 @@ import path from "node:path";
 import { localGitEnvironment } from "./git-environment.mjs";
 import { enforcedGit, gitStdio } from "./git-lease.mjs";
 import { decodeFilterNames, filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
+import { resolveReviewExclusions } from "./review-exclusions.mjs";
 
 // Linux guarantees /proc/self/fd entries can preserve raw path bytes across
 // spawn. Other platforms degrade non-UTF-8 submodule coverage instead of
@@ -435,9 +436,64 @@ function isWithin(target, parent, { strict = false } = {}) {
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
+function scopeLabel(scope) {
+  if (scope.scope === "working-tree") {
+    return scope.headOid ? `working tree at ${scope.headOid}` : "working tree with unborn HEAD";
+  }
+  return `branch changes ${scope.mergeBaseOid}..${scope.headOid} (base ${scope.baseOid})${scope.includeWorkingTree ? " plus staged, unstaged, untracked, and initialized submodule changes" : ""}`;
+}
+
+async function inspectScope(options, gitOptions = {}, { requireCleanBranch = false } = {}) {
+  if (options.includeWorkingTree && options.scope !== "branch") {
+    throw new Error("--include-working-tree requires branch scope.");
+  }
+  const repoRoot = await gitText(options.cwd, ["rev-parse", "--show-toplevel"], gitOptions);
+  const headOid = await resolveHeadOid(repoRoot, gitOptions);
+  let baseOid = null;
+  let mergeBaseOid = null;
+  if (options.scope === "branch") {
+    if (!headOid) {
+      throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
+    }
+    if (requireCleanBranch && !options.includeWorkingTree) {
+      let status;
+      try {
+        status = await gitText(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], gitOptions);
+      } catch (error) {
+        if (error.outputLimit) {
+          throw new Error("Branch scope requires a clean checkout, but status exceeded the verification limit.");
+        }
+        throw error;
+      }
+      if (status) {
+        throw new Error(
+          "Branch scope requires a clean checkout so repository tools match the pinned HEAD. Clean the checkout or use --include-working-tree to review branch and local changes together.",
+        );
+      }
+    }
+    baseOid = await gitText(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`], gitOptions);
+    mergeBaseOid = await gitText(repoRoot, ["merge-base", headOid, baseOid], gitOptions);
+  }
+  const exclusions = await resolveReviewExclusions({
+    revision: options.scope === "branch" ? baseOid : headOid,
+    explicitPaths: options.excludePaths,
+    readFileAtRevision: (revision, filePath) => readFileAtRevision(repoRoot, revision, filePath, gitOptions),
+  });
+  return {
+    scope: options.scope,
+    repoRoot,
+    headOid,
+    baseOid,
+    mergeBaseOid,
+    ...(options.scope === "branch" ? { includeWorkingTree: Boolean(options.includeWorkingTree) } : {}),
+    ...exclusions,
+  };
+}
+
 export {
   MAX_METADATA_BYTES,
   gitText,
+  inspectScope,
   isWithin,
   parseGitlinks,
   readFileAtRevision,
@@ -447,6 +503,7 @@ export {
   runCommand,
   runGitCommand,
   sameFileState,
+  scopeLabel,
   splitNull,
   tailBuffer,
 };

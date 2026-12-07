@@ -15,11 +15,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   gitText as runGitText,
+  inspectScope,
   parseGitlinks,
-  readFileAtRevision as readGitFileAtRevision,
   registeredSubmodulePaths as readRegisteredSubmodulePaths,
   remainingTimeout,
-  resolveHeadOid as readHeadOid,
   runGitCommand,
   sameFileState,
   splitNull,
@@ -28,7 +27,6 @@ import {
   exclusionsForSubtree,
   gitPathspec,
   normalizeExcludePaths,
-  resolveReviewExclusions,
 } from "./review-exclusions.mjs";
 import { installSignalCancellation } from "./signal-cancellation.mjs";
 
@@ -118,10 +116,6 @@ async function runGit(cwd, args, deadlineAt, signal = null) {
 }
 
 const gitText = (cwd, args, deadlineAt, signal = null) => runGitText(cwd, args, fingerprintGitOptions(deadlineAt, signal));
-const readFileAtRevision = (repoRoot, revision, filePath, deadlineAt, signal = null) => readGitFileAtRevision(
-  repoRoot, revision, filePath, fingerprintGitOptions(deadlineAt, signal),
-);
-const resolveHeadOid = (repoRoot, deadlineAt, signal = null) => readHeadOid(repoRoot, fingerprintGitOptions(deadlineAt, signal));
 
 function hashField(hash, label, value) {
   hash.update(label, "utf8");
@@ -333,8 +327,14 @@ function displayRawPath(rawPath) {
     : decoded;
 }
 
-function createPathInventory() {
-  return { paths: [], count: 0, jsonBytes: 4, truncated: false };
+const INVENTORY_KEYS = Object.freeze([
+  "workingTreePathsDifferingFromIndex",
+  "workingTreePathsAbsentFromIndex",
+  "dirtySubmodulePaths",
+]);
+
+function createInventoryGroup() {
+  return Object.fromEntries(INVENTORY_KEYS.map((key) => [key, { paths: [], count: 0, jsonBytes: 4, truncated: false }]));
 }
 
 function retainPath(inventory, displayPath) {
@@ -354,21 +354,49 @@ function addPath(inventory, displayPath) {
   retainPath(inventory, displayPath);
 }
 
-function mergePathInventory(inventory, child, prefix = "") {
-  inventory.count += child.count;
-  inventory.truncated ||= child.truncated;
-  for (const childPath of child.paths) {
-    retainPath(inventory, prefix ? `${prefix}/${childPath}` : childPath);
+function mergeInventoryGroup(target, source, prefix = "") {
+  for (const key of INVENTORY_KEYS) {
+    const child = source[key] && !Array.isArray(source[key])
+      ? source[key]
+      : { paths: source[key], count: source[`${key}Count`], truncated: source[`${key}Truncated`] };
+    const inventory = target[key];
+    inventory.count += child.count;
+    inventory.truncated ||= child.truncated;
+    for (const childPath of child.paths) {
+      retainPath(inventory, prefix ? `${prefix}/${childPath}` : childPath);
+    }
   }
 }
 
-function finishPathInventory(inventory) {
-  inventory.paths.sort();
-  return {
-    paths: inventory.paths,
-    count: inventory.count,
-    truncated: inventory.truncated || inventory.paths.length !== inventory.count,
+function serializeInventoryGroup(group, complete) {
+  const finished = Object.fromEntries(INVENTORY_KEYS.map((key) => {
+    const inv = group[key];
+    inv.paths.sort();
+    return [key, { paths: inv.paths, count: inv.count, truncated: inv.truncated || inv.paths.length !== inv.count }];
+  }));
+  const output = {
+    pathInventoryComplete: complete && INVENTORY_KEYS.every((key) => !finished[key].truncated),
+    pathInventoryLimits: PATH_INVENTORY_LIMITS,
   };
+  for (const key of INVENTORY_KEYS) {
+    output[`${key}Count`] = finished[key].count;
+    output[`${key}Truncated`] = finished[key].truncated;
+  }
+  for (const key of INVENTORY_KEYS) output[key] = finished[key].paths;
+  return output;
+}
+
+function copyInventoryFields(checkout) {
+  const output = {
+    pathInventoryComplete: checkout.pathInventoryComplete,
+    pathInventoryLimits: checkout.pathInventoryLimits,
+  };
+  for (const key of INVENTORY_KEYS) {
+    output[`${key}Count`] = checkout[`${key}Count`];
+    output[`${key}Truncated`] = checkout[`${key}Truncated`];
+  }
+  for (const key of INVENTORY_KEYS) output[key] = checkout[key];
+  return output;
 }
 
 async function hashTrackedSubmodules(
@@ -387,9 +415,16 @@ async function hashTrackedSubmodules(
   let hasChanges = false;
   let submoduleCount = 0;
   const issues = [];
-  const pathsDifferingFromIndex = createPathInventory();
-  const pathsAbsentFromIndex = createPathInventory();
-  const dirtySubmodulePaths = createPathInventory();
+  const inventories = createInventoryGroup();
+
+  const recordMissingWorktree = (relativePath, displayPath, unregisteredState) => {
+    const registered = registeredPaths.has(relativePath.toString("hex"));
+    hashField(hash, "submodule-state", Buffer.from(registered ? "registered-worktree-missing" : unregisteredState));
+    if (registered) {
+      issues.push({ path: displayPath, reason: "registered-submodule-worktree-missing" });
+      hasChanges = true;
+    }
+  };
 
   for (const { oid: expectedOid, relativePath } of entries) {
     assertWithinDeadline(deadlineAt);
@@ -407,17 +442,7 @@ async function hashTrackedSubmodules(
       stat = lstatSync(submodulePath);
     } catch (error) {
       if (error?.code === "ENOENT") {
-        const registered = registeredPaths.has(relativePath.toString("hex"));
-        hashField(hash, "submodule-state", Buffer.from(
-          registered ? "registered-worktree-missing" : "absent",
-        ));
-        if (registered) {
-          issues.push({
-            path: displayRawPath(relativePath),
-            reason: "registered-submodule-worktree-missing",
-          });
-          hasChanges = true;
-        }
+        recordMissingWorktree(relativePath, displayPath, "absent");
         continue;
       }
       throw error;
@@ -425,10 +450,7 @@ async function hashTrackedSubmodules(
 
     if (!stat.isDirectory()) {
       hashField(hash, "submodule-state", Buffer.from("not-directory"));
-      issues.push({
-        path: displayRawPath(relativePath),
-        reason: "submodule-path-not-directory",
-      });
+      issues.push({ path: displayPath, reason: "submodule-path-not-directory" });
       hasChanges = true;
       continue;
     }
@@ -438,17 +460,7 @@ async function hashTrackedSubmodules(
         await runGit(submodulePath, ["rev-parse", "--show-prefix"], deadlineAt, signal),
       );
       if (prefix.length > 0) {
-        const registered = registeredPaths.has(relativePath.toString("hex"));
-        hashField(hash, "submodule-state", Buffer.from(
-          registered ? "registered-worktree-missing" : "uninitialized",
-        ));
-        if (registered) {
-          issues.push({
-            path: displayRawPath(relativePath),
-            reason: "registered-submodule-worktree-missing",
-          });
-          hasChanges = true;
-        }
+        recordMissingWorktree(relativePath, displayPath, "uninitialized");
         continue;
       }
       const canonicalRootKey = repositoryPathKey(submodulePath);
@@ -465,7 +477,7 @@ async function hashTrackedSubmodules(
         "HEAD^{commit}",
       ], deadlineAt, signal);
       hashField(hash, "submodule-head", Buffer.from(submoduleHead));
-      if (submoduleHead !== expectedOid) addPath(pathsDifferingFromIndex, displayPath);
+      if (submoduleHead !== expectedOid) addPath(inventories.workingTreePathsDifferingFromIndex, displayPath);
       const result = await workingTreeFingerprint(
         submodulePath,
         submoduleHead,
@@ -475,22 +487,8 @@ async function hashTrackedSubmodules(
         subtree.excludePaths,
       );
       hashField(hash, "submodule-fingerprint", Buffer.from(result.fingerprint));
-      if (result.hasChanges) addPath(dirtySubmodulePaths, displayPath);
-      mergePathInventory(pathsDifferingFromIndex, {
-        paths: result.workingTreePathsDifferingFromIndex,
-        count: result.workingTreePathsDifferingFromIndexCount,
-        truncated: result.workingTreePathsDifferingFromIndexTruncated,
-      }, displayPath);
-      mergePathInventory(pathsAbsentFromIndex, {
-        paths: result.workingTreePathsAbsentFromIndex,
-        count: result.workingTreePathsAbsentFromIndexCount,
-        truncated: result.workingTreePathsAbsentFromIndexTruncated,
-      }, displayPath);
-      mergePathInventory(dirtySubmodulePaths, {
-        paths: result.dirtySubmodulePaths,
-        count: result.dirtySubmodulePathsCount,
-        truncated: result.dirtySubmodulePathsTruncated,
-      }, displayPath);
+      if (result.hasChanges) addPath(inventories.dirtySubmodulePaths, displayPath);
+      mergeInventoryGroup(inventories, result, displayPath);
       hasChanges ||= submoduleHead !== expectedOid || result.hasChanges;
       submoduleCount += 1 + result.submoduleCount;
       issues.push(...result.issues.map((issue) => ({
@@ -505,23 +503,7 @@ async function hashTrackedSubmodules(
     }
   }
 
-  const differing = finishPathInventory(pathsDifferingFromIndex);
-  const absent = finishPathInventory(pathsAbsentFromIndex);
-  const dirty = finishPathInventory(dirtySubmodulePaths);
-  return {
-    hasChanges,
-    submoduleCount,
-    issues,
-    pathsDifferingFromIndex: differing.paths,
-    pathsDifferingFromIndexCount: differing.count,
-    pathsDifferingFromIndexTruncated: differing.truncated,
-    pathsAbsentFromIndex: absent.paths,
-    pathsAbsentFromIndexCount: absent.count,
-    pathsAbsentFromIndexTruncated: absent.truncated,
-    dirtySubmodulePaths: dirty.paths,
-    dirtySubmodulePathsCount: dirty.count,
-    dirtySubmodulePathsTruncated: dirty.truncated,
-  };
+  return { hasChanges, submoduleCount, issues, inventories };
 }
 
 async function workingTreeFingerprint(
@@ -616,29 +598,10 @@ async function workingTreeFingerprint(
     excludePaths,
   );
   const issues = [...pathIssues, ...submodules.issues];
-  const pathsDifferingFromIndex = createPathInventory();
-  for (const rawPath of unstaged) addPath(pathsDifferingFromIndex, displayRawPath(rawPath));
-  mergePathInventory(pathsDifferingFromIndex, {
-    paths: submodules.pathsDifferingFromIndex,
-    count: submodules.pathsDifferingFromIndexCount,
-    truncated: submodules.pathsDifferingFromIndexTruncated,
-  });
-  const pathsAbsentFromIndex = createPathInventory();
-  for (const rawPath of untracked) addPath(pathsAbsentFromIndex, displayRawPath(rawPath));
-  mergePathInventory(pathsAbsentFromIndex, {
-    paths: submodules.pathsAbsentFromIndex,
-    count: submodules.pathsAbsentFromIndexCount,
-    truncated: submodules.pathsAbsentFromIndexTruncated,
-  });
-  const dirtySubmoduleInventory = createPathInventory();
-  mergePathInventory(dirtySubmoduleInventory, {
-    paths: submodules.dirtySubmodulePaths,
-    count: submodules.dirtySubmodulePathsCount,
-    truncated: submodules.dirtySubmodulePathsTruncated,
-  });
-  const differing = finishPathInventory(pathsDifferingFromIndex);
-  const absent = finishPathInventory(pathsAbsentFromIndex);
-  const dirty = finishPathInventory(dirtySubmoduleInventory);
+  const inventories = createInventoryGroup();
+  for (const rawPath of unstaged) addPath(inventories.workingTreePathsDifferingFromIndex, displayRawPath(rawPath));
+  for (const rawPath of untracked) addPath(inventories.workingTreePathsAbsentFromIndex, displayRawPath(rawPath));
+  mergeInventoryGroup(inventories, submodules.inventories);
   const fingerprint = hash.digest("hex");
   const complete = issues.length === 0;
 
@@ -654,41 +617,15 @@ async function workingTreeFingerprint(
     issues,
     excludePaths,
     fingerprint,
-    pathInventoryComplete: complete
-      && !differing.truncated
-      && !absent.truncated
-      && !dirty.truncated,
-    pathInventoryLimits: PATH_INVENTORY_LIMITS,
-    workingTreePathsDifferingFromIndexCount: differing.count,
-    workingTreePathsDifferingFromIndexTruncated: differing.truncated,
-    workingTreePathsAbsentFromIndexCount: absent.count,
-    workingTreePathsAbsentFromIndexTruncated: absent.truncated,
-    dirtySubmodulePathsCount: dirty.count,
-    dirtySubmodulePathsTruncated: dirty.truncated,
-    workingTreePathsDifferingFromIndex: differing.paths,
-    workingTreePathsAbsentFromIndex: absent.paths,
-    dirtySubmodulePaths: dirty.paths,
+    ...serializeInventoryGroup(inventories, complete),
   };
 }
 
 async function branchFingerprint(
-  repoRoot,
-  headOid,
-  baseOid,
+  { repoRoot, headOid, baseOid, mergeBaseOid, excludePaths, includeWorkingTree },
   deadlineAt,
   signal = null,
-  excludePaths = [],
-  includeWorkingTree = false,
 ) {
-  if (!headOid) {
-    throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
-  }
-  const mergeBaseOid = await gitText(
-    repoRoot,
-    ["merge-base", headOid, baseOid],
-    deadlineAt,
-    signal,
-  );
   const changedPaths = await runGit(repoRoot, [
     "diff",
     "--name-only",
@@ -734,75 +671,30 @@ async function branchFingerprint(
     issues: checkout.issues,
     excludePaths,
     fingerprint: hash.digest("hex"),
-    pathInventoryComplete: checkout.pathInventoryComplete,
-    pathInventoryLimits: checkout.pathInventoryLimits,
-    workingTreePathsDifferingFromIndexCount: checkout.workingTreePathsDifferingFromIndexCount,
-    workingTreePathsDifferingFromIndexTruncated: checkout.workingTreePathsDifferingFromIndexTruncated,
-    workingTreePathsAbsentFromIndexCount: checkout.workingTreePathsAbsentFromIndexCount,
-    workingTreePathsAbsentFromIndexTruncated: checkout.workingTreePathsAbsentFromIndexTruncated,
-    dirtySubmodulePathsCount: checkout.dirtySubmodulePathsCount,
-    dirtySubmodulePathsTruncated: checkout.dirtySubmodulePathsTruncated,
-    workingTreePathsDifferingFromIndex: checkout.workingTreePathsDifferingFromIndex,
-    workingTreePathsAbsentFromIndex: checkout.workingTreePathsAbsentFromIndex,
-    dirtySubmodulePaths: checkout.dirtySubmodulePaths,
+    ...copyInventoryFields(checkout),
   };
 }
 
 async function captureFingerprint(options) {
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
   const deadlineAt = Date.now() + (options.timeoutMs ?? DEFAULT_FINGERPRINT_TIMEOUT_MS);
-  const repoRoot = await gitText(
-    options.cwd,
-    ["rev-parse", "--show-toplevel"],
-    deadlineAt,
-    options.signal,
-  );
-  const headOid = await resolveHeadOid(repoRoot, deadlineAt, options.signal);
-  let baseOid = null;
-  if (options.scope === "branch") {
-    if (!headOid) {
-      throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
-    }
-    baseOid = await gitText(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--end-of-options",
-      `${options.base}^{commit}`,
-    ], deadlineAt, options.signal);
-  }
-  const reviewIgnoreRevision = options.scope === "branch" ? baseOid : headOid;
-  const exclusions = await resolveReviewExclusions({
-    revision: reviewIgnoreRevision,
-    explicitPaths: options.excludePaths,
-    readFileAtRevision: (revision, filePath) => readFileAtRevision(
-      repoRoot,
-      revision,
-      filePath,
-      deadlineAt,
-      options.signal,
-    ),
-  });
-  const result = options.scope === "working-tree"
+  const inspected = await inspectScope(options, fingerprintGitOptions(deadlineAt, options.signal));
+  const result = inspected.scope === "working-tree"
     ? await workingTreeFingerprint(
-      repoRoot,
-      headOid,
+      inspected.repoRoot,
+      inspected.headOid,
       new Set(),
       deadlineAt,
       options.signal,
-      exclusions.excludePaths,
+      inspected.excludePaths,
     )
-    : await branchFingerprint(
-      repoRoot,
-      headOid,
-      baseOid,
-      deadlineAt,
-      options.signal,
-      exclusions.excludePaths,
-      options.includeWorkingTree,
-    );
-  return { ...result, ...exclusions };
+    : await branchFingerprint(inspected, deadlineAt, options.signal);
+  return {
+    ...result,
+    excludePaths: inspected.excludePaths,
+    explicitExcludePaths: inspected.explicitExcludePaths,
+    reviewIgnorePaths: inspected.reviewIgnorePaths,
+    reviewIgnoreRevision: inspected.reviewIgnoreRevision,
+  };
 }
 
 async function main() {
