@@ -1,7 +1,6 @@
 // The nested Codex sandbox must permit its canonical Unix socket. The outer
 // runtime's verified namespace remains responsible for network confinement.
-import { runCommand } from "./review-context.mjs";
-import { remainingAdapterTime } from "./adapter-runtime.mjs";
+import { remainingTimeout, runCommand } from "./git-runtime.mjs";
 
 export const CHANNEL_PERMISSION = 'default_permissions="herdr_review"';
 export const CHANNEL_SETTINGS = Object.freeze([
@@ -19,7 +18,7 @@ export async function verifiedReadOnlyChannel(root, { deadlineAt, signal, enviro
       || credential !== "/run/orchestration/credential" || !task) throw new Error("Orchestration review requires its complete fixed channel binding.");
   const result = await runCommand("/usr/bin/python3", ["-B", "/opt/orchestration/communicate.py"], {
     input: JSON.stringify({ op: "context", task_id: task }), env: environment, signal,
-    timeoutMs: deadlineAt == null ? 10000 : Math.min(10000, remainingAdapterTime(deadlineAt)), maxBuffer: 16384,
+    timeoutMs: deadlineAt == null ? 10000 : Math.min(10000, remainingTimeout(deadlineAt, Infinity, "adapter exceeded its overall deadline")), maxBuffer: 16384,
   });
   const context = JSON.parse(result.stdout.toString("utf8"));
   if (context.protocol !== 1 || context.context_schema !== 1 || context.boundary !== "linux-namespaces"

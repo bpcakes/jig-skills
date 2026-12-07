@@ -1,17 +1,13 @@
 #!/usr/bin/env node
 
-import { readBrief } from "./review-brief.mjs";
-
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ReviewEvidence } from "./review-evidence.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
 import { resolveCodexCliOptions } from "./review-options.mjs";
-import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
-import { openTranscript } from "./review-transcript.mjs";
+import { CHANNEL_SETTINGS } from "./orchestration-channel.mjs";
 import {
   ambientSkills,
   instructionsLoaded,
@@ -21,20 +17,12 @@ import {
   renderPrompt,
 } from "./codex-session.mjs";
 
+import { runCommand } from "./review-context.mjs";
 import {
-  buildReviewPrompt,
-  collectReviewContext,
-  resolveScope,
-  runCommand,
-} from "./review-context.mjs";
-import {
-  assertSupportedAdapterPlatform,
-  assertScopeMatchesFingerprint,
   parseScopedArgs,
-  providerTimeout,
   remainingAdapterTime,
   runAdapterCli,
-  verifyScopeFingerprint,
+  runAdapterSession,
 } from "./adapter-runtime.mjs";
 
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -228,100 +216,75 @@ function parseCodexResult(lastMessagePath) {
 }
 
 async function runCodexReview(options, dependencies = {}) {
-  assertSupportedAdapterPlatform();
-  if (!options.expectedFingerprint) {
-    throw new Error("Codex review requires an expected scope fingerprint.");
-  }
-  options = {
-    ...options,
-    expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    ...resolveCodexCliOptions(options),
-  };
-  if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
-  const deadlineAt = Date.now() + options.timeoutMs;
-  const signal = dependencies.signal ?? null;
-  const initialFingerprint = await verifyScopeFingerprint(
+  return runAdapterSession({
+    label: "Codex",
     options,
-    options.expectedFingerprint,
-    deadlineAt,
-    signal,
-  );
-  const scope = await resolveScope(options, { deadlineAt, signal });
-  assertScopeMatchesFingerprint(scope, initialFingerprint);
-  options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-  const evidence = new ReviewEvidence({ deadlineAt, signal });
-  let record = null;
-  try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence });
-    if (dependencies.parseReport) evidence.requireComplete(context);
-    const prompt = buildReviewPrompt(scope, context, { taskBrief, tooling: "codex", orchestrationChannel: options.orchestrationChannel,
-      orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
-    const codexBin = dependencies.codexBin ?? process.env.JIG_CODEX_BIN ?? "codex";
-    // A cancelled run has already discarded its directory. The files below are
-    // Codex's own while it runs, so cancellation leaves them for cleanup().
-    signal?.throwIfAborted();
-    const lastMessagePath = path.join(evidence.directory, LAST_MESSAGE_FILE);
-    const { shim, privateHome } = writeShim(evidence.directory);
-    const launched = options.launcher !== "none";
-    // Without a launcher the shim is read by /bin/sh, so the evidence directory
-    // need not be executable; Jig has to exec it, so that path is probed first.
-    if (launched) await probeShim(shim, { deadlineAt, signal });
-    const codexArgs = buildCodexArgs(options, scope, lastMessagePath);
-    const launch = resolveProviderLaunch({
-      provider: "codex",
-      launcher: options.launcher,
-      executable: launched ? shim : "/bin/sh",
-      args: launched ? codexArgs : [shim, ...codexArgs],
-      inherited: process.env,
-      jigBin: dependencies.jigBin ?? null,
-    });
-    // JIG_CODEX_BIN makes Jig start the shim; the shim finds the real executable,
-    // the private home, and the session script through the JIG_REVIEW_*
-    // variables. Codex prefers an API key in the environment over a home's
-    // credentials, so under a launcher the keys are removed and the selected
-    // home is the only credential source.
-    const environment = childEnvironment(process.env, {
-      JIG_CODEX_BIN: shim,
-      ...shimVariables(codexBin, privateHome),
-      ...(launched ? Object.fromEntries(API_KEY_VARIABLES.map((name) => [name, null])) : {}),
-    });
-    const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
-    let transcript = Buffer.alloc(0);
-    let started = false;
-    // --json already puts every command Codex runs, with its output, on stdout;
-    // the durable record keeps that stream, not only the tail used on failure.
-    record = openTranscript(options.transcriptPath, { provider: "codex", kind: "event-stream" });
-    try {
-      await runCommand(launch.command, launch.args, {
-        cwd: scope.repoRoot,
-        input: prompt,
-        timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
-        maxBuffer: MAX_CODEX_OUTPUT_BYTES,
-        overflow: "truncate",
-        onStdout: (chunk) => {
-          if (chunk.length) started = true;
-          transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
-          record?.write(chunk);
-        },
-        signal,
-        env: gitEnvironment(environment),
+    dependencies,
+    normalizeOptions: resolveCodexCliOptions,
+    orchestration: true,
+    execute: async ({ options: opts, scope, evidence, deadlineAt, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
+      const prompt = buildPrompt({ tooling: "codex" });
+      const codexBin = dependencies.codexBin ?? process.env.JIG_CODEX_BIN ?? "codex";
+      // A cancelled run has already discarded its directory. The files below are
+      // Codex's own while it runs, so cancellation leaves them for cleanup().
+      signal?.throwIfAborted();
+      const lastMessagePath = path.join(evidence.directory, LAST_MESSAGE_FILE);
+      const { shim, privateHome } = writeShim(evidence.directory);
+      const launched = opts.launcher !== "none";
+      // Without a launcher the shim is read by /bin/sh, so the evidence directory
+      // need not be executable; Jig has to exec it, so that path is probed first.
+      if (launched) await probeShim(shim, { deadlineAt, signal });
+      const codexArgs = buildCodexArgs(opts, scope, lastMessagePath);
+      const launch = resolveProviderLaunch({
+        provider: "codex",
+        launcher: opts.launcher,
+        executable: launched ? shim : "/bin/sh",
+        args: launched ? codexArgs : [shim, ...codexArgs],
+        inherited: process.env,
+        jigBin: dependencies.jigBin ?? null,
       });
-    } catch (error) {
-      throw classifyFailure(error, transcript, started);
-    }
-    await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    let report;
-    try {
-      report = parseCodexResult(lastMessagePath);
-    } catch (error) {
-      throw classifyFailure(error, transcript, started);
-    }
-    return dependencies.parseReport ? dependencies.parseReport(evidence.structuredReport(report, context)) : evidence.annotateReport(report, context);
-  } finally {
-    record?.close();
-    evidence.cleanup();
-  }
+      // JIG_CODEX_BIN makes Jig start the shim; the shim finds the real executable,
+      // the private home, and the session script through the JIG_REVIEW_*
+      // variables. Codex prefers an API key in the environment over a home's
+      // credentials, so under a launcher the keys are removed and the selected
+      // home is the only credential source.
+      const environment = childEnvironment(process.env, {
+        JIG_CODEX_BIN: shim,
+        ...shimVariables(codexBin, privateHome),
+        ...(launched ? Object.fromEntries(API_KEY_VARIABLES.map((name) => [name, null])) : {}),
+      });
+      let transcript = Buffer.alloc(0);
+      let started = false;
+      // --json already puts every command Codex runs, with its output, on stdout;
+      // the durable record keeps that stream, not only the tail used on failure.
+      const record = startTranscript("codex", "event-stream");
+      try {
+        await runCommand(launch.command, launch.args, {
+          cwd: scope.repoRoot,
+          input: prompt,
+          timeoutMs: allocateProviderTimeout(),
+          maxBuffer: MAX_CODEX_OUTPUT_BYTES,
+          overflow: "truncate",
+          onStdout: (chunk) => {
+            if (chunk.length) started = true;
+            transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
+            record?.write(chunk);
+          },
+          signal,
+          env: gitEnvironment(environment),
+        });
+      } catch (error) {
+        throw classifyFailure(error, transcript, started);
+      }
+      return () => {
+        try {
+          return parseCodexResult(lastMessagePath);
+        } catch (error) {
+          throw classifyFailure(error, transcript, started);
+        }
+      };
+    },
+  });
 }
 
 runAdapterCli(import.meta.url, "codex-review", parseArgs, runCodexReview);
