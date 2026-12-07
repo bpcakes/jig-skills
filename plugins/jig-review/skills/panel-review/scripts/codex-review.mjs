@@ -9,8 +9,8 @@ import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { tailBuffer } from "./git-runtime.mjs";
-import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
-import { CODEX_CLI_EFFORTS } from "./review-options.mjs";
+import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
+import { resolveCodexCliOptions } from "./review-options.mjs";
 import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { openTranscript } from "./review-transcript.mjs";
 import {
@@ -184,24 +184,6 @@ function classifyFailure(error, transcript, started = null) {
   return error;
 }
 
-function normalizeModel(value) {
-  if (value == null) return null;
-  const model = String(value).trim();
-  if (!model) throw new Error("--model must not be blank.");
-  return model;
-}
-
-function normalizeEffort(value) {
-  if (value == null) return null;
-  const effort = String(value).trim().toLowerCase();
-  if (!CODEX_CLI_EFFORTS.has(effort)) {
-    throw new Error(
-      `Unsupported effort "${effort}". The Codex CLI accepts ${[...CODEX_CLI_EFFORTS].join(", ")}.`,
-    );
-  }
-  return effort;
-}
-
 function parseArgs(argv) {
   const options = {
     cwd: process.cwd(),
@@ -284,10 +266,7 @@ function parseArgs(argv) {
   }
   options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
   options.excludePaths = normalizeExcludePaths(options.excludePaths);
-  options.model = normalizeModel(options.model);
-  options.effort = normalizeEffort(options.effort);
-  options.launcher = normalizeLauncher(options.launcher, "--launcher");
-  return options;
+  return { ...options, ...resolveCodexCliOptions(options) };
 }
 
 // A read-only, ephemeral Codex session that uses the selected home's model
@@ -334,9 +313,7 @@ async function runCodexReview(options, dependencies = {}) {
   options = {
     ...options,
     expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    model: normalizeModel(options.model),
-    effort: normalizeEffort(options.effort),
-    launcher: normalizeLauncher(options.launcher, "--launcher"),
+    ...resolveCodexCliOptions(options),
   };
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
   const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
