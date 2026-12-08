@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, openSync, statSync } from "node:fs";
 import path from "node:path";
 import { localGitEnvironment } from "./git-environment.mjs";
 import { enforcedGit, gitStdio } from "./git-lease.mjs";
-import { filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
+import { decodeFilterNames, filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
 
 // Linux guarantees /proc/self/fd entries can preserve raw path bytes across
 // spawn. Other platforms degrade non-UTF-8 submodule coverage instead of
@@ -70,16 +70,21 @@ function remainingTimeout(
   return Math.min(maximum, remaining);
 }
 
+function abortReason(signal, cancelMessage) {
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error(cancelMessage), { cancelled: true });
+}
+
 function runCommand(command, args, options = {}) {
+  const label = options.label ?? command;
   const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const stdioDrainMs = options.stdioDrainMs ?? DEFAULT_STDIO_DRAIN_MS;
   const overflow = options.overflow ?? "error";
   const hasInput = options.input !== undefined;
-  const cancelError = () => (options.signal?.reason instanceof Error
-    ? options.signal.reason
-    : Object.assign(new Error(options.cancelMessage ?? `${command} failed: cancelled`), { cancelled: true }));
+  const cancelError = () => abortReason(options.signal, options.cancelMessage ?? `${label} failed: cancelled`);
 
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -88,7 +93,7 @@ function runCommand(command, args, options = {}) {
     }
     let directoryFd = null;
     let closedDirectoryFd = false;
-    let child;
+    let child = null;
     let settled = false;
     let terminalError = null;
     let killTimer = null;
@@ -121,10 +126,16 @@ function runCommand(command, args, options = {}) {
     const finish = (error = null) => {
       if (settled) return;
       settled = true;
-      if (error) signalProcessTree(child, "SIGKILL");
+      if (error && child) signalProcessTree(child, "SIGKILL");
       cleanup();
       if (error) {
-        error.stderr = error.stderr ?? tailText(stderr);
+        if (error !== options.signal?.reason) {
+          try {
+            if (error.stderr == null) error.stderr = tailText(stderr);
+          } catch {
+            // Preserve caller-owned or non-extensible errors untouched.
+          }
+        }
         reject(error);
         return;
       }
@@ -143,23 +154,23 @@ function runCommand(command, args, options = {}) {
       resolve({ stdout: Buffer.concat(stdout), truncated });
     };
     const closeStdio = () => {
-      child.stdin?.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
+      child?.stdin?.destroy();
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
     };
     const settlementError = () => terminalError
       ?? (exitCode === 0 && !stdoutEnded
-        ? commandError(command, "stdout did not finish before command settlement", { outputIncomplete: true })
+        ? commandError(label, "stdout did not finish before command settlement", { outputIncomplete: true })
         : null);
     const terminate = (error) => {
       if (!terminalError) terminalError = error;
-      signalProcessTree(child, "SIGTERM");
+      if (child) signalProcessTree(child, "SIGTERM");
       if (!killTimer) {
-        killTimer = setTimeout(() => signalProcessTree(child, "SIGKILL"), killGraceMs);
+        killTimer = setTimeout(() => { if (child) signalProcessTree(child, "SIGKILL"); }, killGraceMs);
       }
       if (!hardSettleTimer) {
         hardSettleTimer = setTimeout(() => {
-          signalProcessTree(child, "SIGKILL");
+          if (child) signalProcessTree(child, "SIGKILL");
           closeStdio();
           finish(terminalError);
         }, killGraceMs + stdioDrainMs);
@@ -172,7 +183,10 @@ function runCommand(command, args, options = {}) {
         if (!FD_DIRECTORY) {
           throw new Error("Raw-byte Git paths require /proc/self/fd or /dev/fd support.");
         }
-        directoryFd = openSync(options.cwd, "r");
+        directoryFd = openSync(
+          options.cwd,
+          fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+        );
       }
       const streams = [
         hasInput ? "pipe" : "ignore",
@@ -187,112 +201,127 @@ function runCommand(command, args, options = {}) {
         stdio: options.inheritGitLease ? gitStdio(streams) : streams,
         windowsHide: true,
       });
+      child.on("error", (error) => finish(spawnFailure(error, options.cwd)));
       timeoutTimer = setTimeout(
-        () => terminate(commandError(command, `timed out after ${timeoutMs} ms`, { timedOut: true })),
+        () => terminate(commandError(label, `timed out after ${timeoutMs} ms`, { timedOut: true })),
         timeoutMs,
       );
-    } catch (error) {
-      closeDirectoryFd();
-      reject(spawnFailure(error, options.cwd));
-      return;
-    }
-
-    child.stdout.on("data", (chunk) => {
-      if (terminalError) return;
-      try {
-        options.onStdout?.(chunk);
-      } catch (error) {
-        terminate(error);
-        return;
-      }
-      const remaining = Math.max(0, maxBuffer - stdoutBytes);
-      if (remaining > 0) {
-        const kept = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
-        stdout.push(Buffer.from(kept));
-        stdoutBytes += kept.length;
-      }
-      if (chunk.length > remaining) {
-        truncated = true;
-        if (overflow === "error") {
-          terminate(commandError(command, `output exceeded ${maxBuffer} bytes`, { outputLimit: true }));
+      child.stdout?.on("data", (chunk) => {
+        if (terminalError) return;
+        try {
+          options.onStdout?.(chunk);
+        } catch (error) {
+          terminate(error);
+          return;
         }
-      }
-    });
-    child.stdout.on("end", () => {
-      stdoutEnded = true;
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = tailBuffer(stderr, chunk);
-    });
-    child.on("error", (error) => finish(spawnFailure(error, options.cwd)));
-    child.on("exit", (code, signal) => {
-      exitSeen = true;
-      exitCode = code;
-      exitSignal = signal;
-      if (!drainTimer) {
-        drainTimer = setTimeout(() => {
-          const error = settlementError();
-          closeStdio();
-          finish(error);
-        }, stdioDrainMs);
-      }
-    });
-    child.on("close", (code, signal) => {
-      if (!exitSeen) {
+        const remaining = Math.max(0, maxBuffer - stdoutBytes);
+        if (remaining > 0) {
+          const kept = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+          stdout.push(Buffer.from(kept));
+          stdoutBytes += kept.length;
+        }
+        if (chunk.length > remaining) {
+          truncated = true;
+          if (overflow === "error") {
+            terminate(commandError(label, `output exceeded ${maxBuffer} bytes`, { outputLimit: true }));
+          }
+        }
+      });
+      child.stdout?.on("end", () => {
+        stdoutEnded = true;
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr = tailBuffer(stderr, chunk);
+      });
+      child.on("exit", (code, signal) => {
+        exitSeen = true;
         exitCode = code;
         exitSignal = signal;
-      }
-      finish(settlementError());
-    });
-    if (child.stdin) {
-      child.stdin.on("error", (error) => {
-        if (error.code !== "EPIPE") terminate(commandError(command, error.message));
+        if (!drainTimer) {
+          drainTimer = setTimeout(() => {
+            const error = settlementError();
+            signalProcessTree(child, "SIGKILL");
+            closeStdio();
+            finish(error);
+          }, stdioDrainMs);
+        }
       });
+      child.on("close", (code, signal) => {
+        if (!exitSeen) {
+          exitCode = code;
+          exitSignal = signal;
+        }
+        finish(settlementError());
+      });
+      child.stdin?.on("error", (error) => {
+        if (error.code !== "EPIPE") terminate(commandError(label, error.message));
+      });
+      options.signal?.addEventListener("abort", handleAbort, { once: true });
+      if (options.signal?.aborted) handleAbort();
+      else child.stdin?.end(options.input);
+    } catch (error) {
+      cleanup();
+      reject(spawnFailure(error, options.cwd));
     }
-    options.signal?.addEventListener("abort", handleAbort, { once: true });
-    if (options.signal?.aborted) handleAbort();
-    else child.stdin?.end(options.input);
   });
 }
 
 async function runGitCommand(cwd, args, options = {}) {
+  const label = `git ${args[0]}`;
+  const cancelMessage = options.cancelMessage ?? `${label} failed: cancelled`;
+  const checkSignal = () => {
+    if (options.signal?.aborted) throw abortReason(options.signal, cancelMessage);
+  };
+  const resolveTimeout = () => remainingTimeout(
+    options.deadlineAt,
+    options.timeoutMs ?? GIT_TIMEOUT_MS,
+    options.deadlineMessage,
+  );
+  checkSignal();
+  const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const settings = {
     cwd,
     env: localGitEnvironment(),
     inheritGitLease: true,
-    maxBuffer: options.maxBuffer ?? MAX_METADATA_BYTES,
+    maxBuffer,
     overflow: options.overflow ?? "error",
-    timeoutMs: options.timeoutMs ?? remainingTimeout(options.deadlineAt, GIT_TIMEOUT_MS, options.deadlineMessage),
     killGraceMs: options.killGraceMs,
     signal: options.signal,
-    cancelMessage: options.cancelMessage,
-    formatExitError: options.formatExitError
-      ? (code, sig, detail) => options.formatExitError(code, sig, detail, args)
-      : undefined,
+    cancelMessage,
   };
   let filterNames = "";
   if (enforcedGit()) {
     try {
-      filterNames = (await runCommand("git", gitSafetyArgs(filterConfigArgs), {
+      const probe = await runCommand("git", gitSafetyArgs(filterConfigArgs), {
         ...settings,
-        maxBuffer: Math.max(MAX_METADATA_BYTES, 1024 * 1024),
+        label: "git config",
+        timeoutMs: resolveTimeout(),
+        maxBuffer: Math.max(maxBuffer, 1024 * 1024),
         overflow: "error",
-        formatExitError: undefined,
-      })).stdout.toString("utf8");
+        formatExitError: options.formatExitError
+          ? (code, sig, detail) => options.formatExitError(code, sig, detail, filterConfigArgs)
+          : undefined,
+      });
+      filterNames = decodeFilterNames(probe.stdout);
     } catch (error) {
       if (error.exitCode !== 1) throw error;
     }
+    checkSignal();
   }
   return runCommand("git", gitSafetyArgs(args, filterNames), {
     ...settings,
-    timeoutMs: options.timeoutMs ?? remainingTimeout(options.deadlineAt, GIT_TIMEOUT_MS, options.deadlineMessage),
+    label,
+    timeoutMs: resolveTimeout(),
+    formatExitError: options.formatExitError
+      ? (code, sig, detail) => options.formatExitError(code, sig, detail, args)
+      : undefined,
     onStdout: options.onStdout,
   });
 }
 
 async function gitText(cwd, args, options = {}) {
   const result = await runGitCommand(cwd, args, options);
-  return result.stdout.toString("utf8").trim();
+  return result.stdout.toString("utf8").replace(/(?:\r?\n)+$/, "");
 }
 
 async function readFileAtRevision(repoRoot, revision, filePath, options = {}) {
@@ -303,7 +332,13 @@ async function readFileAtRevision(repoRoot, revision, filePath, options = {}) {
       options,
     )).stdout.toString("utf8");
   } catch (error) {
-    if (error.exitCode === 128) return null;
+    if (error.exitCode !== 128) throw error;
+    const entry = (await runGitCommand(
+      repoRoot,
+      ["ls-tree", "-z", revision, "--", filePath],
+      options,
+    )).stdout;
+    if (entry.length === 0) return null;
     throw error;
   }
 }
@@ -368,8 +403,8 @@ async function registeredSubmodulePaths(repoRoot, options = {}) {
     .map(({ value }) => (options.hex ? value.toString("hex") : value.toString("utf8"))));
 }
 
-function parseGitlinks(indexEntries) {
-  const entries = new Map();
+function parseGitlinks(indexEntries, { deduplicate = false } = {}) {
+  const entries = [];
   for (const entry of splitNull(indexEntries)) {
     const separator = entry.indexOf(9);
     if (separator < 0) continue;
@@ -377,9 +412,12 @@ function parseGitlinks(indexEntries) {
     if (!header.startsWith("160000 ")) continue;
     const relativePath = Buffer.from(entry.subarray(separator + 1));
     const oid = header.split(" ")[1];
-    entries.set(relativePath.toString("hex"), { oid, relativePath });
+    entries.push({ oid, relativePath });
   }
-  return [...entries.values()].sort((left, right) => Buffer.compare(left.relativePath, right.relativePath));
+  if (!deduplicate) return entries;
+  const byPath = new Map();
+  for (const item of entries) byPath.set(item.relativePath.toString("hex"), item);
+  return [...byPath.values()].sort((left, right) => Buffer.compare(left.relativePath, right.relativePath));
 }
 
 function sameFileState(left, right) {
@@ -398,15 +436,10 @@ function isWithin(target, parent, { strict = false } = {}) {
 }
 
 export {
-  DEFAULT_KILL_GRACE_MS,
-  DEFAULT_STDIO_DRAIN_MS,
-  GIT_TIMEOUT_MS,
-  MAX_ERROR_BYTES,
   MAX_METADATA_BYTES,
   gitText,
   isWithin,
   parseGitlinks,
-  parseNullConfigEntries,
   readFileAtRevision,
   registeredSubmodulePaths,
   remainingTimeout,
@@ -414,7 +447,6 @@ export {
   runCommand,
   runGitCommand,
   sameFileState,
-  signalProcessTree,
   splitNull,
   tailBuffer,
 };

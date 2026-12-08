@@ -8,13 +8,24 @@ import { enforcedGit } from "./git-lease.mjs";
 // its configured converters; hooks and filesystem monitors stay disabled.
 export const filterConfigArgs = ["config", "--null", "--name-only", "--get-regexp", "^filter\\."];
 
+export function decodeFilterNames(raw) {
+  if (!raw?.length) return "";
+  if (!Buffer.isBuffer(raw)) return String(raw);
+  const decoded = raw.toString("utf8");
+  if (!Buffer.from(decoded, "utf8").equals(raw)) {
+    throw new Error("Enforced Git cannot disable non-UTF-8 filter driver names.");
+  }
+  return decoded;
+}
+
 export function nonExecutingGitArgs(args, options) {
   let names = "";
   if (enforcedGit()) {
     try {
-      names = execFileSync("git", gitSafetyArgs(filterConfigArgs),
-        { ...options, input: undefined, encoding: "utf8", maxBuffer: 1024 * 1024,
-          timeout: Math.min(options?.timeout ?? 30000, 30000) }).toString();
+      const raw = execFileSync("git", gitSafetyArgs(filterConfigArgs),
+        { ...options, input: undefined, encoding: "buffer", maxBuffer: 1024 * 1024,
+          timeout: Math.min(options?.timeout ?? 30000, 30000) });
+      names = decodeFilterNames(raw);
     } catch (error) { if (error.status !== 1) throw error; }
   }
   return gitSafetyArgs(args, names);

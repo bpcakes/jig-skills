@@ -180,7 +180,7 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
     try {
       fileDescriptor = openSync(
         filePath,
-        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
       );
       const openedStat = fstatSync(fileDescriptor);
       if (!openedStat.isFile() || !sameFileState(expectedStat, openedStat)) {
@@ -380,7 +380,7 @@ async function hashTrackedSubmodules(
   signal = null,
   excludePaths = [],
 ) {
-  const entries = parseGitlinks(indexEntries);
+  const entries = parseGitlinks(indexEntries, { deduplicate: true });
   const registeredPaths = entries.length > 0
     ? await readRegisteredSubmodulePaths(repoRoot, { ...fingerprintGitOptions(deadlineAt, signal), hex: true })
     : new Set();

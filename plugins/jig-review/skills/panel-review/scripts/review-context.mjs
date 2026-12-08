@@ -258,6 +258,17 @@ function safeRepositoryPath(repoRoot, relativePath) {
   return resolved;
 }
 
+function hasSymlinkAncestor(repoRoot, relativePath) {
+  const segments = relativePath.split("/").slice(0, -1);
+  let current = path.resolve(repoRoot);
+  for (const segment of segments) {
+    if (!segment) continue;
+    current = path.join(current, segment);
+    if (lstatSync(current).isSymbolicLink()) return true;
+  }
+  return false;
+}
+
 function escapeMarkup(value) {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -363,6 +374,7 @@ async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) 
     include(displayPath, { omitted: reason });
   };
   let totalBytes = 0;
+  const realRepoRoot = realpathSync(repoRoot);
   for (const rawPath of splitNull(listed)) {
     remainingTimeout(options.deadlineAt);
     const relativePath = rawPath.toString("utf8");
@@ -374,6 +386,11 @@ async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) 
     const absolutePath = safeRepositoryPath(repoRoot, relativePath);
     let stat;
     try {
+      if (hasSymlinkAncestor(repoRoot, relativePath)
+        || !isWithin(realpathSync(path.dirname(absolutePath)), realRepoRoot)) {
+        omit(displayPath, "symlink-ancestor");
+        continue;
+      }
       stat = lstatSync(absolutePath);
     } catch (error) {
       omit(displayPath, error.code === "ENOENT" ? "disappeared-during-capture" : "metadata-read-failed");
@@ -415,7 +432,10 @@ async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) 
       }
       content = readBoundedFile(fileDescriptor, fileByteLimit);
       const after = fstatSync(fileDescriptor);
-      if (content.length > fileByteLimit || !sameFileState(before, after)) {
+      if (content.length > fileByteLimit
+        || !sameFileState(before, after)
+        || hasSymlinkAncestor(repoRoot, relativePath)
+        || !isWithin(realpathSync(path.dirname(absolutePath)), realRepoRoot)) {
         omit(displayPath, "changed-during-capture");
         continue;
       }
@@ -558,6 +578,7 @@ async function collectSubmoduleContexts(
     context.markIncomplete("non-UTF-8 submodule path omitted");
   }
 
+  const realRepoRoot = realpathSync(repoRoot);
   for (const { expectedOid, relativePath } of links.entries) {
     remainingTimeout(options.deadlineAt);
     const displayPath = displayPrefix ? `${displayPrefix}/${relativePath}` : relativePath;
@@ -567,6 +588,11 @@ async function collectSubmoduleContexts(
     const submoduleRoot = safeRepositoryPath(repoRoot, relativePath);
     let stat;
     try {
+      if (hasSymlinkAncestor(repoRoot, relativePath)) {
+        context.add(`Submodule ${displayPath}`, "[submodule resolves outside the repository]");
+        context.markIncomplete(`submodule ${displayPath} resolves outside the repository`);
+        continue;
+      }
       stat = lstatSync(submoduleRoot);
     } catch (error) {
       if (error?.code === "ENOENT") {
@@ -600,7 +626,14 @@ async function collectSubmoduleContexts(
         }
         continue;
       }
-    } catch {
+      if (!isWithin(canonicalRoot, realRepoRoot, { strict: true })) {
+        context.add(`Submodule ${displayPath}`, "[submodule resolves outside the repository]");
+        context.markIncomplete(`submodule ${displayPath} resolves outside the repository`);
+        continue;
+      }
+    } catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      if (error.timedOut || error.outputLimit || error.cancelled) throw error;
       context.add(`Submodule ${displayPath}`, "[submodule unavailable during context capture]");
       context.markIncomplete(`submodule ${displayPath} unavailable`);
       continue;
@@ -659,7 +692,8 @@ async function collectSubmoduleContexts(
         submoduleOptions,
       );
     } catch (error) {
-      if (error.timedOut || error.outputLimit) throw error;
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      if (error.timedOut || error.outputLimit || error.cancelled) throw error;
       context.add(`Submodule ${displayPath}`, "[submodule inspection failed]");
       context.markIncomplete(`submodule ${displayPath} inspection failed`);
     }
