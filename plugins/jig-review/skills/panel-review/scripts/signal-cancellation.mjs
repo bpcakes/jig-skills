@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 // Signal handling shared by the command-line entry points. Each of them runs
@@ -55,27 +56,42 @@ function installSignalCancellation({ subject = "process", settleMs = SIGNAL_SETT
   };
 }
 
+function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  const target = fileURLToPath(metaUrl);
+  if (path.resolve(process.argv[1]) === target) return true;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(target);
+  } catch {
+    return false;
+  }
+}
+
 function runCliMain(metaUrl, { subject, formatError, before, run }) {
-  if (!process.argv[1] || realpathSync(process.argv[1]) !== fileURLToPath(metaUrl)) return;
-  before?.();
-  const cancellation = installSignalCancellation({ subject });
-  Promise.resolve()
-    .then(() => run(cancellation.signal))
-    .then((output) => {
+  if (!isMainModule(metaUrl)) return;
+  (async () => {
+    let cancellation = null;
+    let parentSignal = null;
+    try {
+      before?.();
+      cancellation = installSignalCancellation({ subject });
+      const output = await run(cancellation.signal);
       if (output !== undefined) process.stdout.write(`${output}\n`);
-    })
-    .catch((error) => {
-      if (cancellation.parentSignal && !error.parentSignal) error.parentSignal = cancellation.parentSignal;
-      if (error.parentSignal) return error.parentSignal;
-      process.stderr.write(`${formatError(error)}\n`);
-      process.exitCode = error.timedOut ? 124 : 1;
-      return null;
-    })
-    .then((signal) => {
-      cancellation.dispose();
-      const finalSignal = signal ?? cancellation.parentSignal;
-      if (finalSignal) process.kill(process.pid, finalSignal);
-    });
+      parentSignal = cancellation.parentSignal;
+    } catch (thrown) {
+      const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+      parentSignal = cancellation?.parentSignal
+        ?? (thrown && typeof thrown === "object" ? thrown.parentSignal : null)
+        ?? null;
+      if (!parentSignal) {
+        process.stderr.write(`${formatError(error)}\n`);
+        process.exitCode = error.timedOut ? 124 : 1;
+      }
+    } finally {
+      cancellation?.dispose();
+    }
+    if (parentSignal) process.kill(process.pid, parentSignal);
+  })();
 }
 
 export { CANCELLATION_SIGNALS, installSignalCancellation, runCliMain };

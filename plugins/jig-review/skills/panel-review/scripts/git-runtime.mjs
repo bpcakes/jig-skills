@@ -521,6 +521,7 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
 }
 
 const DEFAULT_ADAPTER_TIMEOUT_MS = 28 * 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function parseScopedArgs(argv, {
   defaults = {},
@@ -535,10 +536,10 @@ function parseScopedArgs(argv, {
     scope: null,
     base: null,
     includeWorkingTree: false,
+    ...defaults,
     ...(requireFingerprint ? { expectedFingerprint: null } : {}),
     timeoutMs,
     excludePaths: [],
-    ...defaults,
   };
   const valueFlags = new Map([
     ["--cwd", "cwd"],
@@ -571,8 +572,8 @@ function parseScopedArgs(argv, {
     if (argument === "--exclude-path") options.excludePaths.push(value);
     else if (argument === "--timeout-ms") {
       options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) {
-        throw new Error("--timeout-ms must be a positive integer.");
+      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_TIMEOUT_MS) {
+        throw new Error(`--timeout-ms must be a positive integer of at most ${MAX_TIMEOUT_MS}.`);
       }
     } else {
       options[valueFlags.get(argument)] = value;
@@ -600,7 +601,6 @@ function parseScopedArgs(argv, {
 }
 
 export {
-  DEFAULT_ADAPTER_TIMEOUT_MS,
   MAX_METADATA_BYTES,
   decodeSingleLinePath,
   gitText,

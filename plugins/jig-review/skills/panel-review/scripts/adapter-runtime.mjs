@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { DEFAULT_ADAPTER_TIMEOUT_MS, parseScopedArgs } from "./git-runtime.mjs";
+import { parseScopedArgs } from "./git-runtime.mjs";
 import { sweepStaleEvidence } from "./review-evidence.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { installSignalCancellation, runCliMain } from "./signal-cancellation.mjs";
@@ -105,7 +105,6 @@ function runAdapterCli(metaUrl, name, parseArgs, runReview) {
 }
 
 export {
-  DEFAULT_ADAPTER_TIMEOUT_MS,
   assertCompleteFingerprint,
   assertScopeMatchesFingerprint,
   adapterTimeoutError,
