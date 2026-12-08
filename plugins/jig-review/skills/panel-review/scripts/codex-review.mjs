@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gitEnvironment } from "./git-environment.mjs";
@@ -209,10 +209,38 @@ function buildCodexArgs(options, scope, lastMessagePath) {
 }
 
 function parseCodexResult(lastMessagePath) {
-  if (!existsSync(lastMessagePath)) throw new Error("Codex did not write a final message.");
-  const report = readFileSync(lastMessagePath, "utf8").trim();
-  if (!report) throw new Error("Codex returned no review output.");
-  return report;
+  let fd;
+  try {
+    fd = openSync(lastMessagePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("Codex did not write a final message.");
+    if (error.code === "ELOOP" || error.code === "EMLINK") throw new Error("Codex final message must be a regular file.");
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Codex final message must be a regular file.");
+    if (stat.size > MAX_CODEX_OUTPUT_BYTES) {
+      throw new Error(`Codex final message exceeded ${MAX_CODEX_OUTPUT_BYTES} bytes.`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunk = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, MAX_CODEX_OUTPUT_BYTES + 1 - total), null);
+      if (!count) break;
+      total += count;
+      if (total > MAX_CODEX_OUTPUT_BYTES) {
+        throw new Error(`Codex final message exceeded ${MAX_CODEX_OUTPUT_BYTES} bytes.`);
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
+    }
+    const report = Buffer.concat(chunks, total).toString("utf8").trim();
+    if (!report) throw new Error("Codex returned no review output.");
+    return report;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 async function runCodexReview(options, dependencies = {}) {

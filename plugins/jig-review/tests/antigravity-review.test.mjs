@@ -253,6 +253,20 @@ test("files the caller grants are readable beside the repository", () => {
     buildAntigravitySettings({ shell: "none" }, scope, { readPaths: log, platform: "linux" }).permissions.allow,
     ["read_file(/work/worktrees/feature)"],
   );
+  // Existing directories and symlinks are never granted as file read rules.
+  const extraDir = mkdtempSync(path.join(os.tmpdir(), "jig-antigravity-read-"));
+  try {
+    const file = path.join(extraDir, "out.log");
+    const link = path.join(extraDir, "out-link.log");
+    writeFileSync(file, "ok\n");
+    symlinkSync(file, link);
+    assert.deepEqual(
+      buildAntigravitySettings({ shell: "none" }, scope, { readPaths: [extraDir, link, file], platform: "linux" }).permissions.allow,
+      ["read_file(/work/worktrees/feature)", ...new Set([`read_file(${file})`, `read_file(${realpathSync(file)})`])],
+    );
+  } finally {
+    rmSync(extraDir, { recursive: true, force: true });
+  }
 });
 
 test("Antigravity adapter resolves its model and shell and validates the scope", () => {
@@ -817,4 +831,26 @@ test("a failing CLI's JSON error classifies the failure", async (t) => {
     cwd: repo, scope: "working-tree", base: null, expectedFingerprint: await workingTreeFingerprint(repo), timeoutMs: 5_000,
   }, { antigravityBin: failing }), (error) => /reported "ERROR": quota exceeded/.test(error.message)
     && error.exitCode === 1 && failureResult(error).retryable === false);
+});
+
+test("Antigravity fails closed when TMPDIR lies inside a bare or git-dir location", async (t) => {
+  const repo = makeRepository();
+  const other = makeRepository();
+  const captureDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-antigravity-gitdir-"));
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+    rmSync(captureDirectory, { recursive: true, force: true });
+  });
+  const gitSubdir = path.join(other, ".git", "tmp-scratch");
+  mkdirSync(gitSubdir);
+  const capturePath = path.join(captureDirectory, "capture.json");
+  const fake = writeFakeAntigravity(captureDirectory);
+  const expectedFingerprint = await workingTreeFingerprint(repo);
+  setEnvironment(t, { FAKE_ANTIGRAVITY_CAPTURE: capturePath, TMPDIR: gitSubdir });
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
+  );
+  assert.equal(existsSync(capturePath), false, "provider must not launch when worktree check fails with non-outside-repo exit 128");
 });

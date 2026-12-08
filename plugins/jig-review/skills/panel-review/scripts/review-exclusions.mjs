@@ -8,7 +8,7 @@ function pathError(source, message) {
 function normalizeExcludePath(value, source = "--exclude-path") {
   let normalized = String(value).trim();
   if (!normalized) throw pathError(source, "path must not be blank");
-  if (normalized.includes("\0") || normalized.includes("\n") || normalized.includes("\r")) {
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(normalized)) {
     throw pathError(source, "path must be a single text line");
   }
   if (normalized.startsWith("!")) {

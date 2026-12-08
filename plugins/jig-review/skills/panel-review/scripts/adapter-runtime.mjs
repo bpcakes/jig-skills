@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { parseScopedArgs } from "./git-runtime.mjs";
+import { normalizeExpectedFingerprint, normalizeTimeoutMs, parseScopedArgs } from "./git-runtime.mjs";
 import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { readBrief } from "./review-brief.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "./review-context.mjs";
@@ -118,19 +118,23 @@ async function runAdapterSession({
   execute,
 }) {
   assertSupportedAdapterPlatform();
-  if (!options.expectedFingerprint) {
-    throw new Error(`${label} review requires an expected scope fingerprint.`);
-  }
+  const rawOptions = options && typeof options === "object" ? options : {};
+  const expectedFingerprint = normalizeExpectedFingerprint(
+    rawOptions.expectedFingerprint,
+    `${label} review requires an expected scope fingerprint.`,
+  );
+  const timeoutMs = normalizeTimeoutMs(rawOptions.timeoutMs);
   options = {
-    ...options,
-    expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    ...normalizeOptions(options),
+    ...rawOptions,
+    ...normalizeOptions(rawOptions),
+    expectedFingerprint,
+    timeoutMs,
   };
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) {
     throw new Error("--task-brief and --task-brief-hash must be supplied together.");
   }
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const deadlineAt = Date.now() + options.timeoutMs;
+  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const signal = dependencies.signal ?? null;
   const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
   const scope = await resolveScope(options, { deadlineAt, signal });
@@ -140,11 +144,18 @@ async function runAdapterSession({
   }
   const evidence = new ReviewEvidence({ deadlineAt, signal });
   let transcript = null;
+  let transcriptStarted = false;
   const startTranscript = (provider, kind) => {
+    if (transcriptStarted) {
+      throw new Error("Review transcript has already been started for this session.");
+    }
     transcript = openTranscript(options.transcriptPath, { provider, kind });
+    transcriptStarted = true;
     return transcript;
   };
   const allocateProviderTimeout = () => (dependencies.providerTimeout ?? providerTimeout)(deadlineAt, options.timeoutMs);
+  let primaryError;
+  let failed = false;
   try {
     const prepared = prepare ? await prepare({ options, scope, evidence, deadlineAt, signal }) : undefined;
     const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
@@ -172,13 +183,39 @@ async function runAdapterSession({
       allocateProviderTimeout,
     });
     await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    const report = typeof getReport === "function" ? getReport() : getReport;
+    const report = await (typeof getReport === "function" ? getReport() : getReport);
     return dependencies.parseReport
       ? dependencies.parseReport(evidence.structuredReport(report, context))
       : evidence.annotateReport(report, context);
+  } catch (error) {
+    failed = true;
+    primaryError = error;
+    throw error;
   } finally {
-    transcript?.close();
-    cleanupEvidence(evidence);
+    let cleanupError = null;
+    try {
+      transcript?.close();
+    } catch (error) {
+      cleanupError = error;
+    }
+    try {
+      cleanupEvidence(evidence);
+    } catch (error) {
+      cleanupError ??= error;
+    }
+    if (cleanupError) {
+      if (failed) {
+        try {
+          if (primaryError && typeof primaryError === "object" && primaryError.cleanupError == null) {
+            primaryError.cleanupError = cleanupError;
+          }
+        } catch {
+          // Preserve non-extensible primary errors untouched.
+        }
+      } else {
+        throw cleanupError;
+      }
+    }
   }
 }
 

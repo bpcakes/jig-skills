@@ -3,6 +3,7 @@
 import {
   accessSync,
   constants,
+  lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
@@ -85,12 +86,21 @@ function readableDirectories(directories) {
   return withRealPaths(directories).map(rulePath);
 }
 
+function regularOrAbsent(file) {
+  try {
+    return lstatSync(file).isFile();
+  } catch (error) {
+    return error.code === "ENOENT";
+  }
+}
+
 // Files outside the repository that the caller lets the reviewer open, such as
 // the validation logs a review-fix controller keeps in its run directory. One
 // that a rule cannot name stays unreadable instead of failing the review, and
 // a path that holds the repository is never granted: a read rule is recursive.
 function grantedReadPaths(paths, repoRoot) {
   return [...new Set(Array.isArray(paths) ? paths : [])].filter((file) => typeof file === "string" && path.isAbsolute(file)
+    && regularOrAbsent(file)
     && withRealPaths([file]).every((form) => !RULE_SYNTAX.test(form) && !isWithin(form, repoRoot) && !isWithin(repoRoot, form)));
 }
 
@@ -112,9 +122,17 @@ function assertOutsideRepository(directory, repoRoot) {
 async function assertOutsideWorkTrees(directory, options) {
   let toplevel = "";
   try {
-    toplevel = await gitText(directory, ["rev-parse", "--show-toplevel"], options);
+    toplevel = await gitText(directory, ["rev-parse", "--show-toplevel"], {
+      ...options,
+      env: { LC_ALL: "C", LANGUAGE: "" },
+    });
   } catch (error) {
-    if (error.exitCode === 128) return;
+    if (error.exitCode === 128 && /^fatal: not a git repository\b/m.test(error.stderr ?? "")) return;
+    if (error.exitCode === 128) {
+      throw isolationError(
+        `Could not confirm the temporary directory ${JSON.stringify(path.dirname(directory))} is outside a Git work tree (${error.stderr || error.message}). Set TMPDIR outside every checkout.`,
+      );
+    }
     throw error;
   }
   if (toplevel) {
@@ -413,7 +431,6 @@ function removeEvidence(evidence) {
   try {
     evidence.cleanup();
   } catch {
-    process.removeListener("exit", evidence.cleanup);
     let entries = [];
     try {
       entries = readdirSync(evidence.directory);
