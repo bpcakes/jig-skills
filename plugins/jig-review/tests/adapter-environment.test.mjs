@@ -74,6 +74,9 @@ test("evidence metadata must match every pinned scope field", () => {
   }
   assert.throws(() => assertScopeMatchesFingerprint(scope, { ...pinned, repoRoot: process.cwd() }), /does not match/);
   assert.throws(() => assertScopeMatchesFingerprint(scope, { ...pinned, complete: false, issues: ["unavailable submodule"] }), error => error.code === "CAPTURE_INCOMPLETE" && !error.scopeChanged && /unavailable submodule/.test(error.message));
+  const committedOnly = { ...scope, includeWorkingTree: false };
+  assert.doesNotThrow(() => assertScopeMatchesFingerprint(committedOnly, { ...committedOnly, complete: true, checkoutClean: true }));
+  assert.throws(() => assertScopeMatchesFingerprint(committedOnly, { ...committedOnly, complete: true, checkoutClean: false }), /clean checkout/);
 });
 
 for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} rejects an unavailable submodule as incomplete capture, without launching the provider`, async t => {

@@ -294,6 +294,7 @@ async function hashPathStates(
         const digest = await hashFile(filePath, stat, deadlineAt, signal);
         hashField(hash, `${label}-content-sha256`, digest);
       } catch (error) {
+        if (signal?.aborted) throw signal.reason ?? error;
         if (error.timedOut || error.cancelled) throw error;
         const reason = pathIssueReason(error);
         hashField(hash, `${label}-issue`, Buffer.from(reason));
@@ -399,6 +400,15 @@ function copyInventoryFields(checkout) {
   return output;
 }
 
+function hasSymlinkAncestorBuffer(repoRoot, relativePath) {
+  for (let slash = relativePath.indexOf(0x2f); slash !== -1; slash = relativePath.indexOf(0x2f, slash + 1)) {
+    if (slash === 0) continue;
+    const ancestor = absoluteBufferPath(repoRoot, relativePath.subarray(0, slash));
+    if (lstatSync(ancestor).isSymbolicLink()) return true;
+  }
+  return false;
+}
+
 async function hashTrackedSubmodules(
   hash,
   repoRoot,
@@ -439,10 +449,22 @@ async function hashTrackedSubmodules(
     const submodulePath = childRepositoryPath(repoRoot, relativePath);
     let stat;
     try {
+      if (hasSymlinkAncestorBuffer(repoRoot, relativePath)) {
+        hashField(hash, "submodule-state", Buffer.from("outside-repository"));
+        issues.push({ path: displayPath, reason: "submodule-outside-repository" });
+        hasChanges = true;
+        continue;
+      }
       stat = lstatSync(submodulePath);
     } catch (error) {
       if (error?.code === "ENOENT") {
         recordMissingWorktree(relativePath, displayPath, "absent");
+        continue;
+      }
+      if (error?.code === "ENOTDIR") {
+        hashField(hash, "submodule-state", Buffer.from("not-directory"));
+        issues.push({ path: displayPath, reason: "submodule-path-not-directory" });
+        hasChanges = true;
         continue;
       }
       throw error;
@@ -496,6 +518,7 @@ async function hashTrackedSubmodules(
         path: issue.path ? `${displayPath}/${issue.path}` : displayPath,
       })));
     } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
       if (error.timedOut || error.outputLimit || error.cancelled) throw error;
       hashField(hash, "submodule-state", Buffer.from("unavailable"));
       issues.push({ path: displayPath, reason: "submodule-unavailable" });
@@ -503,6 +526,7 @@ async function hashTrackedSubmodules(
     }
   }
 
+  for (const key of INVENTORY_KEYS) inventories[key].paths.sort();
   return { hasChanges, submoduleCount, issues, inventories };
 }
 
@@ -677,7 +701,11 @@ async function branchFingerprint(
 
 async function captureFingerprint(options) {
   const deadlineAt = Date.now() + (options.timeoutMs ?? DEFAULT_FINGERPRINT_TIMEOUT_MS);
-  const inspected = await inspectScope(options, fingerprintGitOptions(deadlineAt, options.signal));
+  const inspected = await inspectScope(
+    options,
+    fingerprintGitOptions(deadlineAt, options.signal),
+    { resolveExclusionsBeforeMergeBase: true },
+  );
   const result = inspected.scope === "working-tree"
     ? await workingTreeFingerprint(
       inspected.repoRoot,

@@ -467,3 +467,62 @@ test("repository directory name with a trailing space is preserved during captur
   assert.equal(capture.complete, true);
   assert.equal(path.basename(capture.repoRoot), "repo ");
 });
+
+test("direct capture rejects invalid scope, preserves plain abort reasons, and handles symlink/ENOTDIR gitlink ancestors", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-fp-edge-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const outside = path.join(root, "outside");
+  mkdirSync(repo); mkdirSync(outside);
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "a.txt"), "1\n");
+  git(repo, ["add", "."]); git(repo, ["commit", "-qm", "init"]);
+  const head = git(repo, ["rev-parse", "HEAD"]);
+
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "auto", base: "HEAD" }),
+    /--scope must be working-tree or branch/,
+  );
+
+  // Plain Error abort reason (no .cancelled property) during hashing must propagate.
+  writeFileSync(path.join(repo, "blob.bin"), Buffer.alloc(1024 * 1024, 2));
+  const originalCreateReadStream = fs.createReadStream;
+  const controller = new AbortController();
+  const plainReason = new Error("plain caller abort");
+  fs.createReadStream = (...args) => {
+    const stream = originalCreateReadStream(...args);
+    queueMicrotask(() => controller.abort(plainReason));
+    return stream;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.createReadStream = originalCreateReadStream; syncBuiltinESMExports(); });
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "working-tree", signal: controller.signal }),
+    (error) => error === plainReason,
+  );
+  fs.createReadStream = originalCreateReadStream;
+  syncBuiltinESMExports();
+  rmSync(path.join(repo, "blob.bin"));
+
+  // Symlink ancestor on a gitlink records submodule-outside-repository instead of recursing outside.
+  const extSub = path.join(outside, "sub");
+  mkdirSync(extSub);
+  git(extSub, ["init", "-q", "-b", "main"]);
+  git(extSub, ["config", "user.name", "Test"]); git(extSub, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(extSub, "secret.txt"), "x\n");
+  git(extSub, ["add", "."]); git(extSub, ["commit", "-qm", "ext"]);
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${git(extSub, ["rev-parse", "HEAD"])},vendor/sub`]);
+  symlinkSync(outside, path.join(repo, "vendor"));
+  const viaSymlink = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(viaSymlink.complete, false);
+  assert.ok(viaSymlink.issues.some((issue) => issue.path === "vendor/sub" && issue.reason === "submodule-outside-repository"));
+
+  // Non-directory ancestor (ENOTDIR) records submodule-path-not-directory instead of throwing.
+  rmSync(path.join(repo, "vendor"));
+  writeFileSync(path.join(repo, "vendor"), "regular-file\n");
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${head},vendor/sub`]);
+  const viaFile = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(viaFile.complete, false);
+  assert.ok(viaFile.issues.some((issue) => issue.path === "vendor/sub" && issue.reason === "submodule-path-not-directory"));
+});

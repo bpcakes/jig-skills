@@ -443,7 +443,10 @@ function scopeLabel(scope) {
   return `branch changes ${scope.mergeBaseOid}..${scope.headOid} (base ${scope.baseOid})${scope.includeWorkingTree ? " plus staged, unstaged, untracked, and initialized submodule changes" : ""}`;
 }
 
-async function inspectScope(options, gitOptions = {}, { requireCleanBranch = false } = {}) {
+async function inspectScope(options, gitOptions = {}, { requireCleanBranch = false, resolveExclusionsBeforeMergeBase = false } = {}) {
+  if (!["working-tree", "branch"].includes(options.scope)) {
+    throw new Error("--scope must be working-tree or branch.");
+  }
   if (options.includeWorkingTree && options.scope !== "branch") {
     throw new Error("--include-working-tree requires branch scope.");
   }
@@ -451,6 +454,12 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
   const headOid = await resolveHeadOid(repoRoot, gitOptions);
   let baseOid = null;
   let mergeBaseOid = null;
+  const loadExclusions = (revision) => resolveReviewExclusions({
+    revision,
+    explicitPaths: options.excludePaths,
+    readFileAtRevision: (rev, filePath) => readFileAtRevision(repoRoot, rev, filePath, gitOptions),
+  });
+  let exclusions = null;
   if (options.scope === "branch") {
     if (!headOid) {
       throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
@@ -472,13 +481,10 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
       }
     }
     baseOid = await gitText(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`], gitOptions);
+    if (resolveExclusionsBeforeMergeBase) exclusions = await loadExclusions(baseOid);
     mergeBaseOid = await gitText(repoRoot, ["merge-base", headOid, baseOid], gitOptions);
   }
-  const exclusions = await resolveReviewExclusions({
-    revision: options.scope === "branch" ? baseOid : headOid,
-    explicitPaths: options.excludePaths,
-    readFileAtRevision: (revision, filePath) => readFileAtRevision(repoRoot, revision, filePath, gitOptions),
-  });
+  exclusions ??= await loadExclusions(options.scope === "branch" ? baseOid : headOid);
   return {
     scope: options.scope,
     repoRoot,
@@ -496,10 +502,8 @@ export {
   inspectScope,
   isWithin,
   parseGitlinks,
-  readFileAtRevision,
   registeredSubmodulePaths,
   remainingTimeout,
-  resolveHeadOid,
   runCommand,
   runGitCommand,
   sameFileState,
