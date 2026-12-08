@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
+import { isWithin } from "./git-runtime.mjs";
 import { childEnvironment } from "./provider-launch.mjs";
 import { openTranscript } from "./review-transcript.mjs";
 
@@ -147,13 +148,6 @@ function rulePath(directory) {
     throw isolationError(`permission rules cannot name the path ${JSON.stringify(directory)}; it contains rule syntax.`);
   }
   return directory;
-}
-
-function isWithin(directory, parent) {
-  const relative = path.relative(parent, directory);
-  // A name may itself begin with two dots; only a ".." segment leaves the parent.
-  return relative === ""
-    || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 // Each directory as given and as the filesystem resolves it. One that cannot be

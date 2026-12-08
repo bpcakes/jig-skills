@@ -427,3 +427,43 @@ test("cancellation or a deadline that arrives while a file is hashed fails the c
   // The repository is captured normally once nothing interrupts it.
   assert.equal((await captureFingerprint({ cwd: repo, scope: "working-tree" })).complete, true);
 });
+
+test("frozen abort reasons and already-aborted signals with elapsed deadlines reject with the caller reason", async (t) => {
+  const repo = makeRepository();
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+
+  const preAborted = new AbortController();
+  const frozenPre = Object.freeze(new Error("already cancelled"));
+  preAborted.abort(frozenPre);
+  await assert.rejects(
+    runFingerprintGit(repo, ["status"], Date.now() - 1_000, preAborted.signal),
+    (error) => error === frozenPre,
+  );
+
+  const inFlight = new AbortController();
+  const frozenLive = Object.freeze(new Error("cancelled in flight"));
+  const helperPath = path.join(repo, "sleep.cjs");
+  writeFileSync(helperPath, "setInterval(() => {}, 1000);\n");
+  const alias = `alias.wait=!${JSON.stringify(process.execPath)} ${JSON.stringify(helperPath)}`;
+  setTimeout(() => inFlight.abort(frozenLive), 50);
+  await assert.rejects(
+    runFingerprintGit(repo, ["-c", alias, "wait"], Date.now() + 5_000, inFlight.signal),
+    (error) => error === frozenLive,
+  );
+});
+
+test("repository directory name with a trailing space is preserved during capture", async (t) => {
+  const parent = mkdtempSync(path.join(os.tmpdir(), "jig-trailing-space-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const repo = path.join(parent, "repo ");
+  mkdirSync(repo);
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test User"]);
+  git(repo, ["config", "user.email", "test@example.com"]);
+  writeFileSync(path.join(repo, "a.txt"), "1\n");
+  git(repo, ["add", "."]);
+  git(repo, ["commit", "-q", "-m", "initial"]);
+  const capture = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(capture.complete, true);
+  assert.equal(path.basename(capture.repoRoot), "repo ");
+});
