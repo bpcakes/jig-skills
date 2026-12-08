@@ -502,7 +502,7 @@ async function collectWorkingTreeRepository(context, repoRoot, label, options = 
   const shared = ["--no-ext-diff", "--no-textconv", "--find-renames"];
   const staged = await boundedDiff(
     repoRoot,
-    ["diff", "--cached", "--submodule=diff", ...shared, ...pathspec],
+    ["diff", "--cached", "--ignore-submodules=none", "--submodule=diff", ...shared, ...pathspec],
     { ...options, evidenceTitle: `${label} staged diff` },
   );
   const unstaged = await boundedDiff(
@@ -735,6 +735,7 @@ async function collectReviewContext(scope, options = {}) {
         "diff",
         "--name-status",
         "--no-renames",
+        "--ignore-submodules=none",
         range,
         ...gitPathspec(options.excludePaths),
       ],
@@ -747,6 +748,7 @@ async function collectReviewContext(scope, options = {}) {
       "diff",
       "--no-ext-diff",
       "--no-textconv",
+      "--ignore-submodules=none",
       "--submodule=diff",
       "--find-renames",
       range,

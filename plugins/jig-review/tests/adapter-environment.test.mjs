@@ -77,6 +77,7 @@ test("evidence metadata must match every pinned scope field", () => {
   const committedOnly = { ...scope, includeWorkingTree: false };
   assert.doesNotThrow(() => assertScopeMatchesFingerprint(committedOnly, { ...committedOnly, complete: true, checkoutClean: true }));
   assert.throws(() => assertScopeMatchesFingerprint(committedOnly, { ...committedOnly, complete: true, checkoutClean: false }), /clean checkout/);
+  assert.throws(() => assertScopeMatchesFingerprint(committedOnly, { ...committedOnly, complete: true }), /clean checkout/);
 });
 
 for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} rejects an unavailable submodule as incomplete capture, without launching the provider`, async t => {

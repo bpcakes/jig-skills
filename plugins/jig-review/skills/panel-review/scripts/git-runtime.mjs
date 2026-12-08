@@ -320,9 +320,23 @@ async function runGitCommand(cwd, args, options = {}) {
   });
 }
 
+function decodeSingleLinePath(buffer, label = "repository root") {
+  let end = buffer.length;
+  if (end > 0 && buffer[end - 1] === 10) {
+    end -= 1;
+    if (end > 0 && buffer[end - 1] === 13) end -= 1;
+  }
+  const trimmed = buffer.subarray(0, end);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(trimmed);
+  } catch {
+    throw new Error(`${label} path is not valid UTF-8.`);
+  }
+}
+
 async function gitText(cwd, args, options = {}) {
   const result = await runGitCommand(cwd, args, options);
-  return result.stdout.toString("utf8").replace(/(?:\r?\n)+$/, "");
+  return result.stdout.toString("utf8").replace(/\r?\n$/, "");
 }
 
 async function readFileAtRevision(repoRoot, revision, filePath, options = {}) {
@@ -410,9 +424,11 @@ function parseGitlinks(indexEntries, { deduplicate = false } = {}) {
     const separator = entry.indexOf(9);
     if (separator < 0) continue;
     const header = entry.subarray(0, separator).toString("ascii");
-    if (!header.startsWith("160000 ")) continue;
+    const parts = header.split(" ");
+    const offset = parts.length === 4 ? 1 : 0;
+    if (parts[offset] !== "160000") continue;
     const relativePath = Buffer.from(entry.subarray(separator + 1));
-    const oid = header.split(" ")[1];
+    const oid = parts[offset + 1];
     entries.push({ oid, relativePath });
   }
   if (!deduplicate) return entries;
@@ -447,10 +463,18 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
   if (!["working-tree", "branch"].includes(options.scope)) {
     throw new Error("--scope must be working-tree or branch.");
   }
+  if (options.includeWorkingTree != null && typeof options.includeWorkingTree !== "boolean") {
+    throw new Error("--include-working-tree must be a boolean.");
+  }
   if (options.includeWorkingTree && options.scope !== "branch") {
     throw new Error("--include-working-tree requires branch scope.");
   }
-  const repoRoot = await gitText(options.cwd, ["rev-parse", "--show-toplevel"], gitOptions);
+  if (options.scope === "branch" && (typeof options.base !== "string" || !options.base.trim())) {
+    throw new Error("Branch scope requires --base.");
+  }
+  const repoRoot = decodeSingleLinePath(
+    (await runGitCommand(options.cwd, ["rev-parse", "--show-toplevel"], gitOptions)).stdout,
+  );
   const headOid = await resolveHeadOid(repoRoot, gitOptions);
   let baseOid = null;
   let mergeBaseOid = null;
@@ -498,6 +522,7 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
 
 export {
   MAX_METADATA_BYTES,
+  decodeSingleLinePath,
   gitText,
   inspectScope,
   isWithin,
