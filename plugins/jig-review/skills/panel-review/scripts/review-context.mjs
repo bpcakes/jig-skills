@@ -499,7 +499,7 @@ async function collectWorkingTreeRepository(context, repoRoot, label, options = 
   context.addEvidence(`${label} status`, status.text);
   if (status.truncated) context.markIncomplete(`${label} status metadata truncated`);
 
-  const shared = ["--no-ext-diff", "--no-textconv", "--find-renames"];
+  const shared = ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames"];
   const staged = await boundedDiff(
     repoRoot,
     ["diff", "--cached", "--ignore-submodules=none", "--submodule=diff", ...shared, ...pathspec],
@@ -649,6 +649,7 @@ async function collectSubmoduleContexts(
       if (actualOid !== expectedOid) {
         const commitDiff = await boundedDiff(submoduleRoot, [
           "diff",
+          "--no-color",
           "--no-ext-diff",
           "--no-textconv",
           "--find-renames",
@@ -746,6 +747,7 @@ async function collectReviewContext(scope, options = {}) {
 
     const diff = await boundedDiff(scope.repoRoot, [
       "diff",
+      "--no-color",
       "--no-ext-diff",
       "--no-textconv",
       "--ignore-submodules=none",

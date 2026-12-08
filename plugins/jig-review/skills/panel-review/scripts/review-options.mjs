@@ -106,44 +106,58 @@ function resolveClaudeOptions({
   fileAccess = "restricted",
   configDir = null,
   launcher = null,
-} = {}, prefix = "--claude-") {
+} = {}, prefix = "--claude-", { allowEmptyEffort = false } = {}) {
   const adapter = prefix === "--";
-  const resolvedConfigDir = normalizeClaudeConfigDir(configDir, `${prefix}config-dir`);
-  const resolvedLauncher = normalizeLauncher(launcher, `${prefix}launcher`);
-  if (resolvedLauncher !== "none" && resolvedConfigDir != null) {
-    throw new Error(`${prefix}config-dir cannot be combined with ${prefix}launcher; the launcher selects the Claude home.`);
-  }
-  const normalizedAccess = String(fileAccess ?? "restricted").trim().toLowerCase();
-  if (!CLAUDE_FILE_ACCESS.has(normalizedAccess)) {
-    throw new Error(adapter
-      ? `Unsupported file access "${normalizedAccess}". Use restricted or host.`
-      : `Unsupported ${prefix}file-access value "${normalizedAccess}". Use ${[...CLAUDE_FILE_ACCESS].join(", ")}.`);
-  }
-  let normalizedEffort = null;
-  if (effortLevel != null) {
-    normalizedEffort = String(effortLevel).trim().toLowerCase();
-    if (!CLAUDE_EFFORTS.has(normalizedEffort)) {
-      throw new Error(adapter
-        ? `Unsupported effort "${normalizedEffort}". Use low, medium, high, xhigh, or max.`
-        : `Unsupported ${prefix}effort value "${normalizedEffort}". Use ${[...CLAUDE_EFFORTS].join(", ")}.`);
-    }
-  }
-  return {
-    model: nonblank(`${prefix}model`, model),
-    effort: normalizedEffort,
-    fileAccess: normalizedAccess,
-    configDir: resolvedConfigDir,
-    launcher: resolvedLauncher,
+  const checkModel = () => {
+    if (model === null) throw new Error(`${prefix}model must not be blank.`);
+    return nonblank(`${prefix}model`, model);
   };
+  const checkAccess = () => {
+    if (!adapter) return effort(`${prefix}file-access`, fileAccess, CLAUDE_FILE_ACCESS);
+    const normalized = String(fileAccess).trim().toLowerCase();
+    if (!CLAUDE_FILE_ACCESS.has(normalized)) {
+      throw new Error(`Unsupported file access "${normalized}". Use restricted or host.`);
+    }
+    return normalized;
+  };
+  const checkEffort = () => {
+    if (effortLevel == null || (allowEmptyEffort && effortLevel === "")) return null;
+    if (!adapter) return effort(`${prefix}effort`, effortLevel, CLAUDE_EFFORTS);
+    const normalized = String(effortLevel).trim().toLowerCase();
+    if (!CLAUDE_EFFORTS.has(normalized)) {
+      throw new Error(`Unsupported effort "${normalized}". Use low, medium, high, xhigh, or max.`);
+    }
+    return normalized;
+  };
+  const checkHome = () => {
+    const resolvedConfigDir = normalizeClaudeConfigDir(configDir, `${prefix}config-dir`);
+    const resolvedLauncher = normalizeLauncher(launcher, `${prefix}launcher`);
+    if (resolvedLauncher !== "none" && resolvedConfigDir != null) {
+      throw new Error(adapter
+        ? "--config-dir cannot be combined with --launcher; select the Claude home through the launcher."
+        : `${prefix}config-dir cannot be combined with ${prefix}launcher; the launcher selects the Claude home.`);
+    }
+    return { configDir: resolvedConfigDir, launcher: resolvedLauncher };
+  };
+  if (adapter) {
+    const normalizedAccess = checkAccess();
+    const home = checkHome();
+    return { model: checkModel(), effort: checkEffort(), fileAccess: normalizedAccess, ...home };
+  }
+  const resolvedModel = checkModel();
+  const normalizedEffort = checkEffort();
+  const normalizedAccess = checkAccess();
+  return { model: resolvedModel, effort: normalizedEffort, fileAccess: normalizedAccess, ...checkHome() };
 }
 
 function resolveCodexCliOptions({ model = null, effort: effortLevel = null, launcher = null } = {}) {
+  const resolvedModel = model == null ? null : nonblank("--model", model);
   const resolvedEffort = effortLevel == null ? null : String(effortLevel).trim().toLowerCase();
   if (resolvedEffort != null && !CODEX_CLI_EFFORTS.has(resolvedEffort)) {
     throw new Error(`Unsupported effort "${resolvedEffort}". The Codex CLI accepts ${[...CODEX_CLI_EFFORTS].join(", ")}.`);
   }
   return {
-    model: model == null ? null : nonblank("--model", model),
+    model: resolvedModel,
     effort: resolvedEffort,
     launcher: normalizeLauncher(launcher, "--launcher"),
   };
@@ -397,7 +411,6 @@ export {
   cursorModel,
   defaultLauncherCandidates,
   hostNote,
-  normalizeClaudeConfigDir,
   parseArgs,
   readOptionValue,
   resolveAntigravityOptions,

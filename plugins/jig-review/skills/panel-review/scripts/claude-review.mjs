@@ -176,7 +176,7 @@ function resolved(directory) {
 // as one JSON event per line and ends with the same result object the single
 // "json" format prints; print mode requires --verbose for that stream.
 function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = [], stream = false } = {}) {
-  const { fileAccess } = resolveClaudeOptions({ fileAccess: options.fileAccess }, "--");
+  const { model, fileAccess } = resolveClaudeOptions({ model: options.model, fileAccess: options.fileAccess }, "--");
   const args = [
     "-p",
     "--safe-mode",
@@ -203,7 +203,7 @@ function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = 
   if (fileAccess === "restricted") args.push("--restricted");
   if (evidenceDirectory) args.push("--add-dir", evidenceDirectory);
   for (const directory of readDirectories) args.push("--add-dir", directory);
-  args.push("--model", options.model);
+  args.push("--model", model);
   if (options.effort) args.push("--effort", options.effort);
   return args;
 }
@@ -285,7 +285,7 @@ async function runClaudeReview(options, dependencies = {}) {
   options = {
     ...options,
     expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    ...resolveClaudeOptions(options, "--"),
+    ...resolveClaudeOptions(options, "--", { allowEmptyEffort: true }),
   };
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
   const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
