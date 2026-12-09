@@ -330,9 +330,9 @@ else console.log(result);
   await t.test("only an explicit host wrapper can delegate through the operator's external bin directory", () => {
     const bin = path.join(home, ".local/bin");
     mkdirSync(bin, { recursive: true, mode: 0o700 });
-    symlinkSync(stub, path.join(bin, "cursor-agent"));
+    symlinkSync(stub, path.join(bin, "jig-fixture-cursor-agent"));
     const wrapper = path.join(directory, "cursor-wrapper");
-    writeFileSync(wrapper, '#!/bin/sh\nexec cursor-agent "$@"\n', { mode: 0o700 });
+    writeFileSync(wrapper, '#!/bin/sh\nexec jig-fixture-cursor-agent "$@"\n', { mode: 0o700 });
     const settings = { JIG_CURSOR_BIN: wrapper, PATH: [".", repo, bin, "/usr/bin", "/bin"].join(path.delimiter) };
     const host = launchWith(settings, "--file-access", "host");
     assert.equal(host.status, 0, host.stderr);
