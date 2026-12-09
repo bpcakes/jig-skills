@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBrief, validateBrief } from "./review-brief.mjs";
+import { isWithin } from "./git-runtime.mjs";
 import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { isExcludedPath, normalizeExcludePaths } from "./review-exclusions.mjs";
@@ -119,7 +120,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     await verifyHandoffScope(handoff, handoff.payload.capture.repoRoot);
     const output = path.join(realpathSync(path.dirname(path.resolve(flags["--output"]))), path.basename(flags["--output"]));
     const root = realpathSync(handoff.payload.capture.repoRoot);
-    if (output === root || output.startsWith(root + path.sep)) fail("Write the handoff outside the reviewed checkout.");
+    if (isWithin(output, root)) fail("Write the handoff outside the reviewed checkout.");
     writeFileSync(output, JSON.stringify(handoff, null, 2) + "\n", { flag: "wx", mode: 0o600 });
     process.stdout.write(JSON.stringify({ handoff: output, hash: handoff.hash }) + "\n");
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }

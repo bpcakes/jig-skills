@@ -5,20 +5,25 @@ import {
   closeSync,
   constants as fsConstants,
   createReadStream,
-  existsSync,
   fstatSync,
   lstatSync,
   openSync,
   readlinkSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { localGitEnvironment } from "./git-environment.mjs";
-import { gitStdio } from "./git-lease.mjs";
-import { filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
+import {
+  gitText as runGitText,
+  parseGitlinks,
+  readFileAtRevision as readGitFileAtRevision,
+  registeredSubmodulePaths as readRegisteredSubmodulePaths,
+  remainingTimeout,
+  resolveHeadOid as readHeadOid,
+  runGitCommand,
+  sameFileState,
+  splitNull,
+} from "./git-runtime.mjs";
 import {
   exclusionsForSubtree,
   gitPathspec,
@@ -27,16 +32,8 @@ import {
 } from "./review-exclusions.mjs";
 import { installSignalCancellation } from "./signal-cancellation.mjs";
 
-// Linux guarantees /proc/self/fd entries can be used to preserve raw path bytes
-// across spawn. Other supported platforms degrade non-UTF-8 submodule coverage
-// instead of relying on implementation-specific /dev/fd spawn ordering.
-const FD_DIRECTORY = existsSync("/proc/self/fd") ? "/proc/self/fd" : null;
-const GIT_TIMEOUT_MS = 2 * 60 * 1000;
 const DEFAULT_FINGERPRINT_TIMEOUT_MS = 5 * 60 * 1000;
-const KILL_GRACE_MS = 500;
-const STDIO_DRAIN_MS = 500;
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
-const MAX_ERROR_BYTES = 4 * 1024;
 const MAX_PATH_INVENTORY_ENTRIES = 256;
 const MAX_PATH_INVENTORY_JSON_BYTES = 32 * 1024;
 const RAW_PATH_PREFIX = "raw-path:";
@@ -103,266 +100,34 @@ function parseArgs(argv) {
   return options;
 }
 
-function assertWithinDeadline(deadlineAt) {
-  const remaining = deadlineAt - Date.now();
-  if (remaining <= 0) {
-    throw Object.assign(
-      new Error("fingerprint capture exceeded its deadline"),
-      { timedOut: true },
-    );
-  }
-  return remaining;
-}
+const assertWithinDeadline = (deadlineAt) => remainingTimeout(deadlineAt, Infinity, "fingerprint capture exceeded its deadline");
 
-function signalProcessTree(child, signal) {
-  if (!child.pid) return;
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch {
-      // Fall back to the direct process when the group already disappeared.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // The process may already have exited.
-  }
-}
-
-// Node reports a working directory that is missing, or is not a directory, as
-// ENOENT or ENOTDIR on the command, which reads as Git not being installed.
-// The error keeps its code, and its message names the directory as the cause.
-// Without a directory the command ran in this process's own, which exists.
-function spawnFailure(error, cwd) {
-  if (cwd == null || !["ENOENT", "ENOTDIR"].includes(error?.code) || Buffer.isBuffer(cwd)) return error;
-  try {
-    if (statSync(cwd).isDirectory()) return error;
-  } catch {
-    // Missing or unreadable: the directory explains the failure.
-  }
-  error.message = `${error.message}: the working directory ${JSON.stringify(cwd)} is not an existing directory`;
-  return error;
+function fingerprintGitOptions(deadlineAt, signal = null) {
+  return {
+    deadlineAt,
+    signal,
+    maxBuffer: MAX_GIT_OUTPUT_BYTES,
+    cancelMessage: "fingerprint capture cancelled",
+    deadlineMessage: "fingerprint capture exceeded its deadline",
+    formatExitError: (_, __, detail, args) => `git ${args[0]} failed${detail ? `: ${detail}` : ""}`,
+  };
 }
 
 async function runGit(cwd, args, deadlineAt, signal = null) {
-  let names = "";
-  try {
-    names = (await runGitProcess(cwd, filterConfigArgs, deadlineAt, signal)).toString("utf8");
-  } catch (error) { if (error.exitCode !== 1) throw error; }
-  return runGitProcess(cwd, args, deadlineAt, signal, names);
+  return (await runGitCommand(cwd, args, fingerprintGitOptions(deadlineAt, signal))).stdout;
 }
 
-function runGitProcess(cwd, args, deadlineAt, signal = null, filterNames = "") {
-  const environment = localGitEnvironment();
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error("fingerprint capture cancelled"), { cancelled: true }));
-      return;
-    }
-    let directoryFd = null;
-    let child;
-    let settled = false;
-    let terminalError = null;
-    let killTimer = null;
-    let hardSettleTimer = null;
-    let drainTimer = null;
-    let timeoutTimer = null;
-    let stdoutBytes = 0;
-    let stderr = Buffer.alloc(0);
-    const stdout = [];
-    let closedDirectoryFd = false;
-    let exitCode = null;
-    let exitSeen = false;
-    let stdoutEnded = false;
-    const closeDirectoryFd = () => {
-      if (directoryFd !== null && !closedDirectoryFd) {
-        closeSync(directoryFd);
-        closedDirectoryFd = true;
-      }
-    };
-    const cleanup = () => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      if (hardSettleTimer) clearTimeout(hardSettleTimer);
-      if (drainTimer) clearTimeout(drainTimer);
-      signal?.removeEventListener("abort", handleAbort);
-      closeDirectoryFd();
-    };
-    const finish = (error = null) => {
-      if (settled) return;
-      settled = true;
-      if (error) signalProcessTree(child, "SIGKILL");
-      cleanup();
-      if (error) {
-        reject(error);
-        return;
-      }
-      if (exitCode !== 0) {
-        const detail = stderr.toString("utf8").trim();
-        reject(Object.assign(
-          new Error(`git ${args[0]} failed${detail ? `: ${detail}` : ""}`),
-          { exitCode },
-        ));
-        return;
-      }
-      resolve(Buffer.concat(stdout));
-    };
-    const closeStdio = () => {
-      child.stdout.destroy();
-      child.stderr.destroy();
-    };
-    const incompleteStdoutError = () => Object.assign(
-      new Error(`git ${args[0]} stdout did not finish before command settlement`),
-      { outputIncomplete: true },
-    );
-    const settlementError = () => terminalError
-      ?? (exitCode === 0 && !stdoutEnded ? incompleteStdoutError() : null);
-    const terminate = (error) => {
-      if (!terminalError) terminalError = error;
-      signalProcessTree(child, "SIGTERM");
-      if (!killTimer) {
-        killTimer = setTimeout(() => signalProcessTree(child, "SIGKILL"), KILL_GRACE_MS);
-      }
-      if (!hardSettleTimer) {
-        hardSettleTimer = setTimeout(() => {
-          signalProcessTree(child, "SIGKILL");
-          closeStdio();
-          finish(terminalError);
-        }, KILL_GRACE_MS + STDIO_DRAIN_MS);
-      }
-    };
-    const handleAbort = () => {
-      terminate(signal.reason instanceof Error
-        ? signal.reason
-        : Object.assign(new Error("fingerprint capture cancelled"), { cancelled: true }));
-    };
-
-    try {
-      const timeoutMs = Math.min(GIT_TIMEOUT_MS, assertWithinDeadline(deadlineAt));
-      if (Buffer.isBuffer(cwd)) {
-        if (!FD_DIRECTORY) {
-          throw new Error("Raw-byte Git paths require /proc/self/fd or /dev/fd support.");
-        }
-        directoryFd = openSync(cwd, "r");
-      }
-      const options = {
-        cwd: directoryFd === null ? cwd : `${FD_DIRECTORY}/3`,
-        env: environment,
-        detached: process.platform !== "win32",
-        stdio: gitStdio(directoryFd === null
-          ? ["ignore", "pipe", "pipe"]
-          : ["ignore", "pipe", "pipe", directoryFd]),
-      };
-      child = spawn("git", gitSafetyArgs(args, filterNames), options);
-      timeoutTimer = setTimeout(
-        () => terminate(Object.assign(
-          new Error(`git ${args[0]} timed out after ${timeoutMs} ms`),
-          { timedOut: true },
-        )),
-        timeoutMs,
-      );
-    } catch (error) {
-      closeDirectoryFd();
-      reject(spawnFailure(error, cwd));
-      return;
-    }
-
-    child.stdout.on("data", (chunk) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_GIT_OUTPUT_BYTES) {
-        terminate(Object.assign(
-          new Error(`git ${args[0]} output exceeded ${MAX_GIT_OUTPUT_BYTES} bytes`),
-          { outputLimit: true },
-        ));
-        return;
-      }
-      stdout.push(Buffer.from(chunk));
-    });
-    child.stdout.on("end", () => {
-      stdoutEnded = true;
-    });
-    child.stderr.on("data", (chunk) => {
-      const combined = stderr.length ? Buffer.concat([stderr, chunk]) : Buffer.from(chunk);
-      stderr = combined.length <= MAX_ERROR_BYTES
-        ? combined
-        : combined.subarray(combined.length - MAX_ERROR_BYTES);
-    });
-    child.on("error", (error) => finish(spawnFailure(error, cwd)));
-    child.on("exit", (code) => {
-      exitSeen = true;
-      exitCode = code;
-      if (!drainTimer) {
-        drainTimer = setTimeout(() => {
-          const error = settlementError();
-          closeStdio();
-          finish(error);
-        }, STDIO_DRAIN_MS);
-      }
-    });
-    child.on("close", (code) => {
-      if (!exitSeen) exitCode = code;
-      finish(settlementError());
-    });
-    signal?.addEventListener("abort", handleAbort, { once: true });
-    if (signal?.aborted) handleAbort();
-  });
-}
-
-async function gitText(cwd, args, deadlineAt, signal = null) {
-  return (await runGit(cwd, args, deadlineAt, signal)).toString("utf8").trim();
-}
-
-async function readFileAtRevision(repoRoot, revision, filePath, deadlineAt, signal = null) {
-  try {
-    return (await runGit(
-      repoRoot,
-      ["cat-file", "blob", `${revision}:${filePath}`],
-      deadlineAt,
-      signal,
-    )).toString("utf8");
-  } catch (error) {
-    if (error.exitCode === 128) return null;
-    throw error;
-  }
-}
-
-async function resolveHeadOid(repoRoot, deadlineAt, signal = null) {
-  try {
-    return await gitText(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      "--end-of-options",
-      "HEAD^{commit}",
-    ], deadlineAt, signal);
-  } catch (error) {
-    if (error.exitCode === 1) return null;
-    throw error;
-  }
-}
+const gitText = (cwd, args, deadlineAt, signal = null) => runGitText(cwd, args, fingerprintGitOptions(deadlineAt, signal));
+const readFileAtRevision = (repoRoot, revision, filePath, deadlineAt, signal = null) => readGitFileAtRevision(
+  repoRoot, revision, filePath, fingerprintGitOptions(deadlineAt, signal),
+);
+const resolveHeadOid = (repoRoot, deadlineAt, signal = null) => readHeadOid(repoRoot, fingerprintGitOptions(deadlineAt, signal));
 
 function hashField(hash, label, value) {
   hash.update(label, "utf8");
   hash.update("\0", "utf8");
   hash.update(value);
   hash.update("\0", "utf8");
-}
-
-function splitNull(buffer) {
-  const values = [];
-  let start = 0;
-  for (let index = 0; index < buffer.length; index += 1) {
-    if (buffer[index] === 0) {
-      if (index > start) values.push(Buffer.from(buffer.subarray(start, index)));
-      start = index + 1;
-    }
-  }
-  if (start < buffer.length) values.push(Buffer.from(buffer.subarray(start)));
-  return values;
 }
 
 function absoluteBufferPath(repoRoot, relativePath) {
@@ -393,15 +158,6 @@ function trimLineEnding(buffer) {
   return buffer.subarray(0, end);
 }
 
-function sameFileState(left, right) {
-  return left.dev === right.dev
-    && left.ino === right.ino
-    && left.mode === right.mode
-    && left.size === right.size
-    && left.mtimeMs === right.mtimeMs
-    && left.ctimeMs === right.ctimeMs;
-}
-
 function changedFileError() {
   return Object.assign(
     new Error("fingerprint file changed during capture"),
@@ -424,7 +180,7 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
     try {
       fileDescriptor = openSync(
         filePath,
-        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+        fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
       );
       const openedStat = fstatSync(fileDescriptor);
       if (!openedStat.isFile() || !sameFileState(expectedStat, openedStat)) {
@@ -561,22 +317,6 @@ async function hashPathStates(
   return issues;
 }
 
-function gitlinkEntries(indexEntries) {
-  const entries = new Map();
-  for (const entry of splitNull(indexEntries)) {
-    const separator = entry.indexOf(9);
-    if (separator < 0) continue;
-    const header = entry.subarray(0, separator).toString("ascii");
-    if (!header.startsWith("160000 ")) continue;
-    const relativePath = Buffer.from(entry.subarray(separator + 1));
-    const oid = header.split(" ")[1];
-    entries.set(relativePath.toString("hex"), { oid, relativePath });
-  }
-  return [...entries.values()].sort((left, right) => (
-    Buffer.compare(left.relativePath, right.relativePath)
-  ));
-}
-
 function decodeUtf8Path(rawPath) {
   const decoded = rawPath.toString("utf8");
   return Buffer.from(decoded, "utf8").equals(rawPath) ? decoded : null;
@@ -631,57 +371,6 @@ function finishPathInventory(inventory) {
   };
 }
 
-function parseNullConfigEntries(output) {
-  return splitNull(output).map((entry) => {
-    const separator = entry.indexOf(10);
-    if (separator < 0) return null;
-    return {
-      key: entry.subarray(0, separator).toString("utf8"),
-      value: Buffer.from(entry.subarray(separator + 1)),
-    };
-  }).filter(Boolean);
-}
-
-async function registeredSubmodulePaths(repoRoot, deadlineAt, signal = null) {
-  // `git submodule init` registers a submodule by copying its URL into the
-  // superproject's local config; `deinit` removes that section again.
-  let configuredUrls;
-  try {
-    configuredUrls = await runGit(repoRoot, [
-      "config",
-      "--null",
-      "--local",
-      "--get-regexp",
-      "^submodule\\..*\\.url$",
-    ], deadlineAt, signal);
-  } catch (error) {
-    if (error.exitCode === 1) return new Set();
-    throw error;
-  }
-
-  let configuredPaths;
-  try {
-    configuredPaths = await runGit(repoRoot, [
-      "config",
-      "--null",
-      "--file",
-      ".gitmodules",
-      "--get-regexp",
-      "^submodule\\..*\\.path$",
-    ], deadlineAt, signal);
-  } catch (error) {
-    if (error.exitCode === 1) return new Set();
-    throw error;
-  }
-
-  const registeredNames = new Set(parseNullConfigEntries(configuredUrls)
-    .map(({ key }) => key.match(/^submodule\.(.*)\.url$/i)?.[1])
-    .filter((name) => name != null));
-  return new Set(parseNullConfigEntries(configuredPaths)
-    .filter(({ key }) => registeredNames.has(key.match(/^submodule\.(.*)\.path$/i)?.[1]))
-    .map(({ value }) => value.toString("hex")));
-}
-
 async function hashTrackedSubmodules(
   hash,
   repoRoot,
@@ -691,9 +380,9 @@ async function hashTrackedSubmodules(
   signal = null,
   excludePaths = [],
 ) {
-  const entries = gitlinkEntries(indexEntries);
+  const entries = parseGitlinks(indexEntries, { deduplicate: true });
   const registeredPaths = entries.length > 0
-    ? await registeredSubmodulePaths(repoRoot, deadlineAt, signal)
+    ? await readRegisteredSubmodulePaths(repoRoot, { ...fingerprintGitOptions(deadlineAt, signal), hex: true })
     : new Set();
   let hasChanges = false;
   let submoduleCount = 0;

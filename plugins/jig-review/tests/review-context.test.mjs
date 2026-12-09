@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
+import fs, {
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -9,6 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -673,5 +674,123 @@ test("a failed command keeps its stdout for the caller", async () => {
   await assert.rejects(
     runCommand(process.execPath, ["-e", "process.stdout.write('reported'); process.stderr.write('tag'); process.exit(3);"]),
     (error) => error.exitCode === 3 && error.stderr === "tag" && error.stdout.toString() === "reported",
+  );
+});
+
+test("unmerged gitlink preserves stage 1 comparison order in review context", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-unmerged-gitlink-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const remote = path.join(root, "sub-remote");
+  const repo = path.join(root, "repo");
+  mkdirSync(remote); mkdirSync(repo);
+  git(remote, ["init", "-q", "-b", "main"]);
+  git(remote, ["config", "user.name", "Test"]); git(remote, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(remote, "f.txt"), "v1\n");
+  git(remote, ["add", "."]); git(remote, ["commit", "-qm", "v1"]);
+  const oid1 = git(remote, ["rev-parse", "HEAD"]);
+  writeFileSync(path.join(remote, "f.txt"), "v2\n");
+  git(remote, ["add", "."]); git(remote, ["commit", "-qm", "v2"]);
+  const oid2 = git(remote, ["rev-parse", "HEAD"]);
+  writeFileSync(path.join(remote, "f.txt"), "v3\n");
+  git(remote, ["add", "."]); git(remote, ["commit", "-qm", "v3"]);
+  const oid3 = git(remote, ["rev-parse", "HEAD"]);
+
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, "sub"]);
+  git(repo, ["commit", "-qm", "add sub"]);
+  git(path.join(repo, "sub"), ["checkout", "-q", oid3]);
+  // Stage conflicting gitlink stages 1 (oid1), 2 (oid2), and 3 (oid3).
+  execFileSync("git", ["update-index", "--index-info"], {
+    cwd: repo,
+    input: `0 ${"0".repeat(40)}\tsub\n160000 ${oid1} 1\tsub\n160000 ${oid2} 2\tsub\n160000 ${oid3} 3\tsub\n`,
+    encoding: "utf8",
+  });
+
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const context = await collectReviewContext(scope);
+  assert.match(context.text, new RegExp(`${oid1}\\.\\.${oid3}`));
+});
+
+test("an intermediate symlink escaping the repository is rejected during untracked and submodule capture", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-ancestor-symlink-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outside = path.join(root, "outside");
+  const repo = path.join(root, "repo");
+  mkdirSync(outside); mkdirSync(repo);
+  writeFileSync(path.join(outside, "secret.txt"), "top-secret\n");
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "tracked.txt"), "ok\n");
+  git(repo, ["add", "."]); git(repo, ["commit", "-qm", "init"]);
+
+  // Swap intermediate directory to an outside symlink right before openSync.
+  const nested = path.join(repo, "dir");
+  mkdirSync(nested);
+  writeFileSync(path.join(nested, "secret.txt"), "local\n");
+  const result = await formatUntrackedFiles(repo, "", {
+    openSync: (target, flags) => {
+      rmSync(nested, { recursive: true, force: true });
+      symlinkSync(outside, nested);
+      return openSync(target, flags);
+    },
+  });
+  assert.doesNotMatch(result.text, /top-secret/);
+  assert.equal(result.incomplete, true);
+
+  // Clean up and check stable intermediate-symlink submodule containment.
+  rmSync(nested, { recursive: true, force: true });
+  const outsideSub = path.join(outside, "ext-sub");
+  mkdirSync(outsideSub);
+  git(outsideSub, ["init", "-q", "-b", "main"]);
+  git(outsideSub, ["config", "user.name", "Test"]); git(outsideSub, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(outsideSub, "leak.txt"), "outside-submodule-secret\n");
+  git(outsideSub, ["add", "."]); git(outsideSub, ["commit", "-qm", "ext"]);
+  const extOid = git(outsideSub, ["rev-parse", "HEAD"]);
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${extOid},dir/ext-sub`]);
+  git(repo, ["commit", "-qm", "track ext-sub"]);
+  writeFileSync(path.join(outsideSub, "dirty.txt"), "dirty-outside-secret\n");
+  symlinkSync(outside, nested);
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const context = await collectReviewContext(scope);
+  assert.equal(context.incomplete, true);
+  assert.match(context.text, /resolves outside the repository/);
+  assert.doesNotMatch(context.text, /dirty-outside-secret/);
+});
+
+test("submodule inspection propagates cancellation instead of returning partial context", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-sub-cancel-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const remote = path.join(root, "sub-remote");
+  const repo = path.join(root, "repo");
+  mkdirSync(remote); mkdirSync(repo);
+  git(remote, ["init", "-q", "-b", "main"]);
+  git(remote, ["config", "user.name", "Test"]); git(remote, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(remote, "f.txt"), "v1\n");
+  git(remote, ["add", "."]); git(remote, ["commit", "-qm", "v1"]);
+
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, "sub"]);
+  git(repo, ["commit", "-qm", "add sub"]);
+
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const controller = new AbortController();
+  const reason = Object.freeze(new Error("user cancelled"));
+  const subPath = path.join(repo, "sub");
+  const originalLstat = fs.lstatSync;
+  fs.lstatSync = (target, ...rest) => {
+    const result = originalLstat(target, ...rest);
+    if (String(target) === subPath && !controller.signal.aborted) controller.abort(reason);
+    return result;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fs.lstatSync = originalLstat;
+    syncBuiltinESMExports();
+  });
+  await assert.rejects(
+    collectReviewContext(scope, { signal: controller.signal }),
+    (error) => error === reason,
   );
 });

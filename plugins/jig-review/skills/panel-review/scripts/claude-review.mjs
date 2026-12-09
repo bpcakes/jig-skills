@@ -9,6 +9,7 @@ import { normalizeClaudeConfigDir } from "./claude-config.mjs";
 import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
+import { isWithin, tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { openTranscript } from "./review-transcript.mjs";
@@ -181,9 +182,7 @@ function grantedReadDirectories(readPaths, repoRoot) {
       continue;
     }
     const directory = resolved(job);
-    const relative = path.relative(root, directory);
-    const inside = relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-    if (!inside) directories.add(directory);
+    if (!isWithin(directory, root)) directories.add(directory);
   }
   return [...directories];
 }
@@ -369,8 +368,7 @@ async function runClaudeReview(options, dependencies = {}) {
         overflow: "truncate",
         onStdout: (chunk) => {
           transcript.write(chunk);
-          const combined = Buffer.concat([tail, chunk]);
-          tail = combined.length <= MAX_CLAUDE_OUTPUT_BYTES ? combined : combined.subarray(combined.length - MAX_CLAUDE_OUTPUT_BYTES);
+          tail = tailBuffer(tail, chunk, MAX_CLAUDE_OUTPUT_BYTES);
         },
       } : {}),
       signal,

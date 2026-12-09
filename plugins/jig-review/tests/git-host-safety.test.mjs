@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -69,4 +69,30 @@ for (const wrapper of ["repository", "fingerprint", "review-context"]) test(`${w
     }
   });
   assert.equal(existsSync(f.marker), false, "repository command executed on the trusted host");
+});
+
+test("enforced Git rejects non-UTF-8 filter subsection names instead of silently rewriting them", async t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-nonutf8-filter-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+  writeFileSync(path.join(root, "a.txt"), "hello\n"); git("add", "."); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "base");
+  appendFileSync(path.join(root, ".git", "config"), Buffer.concat([Buffer.from('[filter "bad'), Buffer.from([0xff]), Buffer.from('"]\n\tclean = cat\n')]));
+  await withEnforcedGit(async () => {
+    await assert.rejects(captureFingerprint({ cwd: root, scope: "working-tree" }), /non-UTF-8 filter driver names/);
+    assert.throws(() => repositoryGit(root, "status"), /non-UTF-8 filter driver names/);
+  });
+});
+
+test("unreadable committed .reviewignore blob fails instead of returning empty exclusions", async t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-corrupt-reviewignore-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+  writeFileSync(path.join(root, ".reviewignore"), "secret/\n");
+  git("add", "."); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "base");
+  const blobOid = git("rev-parse", "HEAD:.reviewignore");
+  rmSync(path.join(root, ".git", "objects", blobOid.slice(0, 2), blobOid.slice(2)));
+  await assert.rejects(captureFingerprint({ cwd: root, scope: "working-tree" }));
+  await assert.rejects(resolveScope({ cwd: root, scope: "working-tree" }));
 });

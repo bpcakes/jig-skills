@@ -1,0 +1,437 @@
+import { spawn } from "node:child_process";
+import { closeSync, constants as fsConstants, existsSync, openSync, statSync } from "node:fs";
+import path from "node:path";
+import { localGitEnvironment } from "./git-environment.mjs";
+import { enforcedGit, gitStdio } from "./git-lease.mjs";
+import { decodeFilterNames, filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
+
+// Linux guarantees /proc/self/fd entries can preserve raw path bytes across
+// spawn. Other platforms degrade non-UTF-8 submodule coverage instead of
+// relying on implementation-specific /dev/fd spawn ordering.
+const FD_DIRECTORY = existsSync("/proc/self/fd") ? "/proc/self/fd" : null;
+const GIT_TIMEOUT_MS = 2 * 60 * 1000;
+const DEFAULT_KILL_GRACE_MS = 500;
+const DEFAULT_STDIO_DRAIN_MS = 500;
+const MAX_METADATA_BYTES = 256 * 1024;
+const MAX_ERROR_BYTES = 4 * 1024;
+
+function tailBuffer(previous, chunk, limit = MAX_ERROR_BYTES) {
+  const combined = previous.length ? Buffer.concat([previous, chunk]) : Buffer.from(chunk);
+  return combined.length <= limit ? combined : combined.subarray(combined.length - limit);
+}
+
+function tailText(buffer) {
+  return buffer?.length ? buffer.toString("utf8").trim() : "";
+}
+
+function signalProcessTree(child, signal) {
+  if (!child.pid) return;
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall back to the direct process when the group already disappeared.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // The process may already have exited.
+  }
+}
+
+// Node reports a working directory that is missing, or is not a directory, as
+// ENOENT or ENOTDIR on the command, which reads as the binary not existing.
+// Keep the error code and name the directory as the cause.
+function spawnFailure(error, cwd) {
+  if (cwd == null || !["ENOENT", "ENOTDIR"].includes(error?.code) || Buffer.isBuffer(cwd)) return error;
+  try {
+    if (statSync(cwd).isDirectory()) return error;
+  } catch {
+    // Missing or unreadable: the directory explains the failure.
+  }
+  error.message = `${error.message}: the working directory ${JSON.stringify(cwd)} is not an existing directory`;
+  return error;
+}
+
+function commandError(command, message, properties = {}) {
+  return Object.assign(new Error(`${command} failed: ${message}`), properties);
+}
+
+function remainingTimeout(
+  deadlineAt,
+  maximum = GIT_TIMEOUT_MS,
+  message = "adapter failed: exceeded its overall deadline",
+) {
+  if (deadlineAt == null) return maximum;
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) throw Object.assign(new Error(message), { timedOut: true });
+  return Math.min(maximum, remaining);
+}
+
+function abortReason(signal, cancelMessage) {
+  return signal?.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error(cancelMessage), { cancelled: true });
+}
+
+function runCommand(command, args, options = {}) {
+  const label = options.label ?? command;
+  const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
+  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const stdioDrainMs = options.stdioDrainMs ?? DEFAULT_STDIO_DRAIN_MS;
+  const overflow = options.overflow ?? "error";
+  const hasInput = options.input !== undefined;
+  const cancelError = () => abortReason(options.signal, options.cancelMessage ?? `${label} failed: cancelled`);
+
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(cancelError());
+      return;
+    }
+    let directoryFd = null;
+    let closedDirectoryFd = false;
+    let child = null;
+    let settled = false;
+    let terminalError = null;
+    let killTimer = null;
+    let hardSettleTimer = null;
+    let drainTimer = null;
+    let timeoutTimer = null;
+    let stdoutBytes = 0;
+    let truncated = false;
+    let stderr = Buffer.alloc(0);
+    const stdout = [];
+
+    const closeDirectoryFd = () => {
+      if (directoryFd !== null && !closedDirectoryFd) {
+        closeSync(directoryFd);
+        closedDirectoryFd = true;
+      }
+    };
+    const cleanup = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardSettleTimer) clearTimeout(hardSettleTimer);
+      if (drainTimer) clearTimeout(drainTimer);
+      options.signal?.removeEventListener("abort", handleAbort);
+      closeDirectoryFd();
+    };
+    const finish = (error = null) => {
+      if (settled) return;
+      settled = true;
+      if (error && child) signalProcessTree(child, "SIGKILL");
+      cleanup();
+      if (error) {
+        if (error !== options.signal?.reason) {
+          try {
+            if (error.stderr == null) error.stderr = tailText(stderr);
+          } catch {
+            // Preserve caller-owned or non-extensible errors untouched.
+          }
+        }
+        reject(error);
+        return;
+      }
+      const { exitCode, signalCode: exitSignal } = child;
+      if (exitCode !== 0) {
+        const detail = tailText(stderr);
+        const message = options.formatExitError
+          ? options.formatExitError(exitCode, exitSignal, detail)
+          : `${command} exited with ${exitCode ?? `signal ${exitSignal}`}${detail ? `: ${detail}` : ""}`;
+        const failure = Object.assign(new Error(message), { exitCode, stderr: detail });
+        // A provider may report its failure on stdout; keep it non-enumerable so
+        // logging or serializing the error never dumps the full output.
+        Object.defineProperty(failure, "stdout", { value: Buffer.concat(stdout) });
+        reject(failure);
+        return;
+      }
+      resolve({ stdout: Buffer.concat(stdout), truncated });
+    };
+    const closeStdio = () => {
+      child?.stdin?.destroy();
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+    };
+    const settlementError = () => terminalError
+      ?? (child.exitCode === 0 && !child.stdout.readableEnded
+        ? commandError(label, "stdout did not finish before command settlement", { outputIncomplete: true })
+        : null);
+    const terminate = (error) => {
+      if (settled || terminalError) return;
+      if (!child?.pid) return finish(error);
+      // Interrupting a running provider can leave a remote turn unsettled.
+      // A Git command or a formatting failure after exit has no such effect.
+      terminalError = options.providerExecution && child.exitCode === null && child.signalCode === null
+        ? Object.assign(new Error(error.message, { cause: error }), error, { execution: "uncertain" })
+        : error;
+      signalProcessTree(child, "SIGTERM");
+      killTimer = setTimeout(() => signalProcessTree(child, "SIGKILL"), killGraceMs);
+      hardSettleTimer = setTimeout(() => {
+        closeStdio();
+        finish(terminalError);
+      }, killGraceMs + stdioDrainMs);
+    };
+    const handleAbort = () => terminate(cancelError());
+
+    try {
+      if (Buffer.isBuffer(options.cwd)) {
+        if (!FD_DIRECTORY) {
+          throw new Error("Raw-byte Git paths require /proc/self/fd or /dev/fd support.");
+        }
+        directoryFd = openSync(
+          options.cwd,
+          fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+        );
+      }
+      const streams = [
+        hasInput ? "pipe" : "ignore",
+        "pipe",
+        "pipe",
+        ...(directoryFd === null ? [] : [directoryFd]),
+      ];
+      child = spawn(command, args, {
+        cwd: directoryFd === null ? options.cwd : `${FD_DIRECTORY}/3`,
+        env: options.env ?? process.env,
+        detached: process.platform !== "win32",
+        stdio: options.inheritGitLease ? gitStdio(streams) : streams,
+        windowsHide: true,
+      });
+      child.on("error", (error) => terminate(spawnFailure(error, options.cwd)));
+      timeoutTimer = setTimeout(
+        () => terminate(commandError(label, `timed out after ${timeoutMs} ms`, { timedOut: true })),
+        timeoutMs,
+      );
+      child.stdout?.on("data", (chunk) => {
+        if (terminalError) return;
+        try {
+          options.onStdout?.(chunk);
+        } catch (error) {
+          terminate(error);
+          return;
+        }
+        const remaining = Math.max(0, maxBuffer - stdoutBytes);
+        if (remaining > 0) {
+          const kept = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+          stdout.push(Buffer.from(kept));
+          stdoutBytes += kept.length;
+        }
+        if (chunk.length > remaining) {
+          truncated = true;
+          if (overflow === "error") {
+            terminate(commandError(label, `output exceeded ${maxBuffer} bytes`, { outputLimit: true }));
+          }
+        }
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr = tailBuffer(stderr, chunk);
+      });
+      child.once("exit", () => {
+        if (settled) return;
+        drainTimer = setTimeout(() => {
+          const error = settlementError();
+          signalProcessTree(child, "SIGKILL");
+          closeStdio();
+          finish(error);
+        }, stdioDrainMs);
+      });
+      child.once("close", () => finish(settlementError()));
+      child.stdin?.on("error", (error) => {
+        if (error.code !== "EPIPE") terminate(commandError(label, error.message));
+      });
+      options.signal?.addEventListener("abort", handleAbort, { once: true });
+      if (options.signal?.aborted) handleAbort();
+      else child.stdin?.end(options.input);
+    } catch (error) {
+      cleanup();
+      reject(spawnFailure(error, options.cwd));
+    }
+  });
+}
+
+async function runGitCommand(cwd, args, options = {}) {
+  const label = `git ${args[0]}`;
+  const cancelMessage = options.cancelMessage ?? `${label} failed: cancelled`;
+  const checkSignal = () => {
+    if (options.signal?.aborted) throw abortReason(options.signal, cancelMessage);
+  };
+  const resolveTimeout = () => remainingTimeout(
+    options.deadlineAt,
+    options.timeoutMs ?? GIT_TIMEOUT_MS,
+    options.deadlineMessage,
+  );
+  checkSignal();
+  const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
+  const settings = {
+    cwd,
+    env: localGitEnvironment(),
+    inheritGitLease: true,
+    maxBuffer,
+    overflow: options.overflow ?? "error",
+    killGraceMs: options.killGraceMs,
+    signal: options.signal,
+    cancelMessage,
+  };
+  let filterNames = "";
+  if (enforcedGit()) {
+    try {
+      const probe = await runCommand("git", gitSafetyArgs(filterConfigArgs), {
+        ...settings,
+        label: "git config",
+        timeoutMs: resolveTimeout(),
+        maxBuffer: Math.max(maxBuffer, 1024 * 1024),
+        overflow: "error",
+        formatExitError: options.formatExitError
+          ? (code, sig, detail) => options.formatExitError(code, sig, detail, filterConfigArgs)
+          : undefined,
+      });
+      filterNames = decodeFilterNames(probe.stdout);
+    } catch (error) {
+      if (error.exitCode !== 1) throw error;
+    }
+    checkSignal();
+  }
+  return runCommand("git", gitSafetyArgs(args, filterNames), {
+    ...settings,
+    label,
+    timeoutMs: resolveTimeout(),
+    formatExitError: options.formatExitError
+      ? (code, sig, detail) => options.formatExitError(code, sig, detail, args)
+      : undefined,
+    onStdout: options.onStdout,
+  });
+}
+
+async function gitText(cwd, args, options = {}) {
+  const result = await runGitCommand(cwd, args, options);
+  return result.stdout.toString("utf8").replace(/(?:\r?\n)+$/, "");
+}
+
+async function readFileAtRevision(repoRoot, revision, filePath, options = {}) {
+  try {
+    return (await runGitCommand(
+      repoRoot,
+      ["cat-file", "blob", `${revision}:${filePath}`],
+      options,
+    )).stdout.toString("utf8");
+  } catch (error) {
+    if (error.exitCode !== 128) throw error;
+    const entry = (await runGitCommand(
+      repoRoot,
+      ["ls-tree", "-z", revision, "--", filePath],
+      options,
+    )).stdout;
+    if (entry.length === 0) return null;
+    throw error;
+  }
+}
+
+async function resolveHeadOid(repoRoot, options = {}) {
+  try {
+    return await gitText(
+      repoRoot,
+      ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"],
+      options,
+    );
+  } catch (error) {
+    if (error.exitCode === 1) return null;
+    throw error;
+  }
+}
+
+function splitNull(buffer) {
+  const values = [];
+  let start = 0;
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] !== 0) continue;
+    if (index > start) values.push(Buffer.from(buffer.subarray(start, index)));
+    start = index + 1;
+  }
+  if (start < buffer.length) values.push(Buffer.from(buffer.subarray(start)));
+  return values;
+}
+
+function parseNullConfigEntries(output) {
+  return splitNull(output).map((entry) => {
+    const separator = entry.indexOf(10);
+    if (separator < 0) return null;
+    return {
+      key: entry.subarray(0, separator).toString("utf8"),
+      value: Buffer.from(entry.subarray(separator + 1)),
+    };
+  }).filter(Boolean);
+}
+
+async function registeredSubmodulePaths(repoRoot, options = {}) {
+  // `git submodule init` registers a submodule by copying its URL into the
+  // superproject's local config; `deinit` removes that section again.
+  const readConfig = async (args) => {
+    try {
+      return (await runGitCommand(repoRoot, args, options)).stdout;
+    } catch (error) {
+      if (error.exitCode === 1) return null;
+      throw error;
+    }
+  };
+  const configuredUrls = await readConfig(["config", "--null", "--local", "--get-regexp", "^submodule\\..*\\.url$"]);
+  if (!configuredUrls) return new Set();
+  const configuredPaths = await readConfig(["config", "--null", "--file", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]);
+  if (!configuredPaths) return new Set();
+
+  const registeredNames = new Set(parseNullConfigEntries(configuredUrls)
+    .map(({ key }) => key.match(/^submodule\.(.*)\.url$/i)?.[1])
+    .filter((name) => name != null));
+  return new Set(parseNullConfigEntries(configuredPaths)
+    .filter(({ key }) => registeredNames.has(key.match(/^submodule\.(.*)\.path$/i)?.[1]))
+    .map(({ value }) => (options.hex ? value.toString("hex") : value.toString("utf8"))));
+}
+
+function parseGitlinks(indexEntries, { deduplicate = false } = {}) {
+  const entries = [];
+  for (const entry of splitNull(indexEntries)) {
+    const separator = entry.indexOf(9);
+    if (separator < 0) continue;
+    const header = entry.subarray(0, separator).toString("ascii");
+    if (!header.startsWith("160000 ")) continue;
+    const relativePath = Buffer.from(entry.subarray(separator + 1));
+    const oid = header.split(" ")[1];
+    entries.push({ oid, relativePath });
+  }
+  if (!deduplicate) return entries;
+  const byPath = new Map();
+  for (const item of entries) byPath.set(item.relativePath.toString("hex"), item);
+  return [...byPath.values()].sort((left, right) => Buffer.compare(left.relativePath, right.relativePath));
+}
+
+function sameFileState(left, right) {
+  return left.dev === right.dev
+    && left.ino === right.ino
+    && left.mode === right.mode
+    && left.size === right.size
+    && left.mtimeMs === right.mtimeMs
+    && left.ctimeMs === right.ctimeMs;
+}
+
+function isWithin(target, parent, { strict = false } = {}) {
+  const relative = path.relative(parent, target);
+  if (relative === "") return !strict;
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+export {
+  MAX_METADATA_BYTES,
+  gitText,
+  isWithin,
+  parseGitlinks,
+  readFileAtRevision,
+  registeredSubmodulePaths,
+  remainingTimeout,
+  resolveHeadOid,
+  runCommand,
+  runGitCommand,
+  sameFileState,
+  splitNull,
+  tailBuffer,
+};

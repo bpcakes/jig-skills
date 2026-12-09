@@ -8,6 +8,7 @@ import { existsSync, readFileSync, realpathSync, statSync, symlinkSync, writeFil
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { installAdapterCancellation, remainingAdapterTime } from "./adapter-runtime.mjs";
+import { isWithin } from "./git-runtime.mjs";
 import { runCommand } from "./review-context.mjs";
 import toml from "./vendor/smol-toml-1.9.1.cjs";
 import { CHANNEL_PERMISSION } from "./orchestration-channel.mjs";
@@ -196,11 +197,6 @@ function listedSkills(text) {
   return { files, unrecognized };
 }
 
-function within(file, directory) {
-  const relative = path.relative(directory, file);
-  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
-}
-
 // Everything Codex lists outside the private home is ambient: repository,
 // user, or system skills. Codex's embedded skills live inside the private home.
 function ambientSkills(text, privateHome) {
@@ -217,7 +213,7 @@ function ambientSkills(text, privateHome) {
     } catch {
       // A listed but unreadable path is still ambient.
     }
-    return !within(file, home) && !within(real, home);
+    return !isWithin(file, home, { strict: true }) && !isWithin(real, home, { strict: true });
   }))].sort();
 }
 
