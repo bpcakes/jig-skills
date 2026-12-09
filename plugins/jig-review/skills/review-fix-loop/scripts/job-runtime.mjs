@@ -118,6 +118,14 @@ export function commandEnvironment(request, inherited = process.env) {
   const environment = gitEnvironment({ ...Object.fromEntries([...names].filter(name => inherited[name] !== undefined).map(name => [name, inherited[name]])),
     ...request.environment, CI: "1" });
   if (stagesCursorEvidence) {
+    // Inherited profile selectors belong to the invoking process. Settings
+    // on the assignment belong to its original checkout, even in a copy.
+    for (const name of ["CURSOR_CONFIG_DIR", "XDG_CONFIG_HOME"]) {
+      if (!environment[name]?.trim()) continue;
+      const base = Object.hasOwn(request.environment ?? {}, name)
+        ? request.assignment.sourceRepository ?? request.cwd : process.cwd();
+      environment[name] = path.resolve(base ?? process.cwd(), environment[name]);
+    }
     // The adapter runs from the assignment cwd. Anchor inherited credential
     // locators while the caller's working directory is still available.
     for (const name of credentialFileVariables) {

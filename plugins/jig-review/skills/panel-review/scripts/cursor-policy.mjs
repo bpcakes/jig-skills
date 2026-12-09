@@ -217,15 +217,18 @@ function restrictedPermissions(env, roots, source, config, inputs) {
 export async function resolveCursorPolicy(root, repository, { sourceRepository = repository, fileAccess = "restricted", inputs = [], deadlineAt, signal }, env = process.env) {
   if (!["restricted", "host"].includes(fileAccess)) throw new Error("Unsupported Cursor file access.");
   const roots = [...new Set([sourceRepository, repository].map(file => realpathSync(file)))];
-  const source = env.CURSOR_CONFIG_DIR?.trim() ? env.CURSOR_CONFIG_DIR
-    : env.XDG_CONFIG_HOME?.trim() ? path.join(env.XDG_CONFIG_HOME, "cursor") : path.join(env.HOME, ".cursor");
+  const selected = env.CURSOR_CONFIG_DIR?.trim() ? env.CURSOR_CONFIG_DIR : null;
+  const source = path.resolve(roots[0], selected ?? (env.XDG_CONFIG_HOME?.trim()
+    ? path.join(env.XDG_CONFIG_HOME, "cursor") : path.join(env.HOME, ".cursor")));
   const defaults = { version: 1, editor: { vimMode: false } };
   if (fileAccess === "restricted") {
     const permissions = restrictedPermissions(env, roots, source, path.join(root, "home", ".cursor"), inputs);
     return { settings: { ...defaults, approvalMode: "allowlist", sandbox: { mode: "enabled", readBoundary: "workspace" }, permissions }, userSandbox: null };
   }
 
-  const policy = optionalPolicy(path.join(source, "cli-config.json")) ?? {};
+  const profile = optionalPolicy(path.join(source, "cli-config.json"));
+  if (!profile && selected) throw setupError(`The selected Cursor profile has no cli-config.json in ${source}.`);
+  const policy = profile ?? {};
   const userSandbox = hostUserSandbox(env.HOME);
   const approvalMode = policy.approvalMode ?? "allowlist";
   const { mode = "disabled", readBoundary, networkAccess, networkAllowlist } = policy.sandbox ?? {};

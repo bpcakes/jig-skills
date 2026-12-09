@@ -61,7 +61,7 @@ export async function prepareCursorSession(root, policy, cursor, runtime, env = 
   const useInstalledLogin = cursor.installedLoginCandidate && !env.CURSOR_AUTH_TOKEN && !env.CURSOR_API_KEY
     && env.AGENT_CLI_CREDENTIAL_STORE !== "memory" && await canBorrowCursorLogin(cursor.executable, runtime);
   const environment = childEnvironment(env, {
-    PATH: [...(cursor.distribution ? [] : [path.dirname(process.execPath)]), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(path.delimiter), HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+    PATH: cursor.runtimePath, HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
     CURSOR_DATA_DIR: config, CURSOR_CONFIG_DIR: config, AGENT_CLI_CREDENTIAL_STORE: "memory",
     ...await cursorAuthentication(env, useInstalledLogin, runtime) });
   return { environment, verifyPolicy };

@@ -96,6 +96,15 @@ function trailingCoverage(report) {
   return { index, value: last.value, repeated: index !== last.index };
 }
 
+// A reply made up solely of coverage tags carries no report body, even if
+// their contents are malformed.
+export function reportBody(text, footer = trailingCoverage(text)) {
+  const report = footer ? text.slice(0, footer.index).trim() : text;
+  let end = report.length;
+  for (let tags = coverageTagsBefore(report, end); tags; tags = coverageTagsBefore(report, end)) end = tags.index;
+  return report.slice(0, end).trim() ? report : "";
+}
+
 // Provider formatting failures may improve on the controller's next attempt.
 // Keep quoted model text and metadata out of provider error classification.
 function responseError(message) {
@@ -339,19 +348,12 @@ class ReviewEvidence {
           invalid = true;
         } else reviewed.add(entry.id);
       }
-      report = report.slice(0, footer.index).trim();
     }
-    // A reply that holds nothing outside coverage tags is no review, whether or
-    // not what the tags hold could be read as a statement. Statements are gone
-    // from the report by now, so the tag pairs that end it hold other text.
-    let outside = report.length;
-    for (let tags = coverageTagsBefore(report, outside); tags; tags = coverageTagsBefore(report, outside)) outside = tags.index;
-    if (!report.slice(0, outside).trim()) report = "";
     const missing = [...this.receipts.keys()].filter(id => !reviewed.has(id));
     const total = this.receipts.size;
     const complete = reviewed.size > 0 && !missing.length && !invalid && !context.incomplete;
     const coverage = complete ? "reviewer-attested" : reviewed.size ? "limited" : "none";
-    return { body: report, verdict, coverage, reviewed: reviewed.size, total, invalid, missing, context };
+    return { body: reportBody(report, footer), verdict, coverage, reviewed: reviewed.size, total, invalid, missing, context };
   }
 
   structuredReport(report, context) {

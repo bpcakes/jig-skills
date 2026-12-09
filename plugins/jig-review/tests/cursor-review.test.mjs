@@ -87,7 +87,15 @@ test("Cursor preserves verified coverage and classifies failures before attachin
 import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(providerFixtureUrl)};
 const model = process.argv[process.argv.indexOf("--model") + 1];
 const { reviewed } = readEvidence(process.cwd());
-if (model === "transient" || model === "auth") {
+if (model === "separate-footer") {
+  const body = JSON.stringify({ findings: ["fixture finding"] });
+  const report = withCoverage(body, reviewed, "findings");
+  console.log(JSON.stringify({ type: "system", subtype: "init", model }));
+  for (const text of ["Checking the assignment.", body, report.slice(body.length).trim()]) {
+    console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } }));
+  }
+  console.log(JSON.stringify({ type: "result", subtype: "success", result: "Checking the assignment." + report }));
+} else if (model === "transient" || model === "auth") {
   console.log(JSON.stringify({ type: "system", subtype: "init", model: "ENOENT" }));
   console.error(model === "auth" ? "authentication required" : "service busy");
   process.exitCode = 1;
@@ -110,6 +118,9 @@ if (model === "transient" || model === "auth") {
     assert.equal(metadata.status, "not reviewed");
     assert.equal(metadata.coverage, coverage);
   }
+  const options = { cwd: repo, scope: "working-tree", expectedFingerprint, model: "separate-footer", timeoutMs: 10_000 };
+  assert.deepEqual(await runCursorReview(options, { cursorBin: executable, parseReport: JSON.parse,
+    metaFile: path.join(dir, "split.json") }), { findings: ["fixture finding"] });
 });
 
 test("interrupted Cursor output is uncertain and a malformed final report is retryable", async t => {
@@ -384,6 +395,15 @@ test("Cursor extracts the model and terminal report from stream-json", () => {
   const final = { type: "assistant", message: { content: [{ type: "text", text: "Finding text" }] } };
   assert.deepEqual(parseCursorResult(stream(init, final, { ...result, result: "Opening evidence.Finding text" })),
     { model: "fixture-model", report: "Finding text" });
+  const assistant = text => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const footer = '<review-coverage>{"reviewed":[],"verdict":"findings"}</review-coverage>';
+  const body = "Finding one.\nFinding two.";
+  const report = body + "\n" + footer;
+  for (const events of [[assistant(footer)], [assistant("Finding one."), assistant("Finding two."), assistant(footer)]]) {
+    assert.equal(parseCursorResult(stream(init, ...events, { ...result, result: report })).report, report);
+  }
+  assert.equal(parseCursorResult(stream(init, assistant("Reading files."), { type: "tool_call" },
+    assistant(body), assistant(footer), { ...result, result: "Reading files." + report })).report, report);
   for (const output of [Buffer.alloc(0), Buffer.from("Legacy plaintext"), stream(init),
     stream(init, { ...result, result: "" }), stream(init, { ...result, is_error: true })]) {
     assert.throws(() => parseCursorResult(output));

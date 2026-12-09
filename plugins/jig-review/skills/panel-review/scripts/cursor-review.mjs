@@ -12,7 +12,7 @@ import {
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
+import { reportBody, requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { assertIndependentWorkspace, prepareCursorSession, resolveCursorPolicy } from "./cursor-session.mjs";
@@ -159,11 +159,28 @@ class CursorTranscript {
   bytes = 0;
   model = null;
   terminal = null;
-  lastAssistantText = null;
+  firstAnswerText = null;
+  lastAnswerText = null;
   permissionMode = null;
 
-  constructor(onResult) {
+  constructor(onResult, parseReport) {
     this.onResult = onResult;
+    this.parseReport = parseReport;
+  }
+
+  selectReport(report) {
+    const body = reportBody(report);
+    if (!this.lastAnswerText || !body.endsWith(this.lastAnswerText)) return report;
+    if (this.parseReport && this.lastAnswerText !== this.firstAnswerText) {
+      // A standalone schema-valid final message can follow progress without
+      // an intervening tool call. Always retain the terminal receipt footer.
+      try {
+        this.parseReport(this.lastAnswerText);
+        return report.slice(body.length - this.lastAnswerText.length);
+      } catch { /* The structured answer may span multiple assistant events. */ }
+    }
+    const start = body.indexOf(this.firstAnswerText);
+    return start > 0 && start === body.lastIndexOf(this.firstAnswerText) ? report.slice(start) : report;
   }
 
   write(chunk) {
@@ -197,13 +214,20 @@ class CursorTranscript {
         this.permissionMode = event.permissionMode;
       }
     }
-    // In stream-json, Cursor can concatenate progress messages and the final
-    // assistant answer in result.result. Only select a complete final message
-    // that the successful terminal event itself confirms.
+    // The terminal result can prefix the answer with progress from before a
+    // tool call. The answer itself can span several assistant events.
+    if (event.type === "tool_call") {
+      this.firstAnswerText = null;
+      this.lastAnswerText = null;
+    }
     if (event.type === "assistant" && Array.isArray(event.message?.content)) {
       const answer = event.message.content.filter(block => block?.type === "text" && typeof block.text === "string")
         .map(block => block.text).join("").trim();
-      this.lastAssistantText = answer && Buffer.byteLength(answer) <= MAX_CURSOR_OUTPUT_BYTES ? answer : null;
+      const body = Buffer.byteLength(answer) <= MAX_CURSOR_OUTPUT_BYTES ? reportBody(answer) : "";
+      if (body) {
+        this.firstAnswerText ??= body;
+        this.lastAnswerText = body;
+      }
     }
     if (event.type === "result") {
       if (this.terminal) throw new Error("Cursor returned a duplicate terminal result.");
@@ -215,7 +239,7 @@ class CursorTranscript {
       // Keep that outcome until the process settles, including an unusable answer.
       this.terminal = {
         success: event.subtype === "success" && event.is_error !== true,
-        report: this.lastAssistantText && report.endsWith(this.lastAssistantText) ? this.lastAssistantText : report,
+        report: this.selectReport(report),
       };
       this.onResult?.(this.terminal.report);
     }
@@ -285,12 +309,14 @@ async function runCursorReview(options, dependencies = {}) {
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     signal?.throwIfAborted();
     writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    const cursor = resolveCursorExecutable(scope.repoRoot, process.env, dependencies.cursorBin, options.sourceRepository);
+    const cursor = resolveCursorExecutable(scope.repoRoot, process.env, {
+      override: dependencies.cursorBin, sourceRepository: options.sourceRepository, fileAccess: options.fileAccess,
+    });
     if (!cursor) throw new Error("ENOENT: Cursor executable unavailable.");
     const session = await prepareCursorSession(evidence.root, policy, cursor, { deadlineAt, signal });
     const restricted = options.fileAccess !== "host";
     const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
-    const transcript = new CursorTranscript(report => record?.write(report));
+    const transcript = new CursorTranscript(report => record?.write(report), dependencies.parseReport);
     const metaFile = dependencies.metaFile ?? metaDestination(options.metaFile, scope.repoRoot);
     const metaFd = openSync(metaFile, "wx", 0o600);
     const metadata = { provider: "Cursor", requestedModel: options.model ?? resolveCursorOptions(options, "--").model,

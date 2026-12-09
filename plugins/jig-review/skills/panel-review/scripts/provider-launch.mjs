@@ -39,21 +39,41 @@ export function cursorReleaseDirectory(executable, account) {
   return null;
 }
 
-export function resolveCursorExecutable(repository, env = process.env, override = env.JIG_CURSOR_BIN, sourceRepository = repository) {
+// A host wrapper may delegate through the operator's PATH. Canonicalize it
+// before changing cwd and keep checkout and shared writable bins out.
+function hostWrapperDirectories(directories, inCheckout) {
+  const uid = process.getuid();
+  return directories.flatMap(dir => {
+    try {
+      const real = realpathSync(dir);
+      const stat = statSync(real);
+      return !inCheckout(real) && stat.isDirectory() && (stat.uid === 0 || stat.uid === uid)
+        && !(stat.mode & 0o022) ? [real] : [];
+    } catch (error) {
+      if (!unavailablePath.has(error.code)) throw error;
+      return [];
+    }
+  });
+}
+
+export function resolveCursorExecutable(repository, env = process.env, {
+  override = env.JIG_CURSOR_BIN, sourceRepository = repository, fileAccess = "restricted",
+} = {}) {
   const searchPath = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
   if (override == null && !searchPath.length) return null;
   const selected = override != null ? findExecutable(override, sourceRepository, env)
     : findExecutable("cursor-agent", repository, { PATH: searchPath.join(path.delimiter) });
   if (!selected) return null;
   const executable = realpathSync(selected);
-  if (override == null) {
-    const roots = [sourceRepository, repository].map(file => realpathSync(file));
-    const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
-    if (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected)))) return null;
-  }
+  const roots = [sourceRepository, repository].map(file => realpathSync(file));
+  const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
+  if (override == null && (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected))))) return null;
   const distribution = cursorReleaseDirectory(executable);
+  const directories = fileAccess === "host" && override != null ? hostWrapperDirectories(searchPath, inCheckout) : [];
+  const runtimePath = [...new Set([...directories, ...(distribution ? [] : [path.dirname(process.execPath)]),
+    "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(path.delimiter);
   // Host-mode overrides keep their invocation name (including multicall shims).
-  return { executable: override == null ? executable : selected, distribution, installedLoginCandidate: override == null && distribution !== null };
+  return { executable: override == null ? executable : selected, distribution, runtimePath, installedLoginCandidate: override == null && distribution !== null };
 }
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
@@ -164,7 +184,8 @@ export function credentialFilePaths(name, value) {
   if (!value) return [];
   return name === "KUBECONFIG" ? value.split(path.delimiter).filter(Boolean) : [value];
 }
-const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
+// USER and LOGNAME identify the OS account to native credential stores.
+const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
 export const providerVariables = {
   claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NODE_EXTRA_CA_CERTS"],
   codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"],

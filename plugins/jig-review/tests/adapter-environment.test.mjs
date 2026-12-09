@@ -45,7 +45,7 @@ const git = (...args) => spawnSync('git', [...repoArgs, ...args], { encoding: 'u
 const root = git('rev-parse', '--show-toplevel');
 const observation = JSON.stringify({
   evidence: evidence.text, root: root.status === 0 ? root.stdout.trim() : null,
-  staged: git('diff', '--cached').stdout, gitDir: process.env.GIT_DIR,
+  staged: git('diff', '--cached').stdout, gitDir: process.env.GIT_DIR, user: process.env.USER, login: process.env.LOGNAME,
   index: process.env.GIT_INDEX_FILE, configCount: process.env.GIT_CONFIG_COUNT,
   claudeKey: process.env.ANTHROPIC_API_KEY, cursorKey: process.env.CURSOR_API_KEY,
   googleKey: process.env.GEMINI_API_KEY, fixtureVariable: process.env.JIG_TEST_CAPTURE, unknownCredential: process.env.FIXTURE_DATABASE_TOKEN
@@ -55,7 +55,7 @@ sendReport(${JSON.stringify(provider)}, withCoverage(observation, evidence.revie
     chmodSync(fake, 0o755);
     const cli = fileURLToPath(new URL(`../skills/panel-review/scripts/${provider}-review.mjs`, import.meta.url));
     const result = spawnSync(process.execPath, [cli, "--cwd", requested, "--scope", "working-tree", "--expected-fingerprint", fingerprint.fingerprint, "--timeout-ms", "15000", ...excludePaths.flatMap(p => ["--exclude-path", p])], {
-      env: { ...process.env, TMPDIR: temporary, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
+      env: { ...process.env, USER: "fixture-account", LOGNAME: "fixture-login", TMPDIR: temporary, [`JIG_${provider.toUpperCase()}_BIN`]: fake, JIG_TEST_CAPTURE: capture, FIXTURE_DATABASE_TOKEN: "fixture-database", GEMINI_API_KEY: "fixture-gemini-key", ANTHROPIC_API_KEY: "fixture-claude-key", CURSOR_API_KEY: "fixture-cursor-key", CURSOR_AUTH_TOKEN: "",
         ...(redirect === "pathspecs" ? { GIT_LITERAL_PATHSPECS: "1", GIT_GLOB_PATHSPECS: "1", GIT_NOGLOB_PATHSPECS: "1", GIT_ICASE_PATHSPECS: "1" } : { GIT_INDEX_FILE: redirect === "index" ? alternate : path.join(other, ".git/index") }),
         ...(redirect === "repository" ? { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other } : {}),
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.filemode", GIT_CONFIG_VALUE_0: "false" },
@@ -63,6 +63,8 @@ sendReport(${JSON.stringify(provider)}, withCoverage(observation, evidence.revie
     });
     assert.equal(result.status, 0, result.stderr);
     const observed = JSON.parse(result.stdout.split("\n").find(line => line.startsWith("{")));
+    assert.equal(observed.user, "fixture-account");
+    assert.equal(observed.login, "fixture-login");
     assert.equal(observed.unknownCredential, undefined, "unrelated database credential reached provider");
     if (provider === "cursor") {
       assert.equal(observed.root, null);

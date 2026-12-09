@@ -58,9 +58,15 @@ test("saved Cursor grants belong only to the active release in the OS account's 
   writeFileSync(module, "fixture", { mode: 0o600 });
   assert.equal(await trusted(), true);
   if (process.platform === "darwin") {
+    execFileSync("/bin/chmod", ["+a", "everyone allow list,search,readattr,file_inherit,directory_inherit", home]);
+    execFileSync("/bin/chmod", ["+a", "everyone allow read,readextattr,readsecurity", module]);
+    assert.equal(await trusted(), true, "read-only ACLs on the installation and its ancestors");
     execFileSync("/bin/chmod", ["+a", "everyone allow write", module]);
     assert.equal(await trusted(), false, "writable ACL");
     execFileSync("/bin/chmod", ["-N", module]);
+    execFileSync("/bin/chmod", ["+a", "everyone allow delete_child", modules]);
+    assert.equal(await trusted(), false, "permission to replace an installed module");
+    execFileSync("/bin/chmod", ["-N", modules]);
   }
   chmodSync(module, 0o666);
   assert.equal(await trusted(), false, "writable transitive module");
@@ -165,6 +171,14 @@ test("reviewers retain the worker's configured proxy routing through both enviro
   }
 });
 
+test("native accounts retain the login identity through both environment filters", () => {
+  const identity = { USER: "account", LOGNAME: "login" };
+  for (const provider of ["claude", "codex", "cursor", "antigravity"]) {
+    const worker = commandEnvironment({ role: "review", assignment: { provider } }, { ...identity, FOREIGN_TOKEN: "private" });
+    assert.deepEqual(childEnvironment(worker, {}, provider), identity);
+  }
+});
+
 test("private endpoint trust follows the selected reviewer through worker and child environments", () => {
   const certificates = { CODEX_CA_CERTIFICATE: "/codex.pem", SSL_CERT_FILE: "/fallback.pem", NODE_EXTRA_CA_CERTS: "/claude.pem" };
   const inherited = { ...certificates, NODE_OPTIONS: "--some-option", NODE_TLS_REJECT_UNAUTHORIZED: "0" };
@@ -192,4 +206,16 @@ test("the Cursor worker anchors credential locators before entering an assignmen
   const custom = commandEnvironment({ ...request, command: ["custom-reviewer"], environment: {} }, inherited);
   assert.equal(custom.GOOGLE_APPLICATION_CREDENTIALS, undefined);
   assert.equal(custom.KUBECONFIG, undefined);
+});
+
+test("the Cursor worker binds profile selectors to their original directory", () => {
+  const request = { role: "review", command: [process.execPath, bundledProviderBridge, "cursor"],
+    cwd: "/isolated/checkout", assignment: { provider: "cursor", sourceRepository: "/original/checkout" } };
+  const selectors = { CURSOR_CONFIG_DIR: "../profile", XDG_CONFIG_HOME: "config" };
+  const inherited = commandEnvironment(request, selectors);
+  assert.equal(inherited.CURSOR_CONFIG_DIR, path.resolve("../profile"));
+  assert.equal(inherited.XDG_CONFIG_HOME, path.resolve("config"));
+  const configured = commandEnvironment({ ...request, environment: selectors }, {});
+  assert.equal(configured.CURSOR_CONFIG_DIR, "/original/profile");
+  assert.equal(configured.XDG_CONFIG_HOME, "/original/checkout/config");
 });

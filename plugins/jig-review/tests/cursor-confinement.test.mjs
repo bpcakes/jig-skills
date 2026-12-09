@@ -222,7 +222,7 @@ else console.log(result);
   await t.test("a standalone sandbox policy survives relocation or fails before launch", () => {
     const emptyProfile = path.join(directory, "no-cli-config");
     const sandboxFile = path.join(config, "sandbox.json");
-    const run = () => launchWith({ CURSOR_CONFIG_DIR: emptyProfile }, "--file-access", "host");
+    const run = () => launchWith({ CURSOR_CONFIG_DIR: "", XDG_CONFIG_HOME: emptyProfile }, "--file-access", "host");
     try {
       const selected = { readBoundary: "workspace", networkPolicy: { default: "deny" } };
       writeFileSync(sandboxFile, JSON.stringify(selected));
@@ -237,6 +237,19 @@ else console.log(result);
         assert.doesNotMatch(rejected.stdout, /Fixture review complete/);
       }
     } finally { rmSync(sandboxFile, { force: true }); }
+  });
+  await t.test("isolated host reviews honor a relative selected profile and fail closed if it disappears", async () => {
+    const copy = path.join(directory, "copies", "repo");
+    mkdirSync(copy, { recursive: true });
+    const selected = path.join(directory, "selected-profile");
+    mkdirSync(selected);
+    const file = path.join(selected, "cli-config.json");
+    writeFileSync(file, JSON.stringify({ permissions: { deny: ["Read(value.txt)"] } }));
+    const resolve = () => resolveCursorPolicy(path.join(directory, "private"), copy,
+      { fileAccess: "host", sourceRepository: repo }, { HOME: home, CURSOR_CONFIG_DIR: "../selected-profile" });
+    await assert.rejects(resolve(), error => error.retryable === false && /host read deny/.test(error.message));
+    rmSync(file);
+    await assert.rejects(resolve(), error => error.retryable === false && /selected Cursor profile/.test(error.message));
   });
   await t.test("workspace-only host evidence admits external inputs only within the selected read paths", async () => {
     const sandboxFile = path.join(config, "sandbox.json");
@@ -313,6 +326,22 @@ else console.log(result);
       assert.equal(launched.status, 0, launched.stderr);
       assert.match(launched.stdout, /Cursor reviewer: restricted/);
     }
+  });
+  await t.test("only an explicit host wrapper can delegate through the operator's external bin directory", () => {
+    const bin = path.join(home, ".local/bin");
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    symlinkSync(stub, path.join(bin, "cursor-agent"));
+    const wrapper = path.join(directory, "cursor-wrapper");
+    writeFileSync(wrapper, '#!/bin/sh\nexec cursor-agent "$@"\n', { mode: 0o700 });
+    const settings = { JIG_CURSOR_BIN: wrapper, PATH: [".", repo, bin, "/usr/bin", "/bin"].join(path.delimiter) };
+    const host = launchWith(settings, "--file-access", "host");
+    assert.equal(host.status, 0, host.stderr);
+    const dirs = JSON.parse(host.stdout.split("\n").find(line => line.startsWith("{"))).env.PATH.split(path.delimiter);
+    assert.ok(dirs.includes(bin));
+    assert.ok(!dirs.includes(".") && !dirs.includes(repo));
+    const restricted = launchWith(settings);
+    assert.notEqual(restricted.status, 0);
+    assert.doesNotMatch(restricted.stdout, /Fixture review complete/);
   });
   await t.test("a custom executable without an explicit credential never starts", () => {
 

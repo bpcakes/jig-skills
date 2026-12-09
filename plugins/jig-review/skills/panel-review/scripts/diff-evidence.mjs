@@ -5,7 +5,7 @@ const PATCH_METADATA = ["index ", "old mode ", "new mode ", "new file mode ", "d
 const PREFIX_BYTES = Math.max(...[...HEADERS, ...PATCH_METADATA].map(prefix => prefix.length));
 
 export function credentialPath(name) {
-  return name.split("/").some(component => component.startsWith(".env"));
+  return /(?:^|\/)\.env/i.test(name);
 }
 
 // Git C-quotes control characters and quotes, but always spells path

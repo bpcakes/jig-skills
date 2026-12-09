@@ -6,6 +6,11 @@ import { runCommand } from "./review-context.mjs";
 import { cursorReleaseDirectory } from "./provider-launch.mjs";
 import { remainingAdapterTime } from "./adapter-runtime.mjs";
 
+// Names printed by Darwin ls -le. Inheritance flags do not themselves
+// grant any operation. Unknown grants cannot establish a read-only ACL.
+const readOnlyAclRights = new Set(["read", "list", "execute", "search", "readattr", "readextattr",
+  "readsecurity", "synchronize", "file_inherit", "directory_inherit", "limit_inherit", "only_inherit"]);
+
 // macOS ACLs can grant writes independently of POSIX permission bits. Paths
 // are already lstat-checked, and ls prints escaped names under the C locale.
 async function permitsOnlyOwnerWrites(paths, { signal, deadlineAt }) {
@@ -14,7 +19,11 @@ async function permitsOnlyOwnerWrites(paths, { signal, deadlineAt }) {
     env: { LC_ALL: "C" }, signal, timeoutMs: Math.min(1000, remainingAdapterTime(deadlineAt)),
     killGraceMs: 0, stdioDrainMs: 0, maxBuffer: 1024 * 1024,
   });
-  return !/^\s*\d+: .*\ballow\b/m.test(result.stdout.toString("utf8"));
+  return result.stdout.toString("utf8").split("\n").every(line => {
+    if (!/^\s*\d+:/.test(line)) return true;
+    const entry = /\s(allow|deny) (\S+)$/.exec(line);
+    return entry && (entry[1] === "deny" || entry[2].split(",").every(right => readOnlyAclRights.has(right)));
+  });
 }
 
 async function privatelyInstalled(release, account, runtime) {

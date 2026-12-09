@@ -18,7 +18,28 @@ const PROJECT_DOC_OVERRIDES = Object.freeze(["-c", "project_doc_max_bytes=0"]);
 const CONFIG_FILE = "config.toml";
 
 export const MISSING_CREDENTIALS = "the Codex CLI reviewer requires file-based credentials in the selected home";
-const PRIVATE_PROVIDER_KEY = "JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL";
+const PRIVATE_PROVIDER_KEY = "JIG_REVIEW_CODEX_PROVIDER_KEY";
+
+// Keep transport settings under private names. A configured header might
+// name PATH or a loader variable, neither of which it may set on the child.
+function bindProviderEnvironment(provider, environment, fromCheckout) {
+  const bindings = {};
+  const aliases = new Map();
+  function bind(source, alias) {
+    if (fromCheckout) throw isolationError("A configuration in the reviewed checkout cannot select provider credentials.");
+    if (aliases.has(source)) return aliases.get(source);
+    aliases.set(source, alias);
+    if (Object.hasOwn(environment, source)) bindings[alias] = environment[source];
+    return alias;
+  }
+  if (typeof provider.env_key === "string") provider.env_key = bind(provider.env_key, PRIVATE_PROVIDER_KEY);
+  for (const [header, variable] of Object.entries(provider.env_http_headers ?? {})) {
+    if (typeof variable === "string") {
+      provider.env_http_headers[header] = bind(variable, `JIG_REVIEW_CODEX_PROVIDER_HEADER_KEY_${aliases.size}`);
+    }
+  }
+  return { bindings, changed: aliases.size > 0 };
+}
 
 // Older Codex versions can select a default profile in config.toml. Apply
 // that provider selection when present and strip project trust in each layer.
@@ -41,18 +62,14 @@ function privateConfig(text, { orchestrationChannel, environment, fromCheckout }
   const providerId = profile?.model_provider ?? config.model_provider;
   const provider = typeof providerId === "string" && Object.hasOwn(config.model_providers ?? {}, providerId)
     ? config.model_providers[providerId] : undefined;
-  const key = provider?.env_key;
-  if (fromCheckout && environment && typeof key === "string") {
-    throw isolationError("A configuration in the reviewed checkout cannot select provider credentials.");
-  }
-  const credential = environment && typeof key === "string" && Object.hasOwn(environment, key) ? environment[key] : undefined;
-  if (credential) {
-    provider.env_key = PRIVATE_PROVIDER_KEY;
-    for (const [header, variable] of Object.entries(provider.env_http_headers ?? {})) {
-      if (variable === key) provider.env_http_headers[header] = PRIVATE_PROVIDER_KEY;
+  const transport = environment && provider ? bindProviderEnvironment(provider, environment, fromCheckout) : { bindings: {}, changed: false };
+  if (transport.changed) {
+    const policy = config.shell_environment_policy ??= {};
+    for (const layer of [policy, profile?.shell_environment_policy].filter(Boolean)) {
+      layer.exclude = [...new Set([...(layer.exclude ?? policy.exclude ?? []), "JIG_REVIEW_CODEX_PROVIDER_*"])];
     }
   }
-  return { text: changed || credential ? toml.stringify(config, { numbersAsFloat: true }) : text, credential };
+  return { text: changed || transport.changed ? toml.stringify(config, { numbersAsFloat: true }) : text, bindings: transport.bindings };
 }
 
 function reviewerConfig(text, options) {
@@ -76,14 +93,14 @@ function prepareHome(sourceHome, privateHome, options = {}) {
     ...options, fromCheckout,
   });
   writeFileSync(path.join(privateHome, CONFIG_FILE), config.text, { flag: "wx", mode: 0o600 });
-  return config.credential ? { [PRIVATE_PROVIDER_KEY]: config.credential } : {};
+  return config.bindings;
 }
 
 export function prepareSessionHome(sourceHome, privateHome, options) {
   const credential = prepareHome(sourceHome, privateHome, options);
   const auth = path.join(sourceHome, "auth.json");
   if (statSync(auth, { throwIfNoEntry: false })?.isFile()) symlinkSync(auth, path.join(privateHome, "auth.json"));
-  else if (!Object.hasOwn(credential, PRIVATE_PROVIDER_KEY)) {
+  else if (!credential[PRIVATE_PROVIDER_KEY]) {
     const message = `the selected Codex home has no auth.json; ${MISSING_CREDENTIALS}`;
     throw Object.assign(new Error(message), { providerError: message });
   }

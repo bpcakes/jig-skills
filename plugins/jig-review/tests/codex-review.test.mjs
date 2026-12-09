@@ -27,6 +27,7 @@ import {
   writeShim,
 } from "../skills/panel-review/scripts/codex-review.mjs";
 import { mcpOverrides, mcpServers, pinnedOverrides, prepareHome, reviewerConfig } from "../skills/panel-review/scripts/codex-session.mjs";
+import toml from "../skills/panel-review/scripts/vendor/smol-toml-1.9.1.cjs";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { CHANNEL_SETTINGS, verifiedReadOnlyChannel } from "../skills/panel-review/scripts/orchestration-channel.mjs";
@@ -320,32 +321,45 @@ test("without a launcher the environment's own credentials are left to Codex's p
   for (const name of API_KEY_VARIABLES) assert.equal(f.captured().env[name], `own-${name}`);
 });
 
-test("direct Codex binds only the selected provider credential to the frozen private configuration", async t => {
+test("direct Codex binds only the active provider's key and headers to the private transport", async t => {
   const f = await adapterFixture(t);
   const config = path.join(f.sourceHome, "config.toml");
   const settings = `model_provider = "custom.api"
+[shell_environment_policy]
+exclude = ["KEEP_PRIVATE"]
 [model_providers."custom.api"]
 env_key = "FIXTURE_SELECTED_KEY"
+env_http_headers = { Authorization = "FIXTURE_SELECTED_KEY", Tenant = "FIXTURE_TENANT", Route = "FIXTURE_TENANT" }
 [model_providers.inactive]
 env_key = "FIXTURE_UNUSED_KEY"
+env_http_headers = { Tenant = "FIXTURE_UNUSED_TENANT" }
 `;
   writeFileSync(config, settings);
   // A custom API-key provider has no need for a ChatGPT auth.json.
   rmSync(path.join(f.sourceHome, "auth.json"));
-  withEnvironment(t, { FIXTURE_SELECTED_KEY: "selected-value", FIXTURE_UNUSED_KEY: "unselected-value" });
+  withEnvironment(t, { FIXTURE_SELECTED_KEY: "selected-value", FIXTURE_TENANT: "selected-tenant",
+    FIXTURE_UNUSED_KEY: "unselected-value", FIXTURE_UNUSED_TENANT: "unselected-tenant" });
   const runner = fakeProvider(f.scratch, "custom.mjs");
   const report = await runCodexReview(f.parse(), { codexBin: runner });
   assert.match(report, /No actionable findings/);
   const { env, home } = f.captured();
-  assert.match(home.config, /env_key = "JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL"/);
+  const parsed = toml.parse(home.config);
+  const provider = parsed.model_providers["custom.api"];
+  assert.equal(env[provider.env_key], "selected-value");
+  assert.equal(provider.env_http_headers.Authorization, provider.env_key);
+  assert.equal(env[provider.env_http_headers.Tenant], "selected-tenant");
+  assert.equal(provider.env_http_headers.Route, provider.env_http_headers.Tenant);
+  for (const alias of [provider.env_key, provider.env_http_headers.Tenant]) assert.match(alias, /^JIG_REVIEW_CODEX_PROVIDER_/);
+  assert.deepEqual(parsed.shell_environment_policy.exclude, ["KEEP_PRIVATE", "JIG_REVIEW_CODEX_PROVIDER_*"]);
   assert.equal(home.authResolves, false);
-  assert.equal(env.JIG_REVIEW_CODEX_PROVIDER_CREDENTIAL, "selected-value");
   assert.ok(!Object.values(env).includes("unselected-value"));
+  assert.ok(!Object.values(env).includes("unselected-tenant"));
   assert.equal(env.FIXTURE_SELECTED_KEY, undefined);
+  assert.equal(env.FIXTURE_TENANT, undefined);
   assert.equal(readFileSync(config, "utf8"), settings);
   const checkoutHome = path.join(f.repo, "local-home");
   mkdirSync(checkoutHome);
-  writeFileSync(path.join(checkoutHome, "config.toml"), settings);
+  writeFileSync(path.join(checkoutHome, "config.toml"), settings.replace('env_key = "FIXTURE_SELECTED_KEY"', ""));
   withEnvironment(t, { CODEX_HOME: checkoutHome });
   await assert.rejects(runCodexReview({ ...f.parse(), expectedFingerprint: await workingTreeFingerprint(f.repo) }, { codexBin: runner }),
     /checkout cannot select provider credentials/);
