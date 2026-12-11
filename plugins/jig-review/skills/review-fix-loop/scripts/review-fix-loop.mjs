@@ -413,8 +413,9 @@ async function createRunLocked({ cwd = process.cwd(), contract, options = parseA
       seenContents: [initial.contentHash], questions: [], answers: [], validationCycle: null, validationFailure: null };
     for (const finding of findings) {
       const id = `f-${hash([finding.path, finding.key]).slice(0, 16)}`;
-      run.ledger[id] = { ...finding, id, reportEvidence: finding.evidence, status: "unresolved",
-        history: [{ pass: 0, event: "imported-review", handoffHash: importedReview.hash, evidence: finding.evidence }] };
+      const history = priorDeferral(importedReview, finding)?.history
+        ?? [{ pass: 0, event: "imported-review", handoffHash: importedReview.hash, evidence: finding.evidence }];
+      run.ledger[id] = { ...finding, id, reportEvidence: finding.evidence, status: "unresolved", history };
     }
     json(path.join(directory, "task-contract.json"), contract);
     json(path.join(directory, "validation-plan.json"), { discovery, commands: contract.requiredValidation });
@@ -749,9 +750,7 @@ function completeIssue(run) {
   else assignment.instructions += " Keep the original checkout read-only; this assignment uses a private copy for isolated execution or assessment of an unpublished candidate. Legacy inline edits are accepted if you leave the assignment copy unchanged.";
   if (role === "review" || role === "adjudicate") {
     assignment.instructions += " Do not run the contract's validation commands, builds, or test suites, in whole or in part. Only the controller's receipts establish validation results.";
-    assignment.instructions += role === "review"
-      ? " Use permitted commands only for read-only inspection. Do not execute project code, dependencies, or runtime probes. Check mock assumptions against the actual dependency or consumer source."
-      : " Where your tooling permits commands, use them only for read-only inspection and small read-only boundary probes.";
+    assignment.instructions += " Use permitted commands only for read-only inspection. Do not execute project code, dependencies, or runtime probes. Check mock assumptions against the actual dependency or consumer source.";
   } else {
     assignment.instructions += " When a dependency or consumer contract matters, inspect its implementation or run a small real boundary probe before relying on mocks. Diagnostic commands may write ignored build/cache outputs in assignment.repository; put other scratch files outside it. Only controller validation can supply required validation evidence.";
   }
@@ -871,8 +870,8 @@ function acceptance(run, report) {
   }
   if (ids.size !== contract.acceptanceCriteria.length) throw new Error("Missing acceptance criteria in review.");
 }
-// A deferred handoff item stays outside the active ledger until independently
-// reported. Keep its original attribution in history, separate from the new report.
+// Promotion and independent rediscovery both preserve the original disposition
+// for adjudication, separate from the current assessment.
 function priorDeferral(handoff, finding) {
   const prior = handoff?.payload.deferredFindings?.find(f => f.path === finding.path && f.key === finding.key);
   if (!prior) return;

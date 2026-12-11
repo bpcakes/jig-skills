@@ -54,7 +54,7 @@ The controller derives the route from the diagnosis; see [stall recovery](recove
 
 A stateful policy check can still reject a submitted result during `run` or `advance`, which counts as an attempt. The retried entry then shows the reason in `status.assignments[].previousError`. A retried triage, repair or adjudication assignment also carries it in `assignment.previousAttempt.error`; a retried review shows it in the status output only. A triage that reopens for a stall signal its assignment did not show records no error; read the new signal from `recoveryContext.signals`. Research answers belong in the evidence and resulting next action, not an unrelated list of questions. A recovery handoff preserves the frozen contract, evidence and budgets; it does not itself create tracker tasks or reset source.
 
-An `adjudicate` assignment is a separate read-only role with a selected provider other than the triage host. Run it in a fresh context containing only its assignment and current repository. It receives the disputed claims and their rejection histories. Return one verdict per supplied finding:
+An `adjudicate` assignment is a separate read-only role with a selected provider other than the triage host. Run it in a fresh context containing only its assignment and current repository. Assess the disputed claims and their rejection or deferral histories using static inspection only. Do not execute project code, dependencies, tests, builds, or runtime probes. Return one verdict per supplied finding.
 
 ```json
 {"assignmentId":"<id>","fingerprint":"<hash>","verdicts":[{"findingId":"<finding-id>","verdict":"rejected","evidence":"The pinned consumer contract and reproduction disprove the claimed behavior."}]}

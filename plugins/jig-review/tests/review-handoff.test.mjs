@@ -148,6 +148,39 @@ test("init promotes only an explicitly selected deferred identity and retains it
   assert.deepEqual(next.pending.assignment.findings.map(item => item.id), [selected.id]);
 });
 
+test("a promoted deferral can go directly from initial triage to a static external adjudication", async t => {
+  const f = fixture(t);
+  const prior = { ...f.findings[0], origin: "pre-existing", riskProfile: "level-1-failure", valueProfile: "questionable" };
+  const handoff = createHandoff({ ...(await f.handoff()).payload, findings: [], deferredFindings: [prior] });
+  const judge = path.join(f.artifacts, "judge.mjs");
+  writeFileSync(judge, `import { readFileSync } from "node:fs";
+    const a = JSON.parse(readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify({ assignmentId: a.id, fingerprint: a.fingerprint,
+      verdicts: [{ findingId: a.findings[0].id, verdict: "upheld", evidence: "The contract explicitly requires 2." }] }));`);
+  const started = await f.start(handoff, {
+    options: { ...parseArgs(["--reviewers", "codex,claude"]),
+      promoteDeferred: [{ path: prior.path, key: prior.key, reason: "User selected the disputed export." }] },
+    config: { reviewers: [{ id: "codex" }, { id: "claude", command: [process.execPath, judge] }] },
+  });
+  const triage = await runUntilBoundary(started.directory);
+  const [selected] = triage.pending.assignment.findings;
+  const run = await respond(triage, {
+    ...decisions(triage, "blocked"),
+    recovery: { diagnosis: "disputed-finding", findingIds: [selected.id],
+      evidence: "The prior deferral conflicts with the consumer contract.", nextAction: "Adjudicate before repair." },
+  });
+  assert.equal(run.adjudications?.length, 1, JSON.stringify(run.outcome));
+  const [verdict] = run.adjudications;
+  assert.equal(verdict.verdict, "upheld");
+  assert.equal(run.round, 0);
+  const { assignment } = readJSON(path.join(run.directory, "assignments", verdict.assignmentId, "request.json"));
+  const [claim] = assignment.findings;
+  assert.equal(claim.valueProfile, "worth-fixing");
+  assert.deepEqual(claim.history[0], { pass: 0, event: "imported-review", handoffHash: handoff.hash, status: "deferred", ...prior });
+  assert.match(assignment.instructions, /Do not execute project code, dependencies, or runtime probes/);
+  assert.doesNotMatch(assignment.instructions, /small (read-only|real) boundary probe/);
+});
+
 for (const change of ["source", "index"]) test(`stale ${change} refuses import before allocating a run`, async t => {
   const f = fixture(t), h = await f.handoff();
   if (change === "source") writeFileSync(path.join(f.root, "value.cjs"), "module.exports = 3;\n");
