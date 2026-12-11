@@ -166,6 +166,9 @@ test("Claude receives only read-only repository tools", () => {
     fileAccess: "host",
   });
   assert.equal(hostArgs.includes("--restricted"), false);
+  assert.equal(buildClaudeArgs({}).at(-1), "opus");
+  assert.throws(() => buildClaudeArgs({ model: "opus", fileAccess: null }), /Unsupported file access "null"/);
+  assert.throws(() => buildClaudeArgs({ model: null }), /--model must not be blank/);
 });
 
 test("verified orchestration adds only the fixed client command to Claude's restricted tools", () => {

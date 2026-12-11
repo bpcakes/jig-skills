@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import { realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeClaudeConfigDir } from "./claude-config.mjs";
 import { normalizeLauncher, supportsAutoLauncher } from "./provider-launch.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 
 const REVIEWER_ORDER = ["claude", "codex", "cursor", "antigravity"];
+const REVIEWER_LABELS = Object.freeze(["Claude", "Codex", "Cursor", "Antigravity"]);
 const REVIEWERS = new Set(REVIEWER_ORDER);
 const CLAUDE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const CLAUDE_FILE_ACCESS = new Set(["restricted", "host"]);
@@ -85,6 +87,81 @@ function modelId(flag, value) {
   const id = nonblank(flag, value);
   if (id.startsWith("-")) throw new Error(`${flag} requires a model ID, got "${id}".`);
   return id;
+}
+
+function normalizeClaudeConfigDir(value, flag = "--claude-config-dir") {
+  if (value == null) return null;
+  let configDir = String(value).trim();
+  if (!configDir) throw new Error(`${flag} must not be blank.`);
+  if (/[\0\r\n]/.test(configDir)) throw new Error(`${flag} must be a single filesystem path.`);
+  if (configDir === "~") configDir = os.homedir();
+  else if (configDir.startsWith("~/")) configDir = path.join(os.homedir(), configDir.slice(2));
+  else if (configDir.startsWith("~")) throw new Error(`${flag} supports only ~ or ~/ home-directory expansion.`);
+  if (!path.isAbsolute(configDir)) throw new Error(`${flag} must be an absolute path or start with ~/.`);
+  return path.normalize(configDir);
+}
+
+function resolveClaudeOptions({
+  model = "opus",
+  effort: effortLevel = null,
+  fileAccess = "restricted",
+  configDir = null,
+  launcher = null,
+} = {}, prefix = "--claude-", { allowEmptyEffort = false } = {}) {
+  const adapter = prefix === "--";
+  const checkModel = () => {
+    if (model === null) throw new Error(`${prefix}model must not be blank.`);
+    return nonblank(`${prefix}model`, model);
+  };
+  const checkAccess = () => {
+    if (!adapter) return effort(`${prefix}file-access`, fileAccess, CLAUDE_FILE_ACCESS);
+    const normalized = String(fileAccess).trim().toLowerCase();
+    if (!CLAUDE_FILE_ACCESS.has(normalized)) {
+      throw new Error(`Unsupported file access "${normalized}". Use restricted or host.`);
+    }
+    return normalized;
+  };
+  const checkEffort = () => {
+    if (effortLevel == null || (allowEmptyEffort && effortLevel === "")) return null;
+    if (!adapter) return effort(`${prefix}effort`, effortLevel, CLAUDE_EFFORTS);
+    const normalized = String(effortLevel).trim().toLowerCase();
+    if (!CLAUDE_EFFORTS.has(normalized)) {
+      throw new Error(`Unsupported effort "${normalized}". Use low, medium, high, xhigh, or max.`);
+    }
+    return normalized;
+  };
+  const checkHome = () => {
+    const resolvedConfigDir = normalizeClaudeConfigDir(configDir, `${prefix}config-dir`);
+    const resolvedLauncher = normalizeLauncher(launcher, `${prefix}launcher`);
+    if (resolvedLauncher !== "none" && resolvedConfigDir != null) {
+      throw new Error(adapter
+        ? "--config-dir cannot be combined with --launcher; select the Claude home through the launcher."
+        : `${prefix}config-dir cannot be combined with ${prefix}launcher; the launcher selects the Claude home.`);
+    }
+    return { configDir: resolvedConfigDir, launcher: resolvedLauncher };
+  };
+  if (adapter) {
+    const normalizedAccess = checkAccess();
+    const home = checkHome();
+    return { model: checkModel(), effort: checkEffort(), fileAccess: normalizedAccess, ...home };
+  }
+  const resolvedModel = checkModel();
+  const normalizedEffort = checkEffort();
+  const normalizedAccess = checkAccess();
+  return { model: resolvedModel, effort: normalizedEffort, fileAccess: normalizedAccess, ...checkHome() };
+}
+
+function resolveCodexCliOptions({ model = null, effort: effortLevel = null, launcher = null } = {}) {
+  const resolvedModel = model == null ? null : nonblank("--model", model);
+  const resolvedEffort = effortLevel == null ? null : String(effortLevel).trim().toLowerCase();
+  if (resolvedEffort != null && !CODEX_CLI_EFFORTS.has(resolvedEffort)) {
+    throw new Error(`Unsupported effort "${resolvedEffort}". The Codex CLI accepts ${[...CODEX_CLI_EFFORTS].join(", ")}.`);
+  }
+  return {
+    model: resolvedModel,
+    effort: resolvedEffort,
+    launcher: normalizeLauncher(launcher, "--launcher"),
+  };
 }
 
 function resolveCursorOptions({ model, effort: effortLevel, speed }, prefix) {
@@ -257,23 +334,14 @@ function parseArgs(argv, parseOptions = {}) {
   }
 
   const claude = selected.has("claude")
-    ? {
-        model: nonblank("--claude-model", raw.claudeModel),
-        effort: raw.claudeEffort == null
-          ? null
-          : effort("--claude-effort", raw.claudeEffort, CLAUDE_EFFORTS),
-        fileAccess: effort(
-          "--claude-file-access",
-          raw.claudeFileAccess,
-          CLAUDE_FILE_ACCESS,
-        ),
-        configDir: normalizeClaudeConfigDir(raw.claudeConfigDir),
-        launcher: normalizeLauncher(raw.claudeLauncher, "--claude-launcher"),
-      }
+    ? resolveClaudeOptions({
+        model: raw.claudeModel,
+        effort: raw.claudeEffort,
+        fileAccess: raw.claudeFileAccess,
+        configDir: raw.claudeConfigDir,
+        launcher: raw.claudeLauncher,
+      }, "--claude-")
     : null;
-  if (claude && claude.launcher !== "none" && claude.configDir != null) {
-    throw new Error("--claude-config-dir cannot be combined with --claude-launcher; the launcher selects the Claude home.");
-  }
   const codex = selected.has("codex") ? codexOptions(raw, provided, host, { deferCodexEffort: true }) : null;
   const cursor = selected.has("cursor")
     ? resolveCursorOptions({ model: raw.cursorModel, effort: raw.cursorEffort, speed: raw.cursorSpeed }, "--cursor-")
@@ -340,6 +408,7 @@ export {
   CODEX_EFFORTS,
   CURSOR_MODELS,
   CURSOR_SPEEDS,
+  REVIEWER_LABELS,
   assertHostRuntime,
   codexEfforts,
   cursorModel,
@@ -348,6 +417,8 @@ export {
   parseArgs,
   readOptionValue,
   resolveAntigravityOptions,
+  resolveClaudeOptions,
+  resolveCodexCliOptions,
   resolveCursorOptions,
   reviewOptionTakesValue,
   withDefaultLaunchers,

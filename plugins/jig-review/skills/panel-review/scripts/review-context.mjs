@@ -13,7 +13,6 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { credentialPath } from "./diff-evidence.mjs";
 import {
   MAX_METADATA_BYTES,
   gitText,
@@ -29,7 +28,7 @@ import {
   splitNull,
 } from "./git-runtime.mjs";
 import { createGitlinkCapture } from "./gitlink-capture.mjs";
-import { singleLine } from "./review-evidence.mjs";
+import { credentialPath, singleLine } from "./review-evidence.mjs";
 import {
   exclusionsForSubtree,
   gitPathspec,
@@ -546,7 +545,7 @@ async function collectWorkingTreeRepository(context, repoRoot, label, options = 
   context.addEvidence(`${label} status`, status.text);
   if (status.truncated) context.markIncomplete(`${label} status metadata truncated`);
 
-  const shared = ["--no-ext-diff", "--no-textconv", "--find-renames"];
+  const shared = ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames"];
   const staged = await boundedDiff(
     repoRoot,
     ["diff", "--cached", "--ignore-submodules=none", "--submodule=diff", ...shared, ...pathspec],
@@ -692,6 +691,7 @@ async function collectSubmoduleContexts(
         context.addEvidence(`Submodule ${displayPath} gitlink`, `${expectedOid}..${actualOid}`);
         const commitDiff = await boundedDiff(submoduleRoot, [
           "diff",
+          "--no-color",
           "--no-ext-diff",
           "--no-textconv",
           "--find-renames",
@@ -786,6 +786,7 @@ async function collectReviewContext(scope, options = {}) {
 
     const diff = await boundedDiff(scope.repoRoot, [
       "diff",
+      "--no-color",
       "--no-ext-diff",
       "--no-textconv",
       "--ignore-submodules=none",

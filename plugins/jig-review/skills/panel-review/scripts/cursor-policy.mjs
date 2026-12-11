@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { credentialPath } from "./diff-evidence.mjs";
+import { credentialPath } from "./review-evidence.mjs";
 import { credentialFilePaths, credentialFileVariables } from "./provider-launch.mjs";
 import { checkGitEvidenceSources } from "./review-context.mjs";
 

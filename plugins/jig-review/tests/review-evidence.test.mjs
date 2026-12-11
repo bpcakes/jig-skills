@@ -928,3 +928,22 @@ test("every adapter process removes day-old evidence when it starts", (t) => {
     assert.equal(existsSync(recent), true, `${path.basename(command[0])} leaves a recent one`);
   }
 });
+
+test("forced Git color configuration does not break diff patch framing", async (t) => {
+  const repo = repository(t);
+  git(repo, "config", "color.diff", "always");
+  git(repo, "config", "color.ui", "always");
+  const chunk = `${"x".repeat(1_200_000)}\n`;
+  writeFileSync(path.join(repo, "first.txt"), chunk);
+  writeFileSync(path.join(repo, "second.txt"), chunk);
+  git(repo, "add", "first.txt", "second.txt");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t);
+  const context = await collectReviewContext(scope, { evidence });
+  assert.equal(context.incomplete, false);
+  assert.ok(context.evidence.pageCount > 0);
+  const text = sectionText(evidence, "Working tree staged diff");
+  assert.doesNotMatch(text, /\x1b\[/);
+  assert.match(text, /diff --git a\/first\.txt b\/first\.txt/);
+  assert.match(text, /diff --git a\/second\.txt b\/second\.txt/);
+});

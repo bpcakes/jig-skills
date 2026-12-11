@@ -5,13 +5,13 @@ import { readBrief } from "./review-brief.mjs";
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizeClaudeConfigDir } from "./claude-config.mjs";
 import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { isWithin, tailBuffer } from "./git-runtime.mjs";
-import { CLAUDE_CREDENTIAL_VARIABLES as CREDENTIAL_VARIABLES, childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
+import { CLAUDE_CREDENTIAL_VARIABLES as CREDENTIAL_VARIABLES, childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
 import { channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
+import { resolveClaudeOptions } from "./review-options.mjs";
 import { openTranscript } from "./review-transcript.mjs";
 
 import {
@@ -28,8 +28,6 @@ import {
   verifyScopeFingerprint,
 } from "./adapter-runtime.mjs";
 
-const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const VALID_FILE_ACCESS = new Set(["restricted", "host"]);
 const DEFAULT_TIMEOUT_MS = 28 * 60 * 1000;
 const MAX_CLAUDE_OUTPUT_BYTES = 4 * 1024 * 1024;
 // A run's error log may hold stack traces; the failure message keeps its start.
@@ -37,14 +35,6 @@ const MAX_ERROR_LOG_CHARACTERS = 4 * 1024;
 // Environment credentials Claude Code prefers over a config directory's stored
 // login. When a home is selected explicitly, by launcher or --config-dir, they
 // would authenticate and charge a different account, so they are removed.
-
-function normalizeFileAccess(value = "restricted") {
-  const normalized = String(value).trim().toLowerCase();
-  if (!VALID_FILE_ACCESS.has(normalized)) {
-    throw new Error(`Unsupported file access "${normalized}". Use restricted or host.`);
-  }
-  return normalized;
-}
 
 function parseArgs(argv) {
   const options = {
@@ -136,29 +126,7 @@ function parseArgs(argv) {
   }
   options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
   options.excludePaths = normalizeExcludePaths(options.excludePaths);
-  options.fileAccess = normalizeFileAccess(options.fileAccess);
-  options.configDir = normalizeClaudeConfigDir(options.configDir, "--config-dir");
-  options.launcher = normalizeLauncher(options.launcher, "--launcher");
-  assertLauncherSelection(options);
-  options.model = String(options.model).trim();
-  if (!options.model) throw new Error("--model must not be blank.");
-  if (options.effort) {
-    options.effort = String(options.effort).trim().toLowerCase();
-    if (!VALID_EFFORTS.has(options.effort)) {
-      throw new Error(
-        `Unsupported effort "${options.effort}". Use low, medium, high, xhigh, or max.`,
-      );
-    }
-  }
-  return options;
-}
-
-// A Jig launcher sets CLAUDE_CONFIG_DIR itself, so an explicit directory would be
-// silently overridden; reject the ambiguous combination instead.
-function assertLauncherSelection(options) {
-  if (options.launcher !== "none" && options.configDir != null) {
-    throw new Error("--config-dir cannot be combined with --launcher; select the Claude home through the launcher.");
-  }
+  return { ...options, ...resolveClaudeOptions(options, "--") };
 }
 
 // The directories that hold the files an assignment grants beyond the
@@ -207,7 +175,7 @@ function resolved(directory) {
 // as one JSON event per line and ends with the same result object the single
 // "json" format prints; print mode requires --verbose for that stream.
 function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = [], stream = false } = {}) {
-  const fileAccess = normalizeFileAccess(options.fileAccess);
+  const { model, fileAccess } = resolveClaudeOptions({ model: options.model, fileAccess: options.fileAccess }, "--");
   const args = [
     "-p",
     "--safe-mode",
@@ -234,7 +202,7 @@ function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = 
   if (fileAccess === "restricted") args.push("--restricted");
   if (evidenceDirectory) args.push("--add-dir", evidenceDirectory);
   for (const directory of readDirectories) args.push("--add-dir", directory);
-  args.push("--model", options.model);
+  args.push("--model", model);
   if (options.effort) args.push("--effort", options.effort);
   return args;
 }
@@ -316,11 +284,8 @@ async function runClaudeReview(options, dependencies = {}) {
   options = {
     ...options,
     expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    fileAccess: normalizeFileAccess(options.fileAccess),
-    configDir: normalizeClaudeConfigDir(options.configDir, "--config-dir"),
-    launcher: normalizeLauncher(options.launcher, "--launcher"),
+    ...resolveClaudeOptions(options, "--", { allowEmptyEffort: true }),
   };
-  assertLauncherSelection(options);
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
   const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const deadlineAt = Date.now() + options.timeoutMs;
