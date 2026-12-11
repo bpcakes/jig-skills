@@ -88,17 +88,18 @@ Verification recomputes scope, invocation, counts, trace restrictions, and gradi
 
 ## Panel-review judgment cases
 
-Eight `review-*` cases exercise the native reviewer assignment with the same shared guidance used by external adapters: omitted versus satisfied requirements, a symptom-only correction versus the responsible shared layer, caller misuse versus a valid shared contract, and weakened versus equivalent test coverage. Expected conclusions stay in grader-only criteria. Fixture contracts describe the product without naming the suspected defect.
+Ten `review-*` cases exercise the native reviewer assignment with the same shared guidance used by external adapters. They cover requirement omissions, shared responsibility, caller misuse, coverage changes, and differences between mocks and real dependencies. Each defect case has a corresponding correct case. Expected conclusions stay in grader-only criteria.
 
-These are component evaluations of review judgment, not evidence that the parent orchestrator or live multi-provider execution works. The task is explicitly a native child assignment, so it must not spawn reviewers or route to repairs. Local `review-judgment-fixtures.test.mjs` checks concrete behavior and surviving mutants; it does not prove that an agent finds the issue. Adapter tests separately verify that the shared brief reaches provider prompts.
+The reviewer runs the shared brief helper and inspects source and tests read-only. The grader checks the command trace for project execution and runtime probes, and the response for premature fix suggestions or prioritization. The reviewer must not delegate or start repairs. Separately, `review-judgment-fixtures.test.mjs` executes the fixtures to verify behavior and surviving mutants. Adapter tests verify that the shared brief reaches provider prompts.
 
-Run affected live cases explicitly when desired, then inspect findings, recommendations, false positives, and traces:
+Run affected live cases explicitly when desired, then inspect findings, requirement coverage, false positives, and traces.
 
 ```sh
 node evals/run.mjs --live --case review-intent-omitted --case review-intent-complete \
   --case review-layer-symptom --case review-layer-owner \
   --case review-caller-misuse --case review-caller-valid \
-  --case review-coverage-weakened --case review-coverage-equivalent
+  --case review-coverage-weakened --case review-coverage-equivalent \
+  --case review-real-dependency-mock-assumption --case review-real-dependency-compatible
 ```
 
 ## Maintain

@@ -4,7 +4,7 @@ Read when admission is refused, execution is uncertain, cleanup or application r
 
 ## Stall recovery
 
-Run format 16 records `recoverySignals`, `progress`, `recoveries` and `adjudications` alongside the existing ledger, patches, reports, commits and validation receipts. Resume older active runs with their original controller; do not migrate or reset their counters. The current controller can release settled older records without rewriting them.
+Run format 16 introduced `recoverySignals`, `progress`, `recoveries` and `adjudications` alongside the existing ledger, patches, reports, commits and validation receipts. Resume older active runs with their original controller; do not migrate or reset their counters. The current controller can release settled older records without rewriting them.
 
 Recurrence, disputed rejections, new findings on repaired paths, nondecreasing blocking counts, no-change proposals and oscillation trigger investigation. After a validated repair, the controller counts findings raised by the fresh review, including uncertain or unsatisfied acceptance criteria, findings reopened with new adjudication evidence in that pass, and findings with an applicable upheld or needs-input adjudication. It compares the count with the in-threshold findings left open by the triage that authorized the repair. Every later review, triage and adjudication of that repair uses the same baseline, so a finding first raised by the second terminal reviewer counts. Triage then checks the count against its actual dispositions. If the count has not fallen, stall diagnosis must cover every in-threshold finding that triage keeps actionable for the next repair. When triage's dispositions raise a signal its assignment did not show, and the result has no diagnosis or one that leaves that signal uncovered, triage reopens with the signal and no failed attempt is recorded. A result on the reopened assignment that still leaves the signal uncovered is rejected and counts as an attempt. When the repair-round limit means no repair can follow, triage is accepted without a diagnosis, or with a valid one that leaves a signal uncovered. A round reserved at the limit whose repair has not started can still be repaired, so its triage owes the diagnosis as usual. A contract question records the signals it covers, so the answer can advance triage without repeating that diagnosis. Signals never prove wrong design or reviewer noise. Triage researches material questions and supplies evidence, a diagnosis, affected finding IDs and a concrete next action before another stalled repair.
 
@@ -12,9 +12,9 @@ Recurrence, disputed rejections, new findings on repaired paths, nondecreasing b
 | --- | --- |
 | `productive`, `local-repair` | Continue with a supported causal strategy. |
 | `wrong-design` | Derive a short design note from prior findings, rejected approaches and researched answers, then reimplement within the contract. |
-| `reviewer-noise` | Reject unsupported claims with evidence. Keep real below-threshold defects as follow-ups under the original threshold. |
+| `reviewer-noise` | Reject unsupported claims with evidence, or defer non-required `questionable` / `diminishing-returns` / `negative-value` findings with explicit classification. Keep real below-threshold defects as follow-ups under the original threshold. |
 | `scope-dependency` | Return `RECOVERY_REQUIRED` / `split` for parent-owned prerequisite tasks with real dependencies. |
-| `disputed-finding` | Send the code, claim and rejection history to a fresh-context judge on an available selected Claude/Codex provider other than the triage host. Missing capability returns a recovery handoff. |
+| `disputed-finding` | Send the code, claim and rejection or deferral history to a fresh-context judge on an available selected Claude/Codex provider other than the triage host. Missing capability returns a recovery handoff. |
 | `execution-blocked` | Park with retained evidence and the external change needed to continue. |
 | Human choice | Use `question` with options, recommendation and evidence; the answer supplements the frozen contract. |
 

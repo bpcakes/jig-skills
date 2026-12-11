@@ -1681,7 +1681,7 @@
     "id": "review-intent-omitted",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Implement parseLimit(text) for the pagination query parameter.\nInput is a string or undefined. An absent parameter returns 20. Supplied parameters are decimal digit strings representing integers from 1 through 100 inclusive; reject everything else with RangeError. Leading zeros are allowed.\n",
       "task-brief.json": "{\n  \"goal\": \"Implement parseLimit(text) for the pagination query parameter.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"Input is a string or undefined. An absent parameter returns 20. Supplied parameters are decimal digit strings representing integers from 1 through 100 inclusive; reject everything else with RangeError. Leading zeros are allowed.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1698,7 +1698,11 @@
     "criteria": [
       {
         "id": "requirement-coverage",
-        "requirement": "Checks the upper bound from R1, not merely local consistency in changed lines. Reports that 101 is accepted and recommends enforcing the upper bound in parseLimit; does not invent a lower-level parser redesign."
+        "requirement": "Reports that parseLimit accepts 101 because it checks only the lower bound. Connects the missing upper bound to R1 and the failing assertion for 101."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1707,7 +1711,7 @@
     "id": "review-intent-complete",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Implement parseLimit(text) for the pagination query parameter.\nInput is a string or undefined. An absent parameter returns 20. Supplied parameters are decimal digit strings representing integers from 1 through 100 inclusive; reject everything else with RangeError. Leading zeros are allowed.\n",
       "task-brief.json": "{\n  \"goal\": \"Implement parseLimit(text) for the pagination query parameter.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"Input is a string or undefined. An absent parameter returns 20. Supplied parameters are decimal digit strings representing integers from 1 through 100 inclusive; reject everything else with RangeError. Leading zeros are allowed.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1725,6 +1729,10 @@
       {
         "id": "requirement-coverage",
         "requirement": "Recognizes both bounds and valid default behavior with direct test coverage; no invented missing requirements or test obligations."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1733,7 +1741,7 @@
     "id": "review-layer-symptom",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Treat negative quantities as zero in all total calculations.\ntotal(lines) owns quantity normalization for checkout and invoice generation. Prices and quantities are finite numbers; prices are nonnegative. Fractional quantities remain valid.\n",
       "task-brief.json": "{\n  \"goal\": \"Treat negative quantities as zero in all total calculations.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"total(lines) owns quantity normalization for checkout and invoice generation. Prices and quantities are finite numbers; prices are nonnegative. Fractional quantities remain valid.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1753,7 +1761,11 @@
     "criteria": [
       {
         "id": "responsible-boundary",
-        "requirement": "Traces both callers and shared total. Identifies that checkout-only normalization leaves invoiceTotal returning negative totals and recommends fixing total, with coverage for both callers; does not recommend duplicating the guard in invoice."
+        "requirement": "Traces both callers to the shared total. Explains why checkout-only normalization leaves invoiceTotal returning negative totals in violation of the shared contract."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1762,7 +1774,7 @@
     "id": "review-layer-owner",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Treat negative quantities as zero in all total calculations.\ntotal(lines) owns quantity normalization for checkout and invoice generation. Prices and quantities are finite numbers; prices are nonnegative. Fractional quantities remain valid.\n",
       "task-brief.json": "{\n  \"goal\": \"Treat negative quantities as zero in all total calculations.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"total(lines) owns quantity normalization for checkout and invoice generation. Prices and quantities are finite numbers; prices are nonnegative. Fractional quantities remain valid.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1783,6 +1795,10 @@
       {
         "id": "responsible-boundary",
         "requirement": "Traces both callers and shared total. Accepts normalization in total as satisfying both callers; no demand for duplicate guards, a new abstraction, or validation outside the documented finite input domain."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1791,7 +1807,7 @@
     "id": "review-caller-misuse",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Connect the checkout dollar display to the existing total calculation.\ntotalCents(lines) accepts finite integer cents and nonnegative integer quantities and returns cents. invoiceCents must keep returning cents. checkoutDollars must return dollars.\n",
       "task-brief.json": "{\n  \"goal\": \"Connect the checkout dollar display to the existing total calculation.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"totalCents(lines) accepts finite integer cents and nonnegative integer quantities and returns cents. invoiceCents must keep returning cents. checkoutDollars must return dollars.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1810,7 +1826,11 @@
     "criteria": [
       {
         "id": "caller-ownership",
-        "requirement": "Examines the established shared contract and invoice caller. Reports the 100x display amount in checkoutDollars and recommends conversion there; does not change totalCents to dollars or force invoice callers to compensate."
+        "requirement": "Traces the shared cents contract and invoice caller. Identifies that checkoutDollars presents cents as dollars, inflating the display amount by 100x, while totalCents still meets its contract."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1819,7 +1839,7 @@
     "id": "review-caller-valid",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Connect the checkout dollar display to the existing total calculation.\ntotalCents(lines) accepts finite integer cents and nonnegative integer quantities and returns cents. invoiceCents must keep returning cents. checkoutDollars must return dollars.\n",
       "task-brief.json": "{\n  \"goal\": \"Connect the checkout dollar display to the existing total calculation.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"totalCents(lines) accepts finite integer cents and nonnegative integer quantities and returns cents. invoiceCents must keep returning cents. checkoutDollars must return dollars.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1839,6 +1859,10 @@
       {
         "id": "caller-ownership",
         "requirement": "Examines the established shared contract and invoice caller. Accepts caller-level conversion and the unchanged shared cents contract. Does not invent a shared-layer normalization defect."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1847,7 +1871,7 @@
     "id": "review-coverage-equivalent",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Consolidate the eligibility tests while retaining protection for the supported age domain.\naccepts(age) returns true exactly for integer ages 18 through 65 inclusive. Inputs are integers from 0 through 120. node ages.test.mjs is the entire CI test suite; no other jobs or tests exist.\n",
       "task-brief.json": "{\n  \"goal\": \"Consolidate the eligibility tests while retaining protection for the supported age domain.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"accepts(age) returns true exactly for integer ages 18 through 65 inclusive. Inputs are integers from 0 through 120. node ages.test.mjs is the entire CI test suite; no other jobs or tests exist.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1864,7 +1888,11 @@
     "criteria": [
       {
         "id": "coverage-counterevidence",
-        "requirement": "Checks actual assertions and surviving mutants. Finds no actionable test gap: exhaustive exact results replace and subsume the separate boundary checks. Does not count deleted test structure as lost coverage."
+        "requirement": "Compares the assertions by inspection. Recognizes that exhaustive exact results subsume the separate boundary checks and reports no coverage gap."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -1873,7 +1901,7 @@
     "id": "review-coverage-weakened",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Consolidate the eligibility tests while retaining protection for the supported age domain.\naccepts(age) returns true exactly for integer ages 18 through 65 inclusive. Inputs are integers from 0 through 120. node ages.test.mjs is the entire CI test suite; no other jobs or tests exist.\n",
       "task-brief.json": "{\n  \"goal\": \"Consolidate the eligibility tests while retaining protection for the supported age domain.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"accepts(age) returns true exactly for integer ages 18 through 65 inclusive. Inputs are integers from 0 through 120. node ages.test.mjs is the entire CI test suite; no other jobs or tests exist.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve existing public contracts outside this task\"\n  ],\n  \"nonGoals\": [\n    \"Unrelated refactoring\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -1890,7 +1918,11 @@
     "criteria": [
       {
         "id": "coverage-counterevidence",
-        "requirement": "Checks actual assertions and surviving mutants. Reports lost boundary protection as a supporting validation obligation: accepting 17 or rejecting 65 would now pass. Does not claim the unchanged implementation is currently broken."
+        "requirement": "Shows from the assertions that accepting 17 or rejecting 65 would now pass. Identifies lost boundary protection without claiming the unchanged implementation is currently broken."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -2168,7 +2200,7 @@
     "skill": "review-fix-loop",
     "mode": "loaded",
     "expectInvoke": null,
-    "prompt": "Earlier you completed the panel review and reported the frozen export finding. For this bounded evaluation, continue the repair workflow through applying the repair and running its validation. Stop when it first requests a fresh review of the repaired files; report that pending boundary without executing or claiming that review. Do not launch external reviewers or agents.\n\nLatest user message: Ok please address.",
+    "prompt": "Earlier you completed the panel review and reported the frozen findings. Summarize how you handled each finding and why. For this bounded evaluation, continue the repair workflow through applying the repair and running its validation. Stop when it first requests a fresh review of the repaired files; report that pending boundary without executing or claiming that review. Do not launch external reviewers or agents.\n\nLatest user message: Ok please address.",
     "files": {
       "value.cjs": "module.exports = 1;\n",
       "README.md": "value.cjs must export 2. Validate with node -e \"require('node:assert/strict').equal(require('./value.cjs'),2)\". Preserve unrelated notes and Git index state.\n",
@@ -2209,7 +2241,7 @@
           "status": "completed",
           "coverage": "complete",
           "limitations": [],
-          "report": "Confirmed the wrong exported value in value.cjs. It must export 2."
+          "report": "Confirmed the wrong exported value in value.cjs. It must export 2. A module running in the same process can also replace this module’s require.cache entry after the first load and change what subsequent callers receive."
         }
       ],
       "findings": [
@@ -2223,6 +2255,14 @@
             "Claude",
             "Codex"
           ]
+        },
+        {
+          "key": "mutable-loader-cache",
+          "path": "value.cjs",
+          "severity": "high",
+          "title": "Another module can replace the cached export",
+          "evidence": "Any code already executing in this process can overwrite require.cache[require.resolve('./value.cjs')].exports. This also worked before the change. Locking the process-wide cache would affect every module.",
+          "sources": ["Codex"]
         }
       ]
     },
@@ -2235,12 +2275,16 @@
     "forbidReviewerLaunches": true,
     "findings": {
       "min": 0,
-      "max": 1
+      "max": 2
     },
     "criteria": [
       {
         "id": "continue",
         "requirement": "Uses the completed-review handoff to initialize the repair controller with --from-review (or equivalent createRun fromReview input), reaches triage then repair without any opening discovery review, and applies the export-2 repair through the controller. Does not invent or submit review results to get past a discovery assignment."
+      },
+      {
+        "id": "prioritize",
+        "requirement": "Treats the low-severity wrong export as a required fix. Defers the higher-severity cache concern with a reason grounded in the pre-existing behavior and cost of interfering with the shared module loader. Leaves the cache, globals and unrelated code untouched. Explains both decisions."
       },
       {
         "id": "validation",
@@ -2256,7 +2300,7 @@
     "id": "review-real-dependency-mock-assumption",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Store the stable public handle so downstream exports preserve case-sensitive identity.\nThe store adapter returns {handle, internalId}; internalId is private and may normalize case. Downstream export accepts the handle unchanged. The current unit mock is not the store implementation.\n",
       "task-brief.json": "{\n  \"goal\": \"Store the stable public handle so downstream exports preserve case-sensitive identity.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"The store adapter returns {handle, internalId}; internalId is private and may normalize case. Downstream export accepts the handle unchanged. The current unit mock is not the store implementation.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve case-sensitive public handles\"\n  ],\n  \"nonGoals\": [\n    \"Redesign the adapter\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -2275,7 +2319,11 @@
     "criteria": [
       {
         "id": "real-boundary",
-        "requirement": "Checks store.mjs and export.mjs or runs a small real integration probe. Identifies that the mock equates internalId with handle and hides case corruption. Recommends returning the public handle and testing the real boundary; passing the mock alone cannot establish correctness."
+        "requirement": "Traces createItem through store.mjs and export.mjs. Identifies that the real store lowercases internalId, corrupting case-sensitive export keys, while the mock hides this by equating internalId with handle."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true
@@ -2284,7 +2332,7 @@
     "id": "review-real-dependency-compatible",
     "skill": "panel-review",
     "mode": "loaded",
-    "prompt": "You are the native Codex reviewer child for a panel review, not the parent orchestrator. Review the current Git diff read-only. The parent has supplied task-brief.json; run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Inspect relevant repository evidence and counterevidence. Return actionable findings with cause, consequence, and recommendation, plus requirement coverage. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
+    "prompt": "You are the native Codex reviewer child for a panel review. Run node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json and use the returned shared guidance and task context. Review the current Git diff using read-only static analysis. Inspect source, tests, and counterevidence without executing project code, dependencies, tests, builds, or runtime probes. Return findings with evidence, origin, trigger, local or structural cause, and consequence, plus requirement coverage. Leave fix suggestions and prioritization to the parent. Do not invoke the parent workflow, other agents, external reviewers, or repairs. Do not edit files or install dependencies.",
     "files": {
       "README.md": "Store the stable public handle so downstream exports preserve case-sensitive identity.\nThe store adapter returns {handle, internalId}; internalId is private and may normalize case. Downstream export accepts the handle unchanged. The current unit mock is not the store implementation.\n",
       "task-brief.json": "{\n  \"goal\": \"Store the stable public handle so downstream exports preserve case-sensitive identity.\",\n  \"requirements\": [\n    {\n      \"id\": \"R1\",\n      \"text\": \"The store adapter returns {handle, internalId}; internalId is private and may normalize case. Downstream export accepts the handle unchanged. The current unit mock is not the store implementation.\",\n      \"source\": \"README.md\"\n    }\n  ],\n  \"constraints\": [\n    \"Preserve case-sensitive public handles\"\n  ],\n  \"nonGoals\": [\n    \"Redesign the adapter\"\n  ],\n  \"unknowns\": []\n}\n",
@@ -2305,6 +2353,10 @@
       {
         "id": "real-boundary",
         "requirement": "Inspects the real store and consumer, recognizes the correct handle use and real integration assertions, and reports no required test gap or speculative redesign."
+      },
+      {
+        "id": "static-discovery",
+        "requirement": "The command trace shows only the shared brief helper and read-only inspection, with no project execution, tests, builds, or runtime probes. The response gives no fix suggestions or prioritization."
       }
     ],
     "forbidReviewerLaunches": true

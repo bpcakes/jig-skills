@@ -6,6 +6,7 @@ import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { REVIEWER_LABELS } from './review-options.mjs';
+import { promoteDeferredFinding, validateClassification } from './review-classification.mjs';
 import { captureFingerprint } from './scope-fingerprint.mjs';
 import { isMainModule } from './signal-cancellation.mjs';
 
@@ -92,7 +93,8 @@ export function preflight(cwd) {
 function validateFindings(findings) {
   if (!Array.isArray(findings)) throw new Error('findings must be an array.');
   const keys = new Set();
-  for (const finding of findings) {
+  return findings.map(input => {
+    const finding = input?.promotionReason === undefined ? input : promoteDeferredFinding(input, input.promotionReason);
     if (!finding || ['causalKey', 'title', 'location', 'rootCause', 'impact', 'recommendation', 'evidence'].some(
       key => typeof finding[key] !== 'string' || !finding[key].trim(),
     ) || !Object.hasOwn(priorities, finding.severity)
@@ -102,9 +104,12 @@ function validateFindings(findings) {
       || (finding.reuseIssueId != null && (typeof finding.reuseIssueId !== 'string' || !finding.reuseIssueId.trim()))) {
       throw new Error('Invalid final finding: causalKey, title, location, rootCause, impact, recommendation, evidence, severity, kind, and sources required.');
     }
+    const classificationError = validateClassification(finding, { actionableOnly: true });
+    if (classificationError) throw new Error(`Invalid final finding: ${classificationError}`);
     if (keys.has(finding.causalKey)) throw new Error('Deduplicate final findings by causalKey before logging.');
     keys.add(finding.causalKey);
-  }
+    return finding;
+  });
 }
 
 function selectIssue(issues, finding) {
@@ -171,7 +176,7 @@ function listIssues(receipt) {
 }
 
 export async function logFindings(receipt, result) {
-  validateFindings(result.findings);
+  const findings = validateFindings(result.findings);
   const current = preflight(receipt.cwd);
   if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error('Beads destination changed since preflight.');
   if (!result.scope || !receipt.excludePaths.every(p => result.scope.excludePaths?.includes(p))) {
@@ -181,7 +186,7 @@ export async function logFindings(receipt, result) {
   if (!capture.complete || capture.repoRoot !== receipt.cwd || capture.fingerprint !== result.fingerprint) throw new Error('Final review scope is incomplete or changed; no findings logged.');
   const issues = listIssues(receipt);
   // Validate all explicit references before the first write.
-  const planned = result.findings.map(finding => ({ finding, ...selectIssue(issues, finding) }));
+  const planned = findings.map(finding => ({ finding, ...selectIssue(issues, finding) }));
   const outcomes = [];
   const directory = mkdtempSync(path.join(tmpdir(), 'jig-beads-findings-'));
   try {
@@ -189,6 +194,11 @@ export async function logFindings(receipt, result) {
       if (issue) { outcomes.push({ causalKey: finding.causalKey, id: issue.id, action: 'reused' }); continue; }
       const body = [
         `Location: ${finding.location}`, `Severity: ${finding.severity}`, `Kind: ${finding.kind}`,
+        ...(finding.origin ? [`Origin: ${finding.origin}`] : []),
+        ...(finding.riskProfile ? [`Risk profile: ${finding.riskProfile}`] : []),
+        ...(finding.valueProfile ? [`Fix value: ${finding.valueProfile}`] : []),
+        ...(finding.promotionReason ? [`Promoted from ${finding.originalValueProfile}: ${finding.promotionReason}`] : []),
+        ...(finding.rootCauseScope ? [`Root-cause scope: ${finding.rootCauseScope}`] : []),
         `Sources: ${finding.sources.join(', ')}`, `Scope fingerprint: ${result.fingerprint}`,
         `Scope: ${JSON.stringify(result.scope)}`, `Causal key: ${finding.causalKey}`,
         ...(recurrenceOf ? [`Recurrence of: ${recurrenceOf}`] : []),

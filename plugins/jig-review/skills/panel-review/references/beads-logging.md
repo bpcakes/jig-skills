@@ -24,6 +24,10 @@ Immediately before the final response, prepare a private JSON file outside the r
     "location": "src/file.mjs:42",
     "severity": "medium",
     "kind": "substantive defect",
+    "origin": "newly-introduced",
+    "riskProfile": "level-1-failure",
+    "valueProfile": "worth-fixing",
+    "rootCauseScope": "local",
     "sources": ["Codex"],
     "rootCause": "<verified cause>",
     "impact": "<trigger and observable consequence>",
@@ -33,7 +37,9 @@ Immediately before the final response, prepare a private JSON file outside the r
 }
 ```
 
-Use the actual scope, all explicit exclusions, pinned `base` OID and `includeWorkingTree` for branch reviews. Do not use a pre-repair fingerprint for repaired files. Deduplicate by cause before writing. Do not log repaired findings, rejected findings, optional suggestions, or unresolved questions as bugs. Empty `findings` is valid.
+Use the actual scope, all explicit exclusions, pinned `base` OID and `includeWorkingTree` for branch reviews. Do not use a pre-repair fingerprint for repaired files. Deduplicate by cause before writing. Log verified `must-fix` and `worth-fixing` residual findings. Include the classification fields when available. Exclude repaired or rejected findings, optional suggestions and unresolved questions. Empty `findings` is valid.
+
+If the user explicitly requests tracking a specific deferred finding, verify it again and include its original `origin`, `riskProfile` and deferred `valueProfile`. Add a nonblank `promotionReason` to that finding alone, recording the user's selection. The logger promotes it to `worth-fixing` for tracking and includes its previous value and reason in the new issue. The flag alone, repair authorization and reviewer suggestions never authorize promotion for logging. A deferred item without a valid promotion rejects the batch before writes.
 
 Use a stable causal key independent of line numbers, severity, wording, reviewer, or commit. Inspect existing issues with the receipt's pinned database (`br --db <database.path> --no-auto-import --no-auto-flush list --status all --limit 0 --json`). If an existing active issue already covers the same cause under another key or was created manually, set `reuseIssueId` to that ID after verifying equivalence. Automatic deduplication handles identical keys; it cannot establish semantic equivalence by itself. Closed/deleted occurrences get a new deterministic recurrence reference; existing issues are never overwritten or reopened.
 

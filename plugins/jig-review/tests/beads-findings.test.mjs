@@ -46,6 +46,21 @@ function trackerSnapshot(store, { allowReaderMarks = false } = {}) {
   }));
 }
 
+test('Beads promotes only explicitly selected deferred items and retains the original value', { skip }, async t => {
+  const f = fixture(t);
+  const deferred = { ...finding, origin: 'pre-existing', riskProfile: 'level-n-failure', valueProfile: 'questionable' };
+  const selected = { ...deferred, promotionReason: 'User requested tracking this specific failure.' };
+  await assert.rejects(logFindings(f.receipt, await f.payload([selected, { ...deferred, causalKey: 'other' }])), /Only actionable/);
+  await assert.rejects(logFindings(f.receipt, await f.payload([{ ...selected, promotionReason: ' ' }])), /nonblank reason/);
+  assert.equal(f.issues().length, 0);
+  const result = await logFindings(f.receipt, await f.payload([selected]));
+  assert.equal(result.complete, true);
+  const [issue] = f.issues();
+  assert.match(issue.description, /Fix value: worth-fixing/);
+  assert.ok(issue.description.includes(`Promoted from questionable: ${selected.promotionReason}`));
+  assert.equal(selected.valueProfile, 'questionable');
+});
+
 test('Beads preflight preserves healthy storage with pending exports', { skip }, t => {
   const f = fixture(t);
   f.br('--no-auto-import', '--no-auto-flush', 'create', '--title=Unexported work');

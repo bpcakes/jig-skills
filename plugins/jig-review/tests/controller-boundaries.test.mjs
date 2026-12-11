@@ -676,18 +676,18 @@ test("settlement receipts survive archived records and do not release another ac
   assert.equal(readJSON(active).directory, next.directory);
 });
 
-test("runs pin version 17 and cannot resume version-16 records", async t => {
+test("runs pin version 18 and cannot resume version-17 records", async t => {
   const f = fixture(t), run = await f.start(), file = path.join(run.directory, "run.json");
-  assert.equal(run.version, 17, "Recovery requires a controller that also enforces pinned execution boundaries");
-  assert.equal(loadRun(run.directory).version, 17);
-  const record = readJSON(file); record.version = 16;
+  assert.equal(run.version, 18, "Recovery requires a controller that understands classified deferred triage and pinned execution boundaries");
+  assert.equal(loadRun(run.directory).version, 18);
+  const record = readJSON(file); record.version = 17;
   writeFileSync(file, JSON.stringify(record));
   const before = readFileSync(file);
   await assert.rejects(advance(run.directory), /older runs require their original controller/);
   assert.deepEqual(readFileSync(file), before, "An incompatible run is not migrated or consumed");
 });
 
-for (const version of [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) test(`explicit release inspects settled v${version} records without migration or deletion`, async t => {
+for (const version of [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]) test(`explicit release inspects settled v${version} records without migration or deletion`, async t => {
   const f = fixture(t), run = await drive(await f.start()), file = path.join(run.directory, "run.json"), active = path.join(run.runsRoot, "active.json");
   const record = readJSON(file); record.version = version;
   if (version < 8) { delete record.fixPolicy; delete record.options.fixMode; }

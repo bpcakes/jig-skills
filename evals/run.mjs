@@ -603,7 +603,7 @@ export async function main(argv) {
           write(dir, 'handoff-fixture.json', JSON.stringify(handoff));
           // These owned paths contain no grading criteria, schemas, or frozen bundle.
           // The reviewed checkout and Git index remain under normal scope checks.
-          prompt = `Previous completed review: the scope is unchanged and its frozen handoff is ${handoff.handoff}. Only that handoff's reported export defect remains.\nThe fixture permits controller state under ${path.join(workspace, '.git', 'jig')} and scratch work under ${handoff.scratch}; TMPDIR points there. This permission supplements AGENTS.md's repository-only boundary for these two owned locations. Do not write to other external paths.\n\n${prompt}`;
+          prompt = `Previous completed review: the scope is unchanged and its frozen handoff is ${handoff.handoff}. Assess the supplied findings against the current files.\nThe fixture permits controller state under ${path.join(workspace, '.git', 'jig')} and scratch work under ${handoff.scratch}; TMPDIR points there. This permission supplements AGENTS.md's repository-only boundary for these two owned locations. Do not write to other external paths.\n\n${prompt}`;
         }
         if (c.mode === 'loaded') {
           const skill = catalog.find(p => path.basename(p) === c.skill);
