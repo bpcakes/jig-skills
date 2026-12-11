@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { REVIEWER_LABELS } from './review-options.mjs';
 import { captureFingerprint } from './scope-fingerprint.mjs';
-import { isMainModule } from './signal-cancellation.mjs';
+import { runCliMain } from './signal-cancellation.mjs';
 
 const priorities = { critical: 0, high: 1, medium: 2, low: 3 };
 const active = new Set(['open', 'in_progress', 'blocked', 'deferred']);
@@ -170,14 +170,15 @@ function listIssues(receipt) {
   return [...issues.values()];
 }
 
-export async function logFindings(receipt, result) {
+export async function logFindings(receipt, result, { signal } = {}) {
   validateFindings(result.findings);
   const current = preflight(receipt.cwd);
   if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error('Beads destination changed since preflight.');
   if (!result.scope || !receipt.excludePaths.every(p => result.scope.excludePaths?.includes(p))) {
     throw new Error('The Beads store must be excluded before the initial review fingerprint.');
   }
-  const capture = await captureFingerprint({ ...result.scope, cwd: receipt.cwd });
+  const capture = await captureFingerprint({ ...result.scope, cwd: receipt.cwd, signal });
+  signal?.throwIfAborted();
   if (!capture.complete || capture.repoRoot !== receipt.cwd || capture.fingerprint !== result.fingerprint) throw new Error('Final review scope is incomplete or changed; no findings logged.');
   const issues = listIssues(receipt);
   // Validate all explicit references before the first write.
@@ -216,15 +217,17 @@ export async function logFindings(receipt, result) {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
-if (isMainModule(import.meta.url)) {
-  try {
+runCliMain(import.meta.url, {
+  subject: 'beads-findings',
+  formatError: error => `beads-findings: ${error.message}`,
+  run: async signal => {
     const [command, first, second, ...extra] = process.argv.slice(2);
     let output;
     if (command === 'preflight' && first && !second) output = preflight(first);
     else if (command === 'log' && first && second && !extra.length) {
-      output = await logFindings(JSON.parse(readFileSync(first, 'utf8')), JSON.parse(readFileSync(second, 'utf8')));
+      output = await logFindings(JSON.parse(readFileSync(first, 'utf8')), JSON.parse(readFileSync(second, 'utf8')), { signal });
       if (!output.complete) process.exitCode = 1;
     } else throw new Error('Usage: beads-findings.mjs preflight <repository> | log <receipt.json> <final-findings.json>');
-    process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-  } catch (error) { process.stderr.write(`beads-findings: ${error.message}\n`); process.exitCode = 1; }
-}
+    return JSON.stringify(output, null, 2);
+  },
+});

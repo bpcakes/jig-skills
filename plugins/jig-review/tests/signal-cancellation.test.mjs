@@ -134,18 +134,23 @@ test("runCliMain catches synchronous startup errors, disposes on non-Error throw
     `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
     'runCliMain(import.meta.url, { subject: "t", before: () => { throw new Error("startup boom"); }, formatError: (e) => `demo failed: ${e.message}`, run: async () => "ok" });',
   ].join("\n"));
-  const beforeResult = spawnSync(process.execPath, [beforeFail], { encoding: "utf8" });
+  const beforeResult = spawnSync(process.execPath, [beforeFail], { encoding: "utf8", timeout: 15_000 });
   assert.equal(beforeResult.status, 1);
   assert.equal(beforeResult.stderr, "demo failed: startup boom\n");
 
   const nullThrow = path.join(dir, "null-throw.mjs");
   writeFileSync(nullThrow, [
-    `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
-    'runCliMain(import.meta.url, { subject: "t", formatError: (e) => `demo failed: ${e.message}`, run: async () => { throw null; } });',
+    `import { CANCELLATION_SIGNALS, runCliMain } from ${JSON.stringify(moduleUrl)};`,
+    "const totalListeners = () => CANCELLATION_SIGNALS.reduce((sum, name) => sum + process.listenerCount(name), 0);",
+    "const before = totalListeners();",
+    "let during = -1;",
+    'process.on("beforeExit", () => { process.stdout.write(JSON.stringify({ before, during, after: totalListeners() })); });',
+    'runCliMain(import.meta.url, { subject: "t", formatError: (e) => `demo failed: ${e.message}`, run: async () => { during = totalListeners(); throw null; } });',
   ].join("\n"));
-  const nullResult = spawnSync(process.execPath, [nullThrow], { encoding: "utf8" });
+  const nullResult = spawnSync(process.execPath, [nullThrow], { encoding: "utf8", timeout: 15_000 });
   assert.equal(nullResult.status, 1);
   assert.equal(nullResult.stderr, "demo failed: null\n");
+  assert.deepEqual(JSON.parse(nullResult.stdout), { before: 0, during: CANCELLATION_SIGNALS.length, after: 0 });
 
   const { parseScopedArgs } = await import("../skills/panel-review/scripts/git-runtime.mjs");
   assert.throws(

@@ -7,6 +7,8 @@ const PAGE_BYTES = 16 * 1024;
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVIDENCE_PAGES = 2048;
 const MAX_FILE_PATCH_BYTES = 2 * 1024 * 1024;
+const MAX_LIMITATION_ENTRIES = 64;
+const MAX_LIMITATION_BYTES = 32 * 1024;
 const DIFF_HEADERS = ["diff --git ", "diff --cc ", "diff --combined "].map((text) => Buffer.from(text));
 const DIFF_PREFIX_BYTES = Math.max(...DIFF_HEADERS.map((header) => header.length));
 const EVIDENCE_PREFIX = "jig-review-evidence-";
@@ -165,7 +167,14 @@ function trailingCoverage(report) {
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
-  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, renewMs = STALE_EVIDENCE_MS / 4 } = {}) {
+  constructor({
+    deadlineAt,
+    signal,
+    maxBytes = MAX_EVIDENCE_BYTES,
+    maxLimitations = MAX_LIMITATION_ENTRIES,
+    maxLimitationBytes = MAX_LIMITATION_BYTES,
+    renewMs = STALE_EVIDENCE_MS / 4,
+  } = {}) {
     this.directory = mkdtempSync(path.join(os.tmpdir(), EVIDENCE_PREFIX));
     this.deadlineAt = deadlineAt;
     this.signal = signal;
@@ -173,6 +182,10 @@ class ReviewEvidence {
     this.bytes = 0;
     this.receipts = new Map();
     this.limitations = new Set();
+    this.limitationBytes = 0;
+    this.omittedLimitationCount = 0;
+    this.maxLimitations = maxLimitations;
+    this.maxLimitationBytes = maxLimitationBytes;
     this.required = false;
     // Delimits verbatim untracked files in pages. File content was written
     // before this run chose the token, so it cannot imitate a boundary.
@@ -241,6 +254,20 @@ class ReviewEvidence {
     }
   }
 
+  recordLimitation(message) {
+    if (this.limitations.has(message)) return;
+    const entryBytes = Buffer.byteLength(message, "utf8");
+    if (
+      this.limitations.size >= this.maxLimitations
+      || this.limitationBytes + entryBytes > this.maxLimitationBytes
+    ) {
+      this.omittedLimitationCount += 1;
+      return;
+    }
+    this.limitations.add(message);
+    this.limitationBytes += entryBytes;
+  }
+
   start(section) {
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     let pending = Buffer.alloc(0);
@@ -249,7 +276,7 @@ class ReviewEvidence {
     const omit = (reason) => {
       failed = true;
       this.required = true;
-      this.limitations.add(`${section}: ${reason}`);
+      this.recordLimitation(`${section}: ${reason}`);
       return Object.assign(new Error(reason), { evidenceLimit: true });
     };
     const flush = (final = false) => {
@@ -313,7 +340,7 @@ class ReviewEvidence {
     const stream = this.start(section);
     const omit = (reason) => {
       this.required = true;
-      this.limitations.add(`${section}: ${reason}`);
+      this.recordLimitation(`${section}: ${reason}`);
     };
     const diff = captureDiff({
       checkTime: () => this.checkTime(),
@@ -354,7 +381,13 @@ class ReviewEvidence {
   finish(scope, context) {
     if (!this.required) return context;
     this.checkTime();
-    const limitations = [...new Set([...context.limitations, ...this.limitations])];
+    const limitations = [...new Set([
+      ...context.limitations,
+      ...this.limitations,
+      ...(this.omittedLimitationCount > 0
+        ? [`${this.omittedLimitationCount} additional capture limitation(s) omitted from list`]
+        : []),
+    ])];
     const manifestPath = this.sourcePath("manifest.json");
     writeFileSync(manifestPath, JSON.stringify({
       version: 1, repository: scope.repoRoot, target: scope.label,

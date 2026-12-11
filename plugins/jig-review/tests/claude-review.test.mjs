@@ -164,7 +164,7 @@ test("Claude receives only read-only repository tools", () => {
     fileAccess: "host",
   });
   assert.equal(hostArgs.includes("--restricted"), false);
-  assert.equal(buildClaudeArgs({}).at(-1), "opus");
+  assert.deepEqual(buildClaudeArgs({}).slice(-2), ["--model", "opus"]);
   assert.throws(() => buildClaudeArgs({ model: "opus", fileAccess: null }), /Unsupported file access "null"/);
   assert.throws(() => buildClaudeArgs({ model: null }), /--model must not be blank/);
 });
@@ -323,6 +323,23 @@ test("adapter sends a bounded review prompt through stdin and returns only the r
     ["--tools", "Read,Glob,Grep"],
   );
   assert.equal(captured.argv.some((argument) => /Bash|Edit|Write/.test(argument)), false);
+
+  // Direct JS calls accept empty-string effort as omitted while rejecting whitespace-only effort.
+  rmSync(capturePath, { force: true });
+  const emptyEffortReport = await runClaudeReview(
+    { cwd: repo, scope: "working-tree", base: null, effort: "", expectedFingerprint, timeoutMs: 5000 },
+    { claudeBin: fakeClaude },
+  );
+  assert.equal(emptyEffortReport, "No actionable findings from Claude.");
+  const emptyEffortCaptured = JSON.parse(readFileSync(capturePath, "utf8"));
+  assert.equal(emptyEffortCaptured.argv.includes("--effort"), false);
+  await assert.rejects(
+    runClaudeReview(
+      { cwd: repo, scope: "working-tree", base: null, effort: "   ", expectedFingerprint, timeoutMs: 5000 },
+      { claudeBin: fakeClaude },
+    ),
+    /Unsupported effort/,
+  );
 });
 
 test("Claude adapter rejects a report whose stdout never finishes", async (t) => {

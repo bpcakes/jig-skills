@@ -21,6 +21,19 @@ function parseArgs(argv) {
   });
 }
 
+function normalizeCursorOptions(options) {
+  if (options.model != null && options.effort != null && options.speed != null) {
+    let derived = null;
+    try {
+      derived = resolveCursorOptions({ effort: options.effort, speed: options.speed }, "--");
+    } catch {
+      // Invalid effort/speed paired with model fails with the combination error below.
+    }
+    if (derived && options.model === derived.model) return derived;
+  }
+  return resolveCursorOptions(options, "--");
+}
+
 function buildCursorArgs(options, scope, promptDirectory, promptPath) {
   return [
     "--print",
@@ -34,7 +47,7 @@ function buildCursorArgs(options, scope, promptDirectory, promptPath) {
     "--add-dir",
     promptDirectory,
     "--model",
-    options.model ?? resolveCursorOptions(options, "--").model,
+    normalizeCursorOptions(options).model,
     "--output-format",
     "text",
     filePromptInstruction(promptPath),
@@ -52,6 +65,7 @@ async function runCursorReview(options, dependencies = {}) {
     label: "Cursor",
     options,
     dependencies,
+    normalizeOptions: (opts) => ({ ...opts, ...normalizeCursorOptions(opts) }),
     execute: async ({ options: opts, scope, evidence, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
       const promptDirectory = evidence.directory;
       const promptPath = evidence.sourcePath("review-prompt.md");

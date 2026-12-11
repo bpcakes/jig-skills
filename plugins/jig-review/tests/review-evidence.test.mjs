@@ -16,7 +16,12 @@ import { runAntigravityReview } from "../skills/panel-review/scripts/antigravity
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 
 function git(cwd, ...args) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  return execFileSync("git", args, {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+  });
 }
 
 function repository(t) {
@@ -25,6 +30,7 @@ function repository(t) {
   git(directory, "init", "-q");
   git(directory, "config", "user.name", "Test");
   git(directory, "config", "user.email", "test@example.invalid");
+  git(directory, "config", "diff.noprefix", "false");
   return directory;
 }
 
@@ -219,7 +225,8 @@ for (const [provider, runner] of [["claude", runClaudeReview], ["codex", runCode
     writeFileSync(fake, `#!/usr/bin/env node\nimport {writeFileSync} from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'invoked');\n`);
     chmodSync(fake, 0o755);
     let parsed = false;
-    await assert.rejects(runner({ cwd: repo, scope: "working-tree", model: "test-model", effort: "high",
+    await assert.rejects(runner({ cwd: repo, scope: "working-tree", model: "test-model",
+      ...(provider === "cursor" ? {} : { effort: "high" }),
       launcher: "none", fileAccess: "restricted", timeoutMs: 10_000, expectedFingerprint: initial.fingerprint }, {
       [`${provider}Bin`]: fake,
       parseReport: () => { parsed = true; return {}; },
@@ -311,6 +318,7 @@ test("paged submodule patches retain commit, staged, and unstaged distinctions",
   const submodule = path.join(repo, "vendor/lib");
   git(submodule, "config", "user.name", "Test");
   git(submodule, "config", "user.email", "test@example.invalid");
+  git(submodule, "config", "diff.noprefix", "false");
   const base = git(submodule, "rev-parse", "HEAD").trim();
   writeFileSync(path.join(submodule, "file.txt"), "committed\n".repeat(80_000));
   git(submodule, "commit", "-qam", "advance");
@@ -403,7 +411,8 @@ process.stdout.write((${REPORT_FORMATS[provider]})(report));
 `);
     chmodSync(fake, 0o755);
     const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-    const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+    const options = { cwd: repo, scope: "working-tree", model: "opus",
+      ...(provider === "cursor" ? {} : { effort: "high" }),
       expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
     const report = await EVIDENCE_RUNNERS[provider](options, { [`${provider}Bin`]: fake });
     const captured = JSON.parse(readFileSync(capturePath));
@@ -443,7 +452,8 @@ ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutatio
       chmodSync(fake, 0o755);
       const controller = new AbortController();
       const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-      const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+      const options = { cwd: repo, scope: "working-tree", model: "opus",
+        ...(provider === "cursor" ? {} : { effort: "high" }),
         expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
       const dependencies = {
         [`${provider}Bin`]: fake, signal: controller.signal,
@@ -812,4 +822,24 @@ test("forced Git color configuration does not break diff patch framing", async (
   assert.doesNotMatch(text, /\x1b\[/);
   assert.match(text, /diff --git a\/first\.txt b\/first\.txt/);
   assert.match(text, /diff --git a\/second\.txt b\/second\.txt/);
+});
+
+test("review evidence bounds omission limitation lists when many patches exceed the evidence budget", async (t) => {
+  const repo = repository(t);
+  writeFileSync(path.join(repo, "base.txt"), "base\n");
+  git(repo, "add", "base.txt");
+  git(repo, "commit", "-qm", "base");
+  for (let i = 0; i < 80; i += 1) {
+    writeFileSync(path.join(repo, `file-${String(i).padStart(3, "0")}.txt`), `${"x".repeat(200)}\n`);
+  }
+  git(repo, "add", ".");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t, { maxBytes: 1024 });
+  const context = await collectReviewContext(scope, { evidence });
+  assert.equal(context.incomplete, true);
+  assert.equal(context.limitations.length, 65);
+  assert.match(context.limitations.at(-1), /^\d+ additional capture limitation\(s\) omitted from list$/);
+  const manifest = JSON.parse(readFileSync(context.evidence.manifestPath, "utf8"));
+  assert.deepEqual(manifest.limitations, context.limitations);
+  assert.ok(Buffer.byteLength(buildReviewPrompt(scope, context)) < 64 * 1024);
 });

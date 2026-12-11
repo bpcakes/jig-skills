@@ -853,4 +853,17 @@ test("Antigravity fails closed when TMPDIR lies inside a bare or git-dir locatio
     (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
   );
   assert.equal(existsSync(capturePath), false, "provider must not launch when worktree check fails with non-outside-repo exit 128");
+
+  // A stale linked worktree / broken .git file also emits exit 128 ("fatal: not a git repository: <path>")
+  // and must fail closed rather than passing as outside every work tree.
+  const brokenCheckout = path.join(captureDirectory, "broken-worktree");
+  const brokenTmp = path.join(brokenCheckout, "tmp-scratch");
+  mkdirSync(brokenTmp, { recursive: true });
+  writeFileSync(path.join(brokenCheckout, ".git"), `gitdir: ${path.join(captureDirectory, "missing-gitdir")}\n`);
+  setEnvironment(t, { FAKE_ANTIGRAVITY_CAPTURE: capturePath, TMPDIR: brokenTmp });
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
+  );
+  assert.equal(existsSync(capturePath), false, "provider must not launch when TMPDIR lies inside a broken .git worktree");
 });
