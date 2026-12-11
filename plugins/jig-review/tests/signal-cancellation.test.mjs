@@ -92,7 +92,7 @@ test("the loop's provider bridge stops waiting for its assignment at the first s
   clearTimeout(timer);
 
   assert.deepEqual([code, signal], [0, null], "the bridge reports the interruption as a result");
-  assert.deepEqual(JSON.parse(output), { error: "adapter received SIGINT", execution: "uncertain" });
+  assert.deepEqual(JSON.parse(output), { error: "adapter received SIGINT" });
 });
 
 test("the loop's provider bridge reads an assignment that arrives split inside a character", async (t) => {

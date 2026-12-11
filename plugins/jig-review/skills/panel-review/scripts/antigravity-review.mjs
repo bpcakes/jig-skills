@@ -1,21 +1,18 @@
 #!/usr/bin/env node
 
 import {
-  accessSync,
-  constants,
   lstatSync,
   mkdirSync,
   readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gitEnvironment } from "./git-environment.mjs";
 import { isWithin } from "./git-runtime.mjs";
-import { childEnvironment } from "./provider-launch.mjs";
+import { childEnvironment, findExecutable } from "./provider-launch.mjs";
 
 import { resolveAntigravityOptions } from "./review-options.mjs";
 import {
@@ -140,25 +137,6 @@ async function assertOutsideWorkTrees(directory, options) {
       `The temporary directory ${JSON.stringify(path.dirname(directory))} is inside the Git work tree ${JSON.stringify(toplevel)}, so Antigravity would load that checkout's configuration. Set TMPDIR outside every checkout.`,
     );
   }
-}
-
-// Capability preflight resolves a relative executable, and a relative PATH
-// entry, against the reviewed repository, where the other adapters run.
-// Antigravity starts in the private directory instead, so such a file is named
-// absolutely; anything else is left to the ordinary PATH search.
-function resolveExecutable(executable, repoRoot, environment = process.env) {
-  if (executable.includes("/")) return path.resolve(repoRoot, executable);
-  for (const directory of (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter)) {
-    const candidate = path.resolve(repoRoot, directory, executable);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (!statSync(candidate).isFile()) continue;
-    } catch {
-      continue;
-    }
-    return path.isAbsolute(directory) ? executable : candidate;
-  }
-  return executable;
 }
 
 // Whatever the write rules say, the terminal sandbox lets commands write to
@@ -385,10 +363,11 @@ async function runAntigravityReview(options, dependencies = {}) {
         toolingNotes: toolingNotes(opts, scope, workspace, listing, readPaths),
       });
       writeFileSync(promptPath, prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
-      const antigravityBin = resolveExecutable(
+      const antigravityBin = findExecutable(
         dependencies.antigravityBin ?? process.env.JIG_ANTIGRAVITY_BIN ?? "agy",
         scope.repoRoot,
       );
+      if (!antigravityBin) throw new Error("ENOENT: Antigravity executable unavailable.");
       // The JSON result names the outcome and any denied action, not each step;
       // Antigravity keeps the steps in its own local conversation history.
       const transcript = startTranscript("antigravity", "final-output");
@@ -402,7 +381,8 @@ async function runAntigravityReview(options, dependencies = {}) {
           env: gitEnvironment(childEnvironment(process.env, {
             PWD: workspace,
             ...(sandbox ? { TMPDIR: path.join(workspace, SCRATCH_NAME), XDG_CACHE_HOME: path.join(workspace, SCRATCH_NAME) } : {}),
-          })),
+          }, "antigravity")),
+          providerExecution: true,
           timeoutMs: allocateProviderTimeout(),
           maxBuffer: MAX_ANTIGRAVITY_OUTPUT_BYTES,
           onStdout: (chunk) => transcript?.write(chunk),

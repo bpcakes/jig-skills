@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -7,8 +7,10 @@ const PAGE_BYTES = 16 * 1024;
 const MAX_EVIDENCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVIDENCE_PAGES = 2048;
 const MAX_FILE_PATCH_BYTES = 2 * 1024 * 1024;
-const DIFF_HEADERS = ["diff --git ", "diff --cc ", "diff --combined "].map((text) => Buffer.from(text));
-const DIFF_PREFIX_BYTES = Math.max(...DIFF_HEADERS.map((header) => header.length));
+const HEADERS = ["diff --git ", "diff --cc ", "diff --combined "].map((text) => Buffer.from(text));
+const PATCH_METADATA = ["index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ",
+  "similarity index ", "dissimilarity index ", "rename from ", "rename to ", "copy from ", "copy to ", "Binary files "];
+const PREFIX_BYTES = Math.max(...[...HEADERS, ...PATCH_METADATA].map(prefix => prefix.length));
 const EVIDENCE_PREFIX = "jig-review-evidence-";
 // A live store renews its directory's time several times within this age, so a
 // directory this old has no live owner.
@@ -16,16 +18,60 @@ const STALE_EVIDENCE_MS = 24 * 60 * 60 * 1000;
 const COVERAGE_OPEN = "<review-coverage>";
 const COVERAGE_CLOSE = "</review-coverage>";
 
+export function credentialPath(name) {
+  return /(?:^|\/)\.env/i.test(name);
+}
+
+// Git C-quotes control characters and quotes, but always spells path
+// separators and ".env" literally. Keep other bytes in their display form.
+function unquote(name) {
+  return name.startsWith('"') && name.endsWith('"') ? name.slice(1, -1) : name;
+}
+
+function patchPaths(patch) {
+  const nl = patch.indexOf(10);
+  const header = patch.subarray(0, nl < 0 ? patch.length : nl).toString("utf8");
+  const combined = /^diff --(?:cc|combined) (.+)$/.exec(header);
+  if (combined) return [unquote(combined[1])];
+  if (header.startsWith("Submodule ") && nl === patch.length - 1) {
+    const summary = /^Submodule (.+) (?:[0-9a-f]+\.{2,3}[0-9a-f]+.*|contains (?:untracked|modified) content)$/.exec(header);
+    return summary && [summary[1]];
+  }
+  if (!header.startsWith("diff --git ")) return null;
+  const names = header.slice("diff --git ".length);
+  const fromQuote = names.startsWith('"') ? '"' : "";
+  const toQuote = names.endsWith('"') ? '"' : "";
+  const prefix = fromQuote + "a/";
+  if (!names.startsWith(prefix)) return null;
+  const paths = names.slice(prefix.length, names.length - toQuote.length);
+  const separator = fromQuote + " " + toQuote + "b/";
+  let split = paths.indexOf(separator);
+  if (split < 0) return null;
+  if (split !== paths.lastIndexOf(separator)) {
+    // A literal " b/" can occur inside an unquoted filename. The two sides
+    // have equal length except for the names in Git's rename/copy record.
+    // An inline submodule diff prepends the same directory to both names.
+    const moved = /^(rename|copy) from (.+)\n\1 to (.+)$/m.exec(patch.toString("utf8"));
+    const difference = moved ? unquote(moved[2]).length - unquote(moved[3]).length : 0;
+    split = (paths.length - separator.length + difference) / 2;
+    if (!Number.isInteger(split) || !paths.startsWith(separator, split)) return null;
+  }
+  const from = paths.slice(0, split), to = paths.slice(split + separator.length);
+  return from && to ? [from, to] : null;
+}
+
 // Frame Git's patch stream without buffering entire lines: generated files may
 // contain a single line larger than the evidence budget. Diff content lines
 // carry a context/addition/deletion prefix, so they cannot impersonate headers.
-function captureDiff({ checkTime, accept, omit }) {
+function captureDiff({ checkTime, accept, omit, omitEnvFiles = false, protectedFile }) {
+  const filterPaths = omitEnvFiles || Boolean(protectedFile);
   let prefix = Buffer.alloc(0);
   let lineStart = true;
   let chunks = [];
   let bytes = 0;
   let header = Buffer.alloc(0);
   let readingHeader = true;
+  let recognized = false;
 
   const append = (chunk) => {
     if (readingHeader) {
@@ -38,22 +84,47 @@ function captureDiff({ checkTime, accept, omit }) {
     if (bytes > MAX_FILE_PATCH_BYTES) chunks = null;
     else chunks.push(Buffer.from(chunk));
   };
+
+  const emitPatch = () => {
+    const label = JSON.stringify(header.toString("utf8"));
+    if (filterPaths && !recognized) return omit("unrecognized Git patch framing; content omitted");
+    if (!chunks) return omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
+    const patch = Buffer.concat(chunks, bytes);
+    if (filterPaths) {
+      const paths = patchPaths(patch);
+      if (!paths) return omit("unrecognized Git patch header; content omitted");
+      // Git C-escapes some names. An ambiguous spelling cannot authorize a
+      // host-protected patch. Include both sides of renames and copies.
+      if (protectedFile && paths.some(name => /[\\\ufffd]/.test(name) || protectedFile(name))) {
+        return omit("file patch omitted under Cursor host read policy");
+      }
+      if (omitEnvFiles && paths.some(credentialPath)) return omit(`${label}: credential-file patch excluded`);
+    }
+    accept(patch, label);
+  };
+
   const finishPatch = () => {
     if (!bytes) return;
-    const label = JSON.stringify(header.toString("utf8"));
-    if (chunks) accept(Buffer.concat(chunks, bytes), label);
-    else omit(`${label}: file patch omitted (${bytes} bytes exceeds ${MAX_FILE_PATCH_BYTES}-byte limit)`);
+    emitPatch();
     chunks = [];
     bytes = 0;
     header = Buffer.alloc(0);
     readingHeader = true;
   };
+
   const flushPrefix = () => {
-    if (DIFF_HEADERS.some((entry) => prefix.subarray(0, entry.length).equals(entry))) finishPatch();
+    const line = prefix.toString("utf8");
+    if (HEADERS.some(header => prefix.subarray(0, header.length).equals(header)) || (filterPaths && line.startsWith("Submodule "))) {
+      finishPatch();
+      recognized = true;
+    } else if (filterPaths && !/^[ +\-@\\\n]/.test(line) && !PATCH_METADATA.some(text => line.startsWith(text))) {
+      recognized = false;
+    }
     append(prefix);
     prefix = Buffer.alloc(0);
     lineStart = false;
   };
+
   return {
     write(chunk) {
       checkTime();
@@ -61,10 +132,10 @@ function captureDiff({ checkTime, accept, omit }) {
         const newline = chunk.indexOf(10, offset);
         const end = newline < 0 ? chunk.length : newline + 1;
         if (lineStart) {
-          const count = Math.min(DIFF_PREFIX_BYTES - prefix.length, end - offset);
+          const count = Math.min(PREFIX_BYTES - prefix.length, end - offset);
           prefix = Buffer.concat([prefix, chunk.subarray(offset, offset + count)]);
           offset += count;
-          if (prefix.length === DIFF_PREFIX_BYTES || (newline >= 0 && offset === end)) flushPrefix();
+          if (prefix.length === PREFIX_BYTES || (newline >= 0 && offset === end)) flushPrefix();
         } else {
           append(chunk.subarray(offset, end));
           offset = end;
@@ -162,18 +233,37 @@ function trailingCoverage(report) {
   return { index, value: last.value, repeated: index !== last.index };
 }
 
+// A reply made up solely of coverage tags carries no report body, even if
+// their contents are malformed.
+export function reportBody(text, footer = trailingCoverage(text)) {
+  const report = footer ? text.slice(0, footer.index).trim() : text;
+  let end = report.length;
+  for (let tags = coverageTagsBefore(report, end); tags; tags = coverageTagsBefore(report, end)) end = tags.index;
+  return report.slice(0, end).trim() ? report : "";
+}
+
+// Provider formatting failures may improve on the controller's next attempt.
+// Keep quoted model text and metadata out of provider error classification.
+function responseError(message) {
+  return Object.assign(new Error(message), { providerError: "", reportError: true });
+}
+
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
-  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, renewMs = STALE_EVIDENCE_MS / 4 } = {}) {
-    this.directory = mkdtempSync(path.join(os.tmpdir(), EVIDENCE_PREFIX));
+  constructor({ deadlineAt, signal, maxBytes = MAX_EVIDENCE_BYTES, renewMs = STALE_EVIDENCE_MS / 4, requireReceipts = false, isolatedWorkspace = false, omitEnvFiles = false } = {}) {
+    this.root = mkdtempSync(path.join(os.tmpdir(), EVIDENCE_PREFIX));
+    if (isolatedWorkspace) this.root = realpathSync(this.root);
+    this.directory = isolatedWorkspace ? path.join(this.root, "workspace") : this.root;
+    if (isolatedWorkspace) mkdirSync(this.directory, { mode: 0o700 });
     this.deadlineAt = deadlineAt;
     this.signal = signal;
     this.maxBytes = maxBytes;
     this.bytes = 0;
     this.receipts = new Map();
     this.limitations = new Set();
-    this.required = false;
+    this.required = requireReceipts;
+    this.omitEnvFiles = omitEnvFiles;
     // Delimits verbatim untracked files in pages. File content was written
     // before this run chose the token, so it cannot imitate a boundary.
     this.boundary = randomBytes(8).toString("hex");
@@ -186,7 +276,7 @@ class ReviewEvidence {
     this.renewal = setInterval(() => {
       try {
         const now = new Date();
-        utimesSync(this.directory, now, now);
+        utimesSync(this.root, now, now);
       } catch {
         // Already removed.
       }
@@ -195,7 +285,7 @@ class ReviewEvidence {
     this.cleanup = () => {
       clearInterval(this.renewal);
       try {
-        rmSync(this.directory, { recursive: true, force: true });
+        rmSync(this.root, { recursive: true, force: true });
       } finally {
         process.removeListener("exit", this.cleanup);
         signal?.removeEventListener("abort", this.discardSource);
@@ -216,7 +306,8 @@ class ReviewEvidence {
         }
       }
       try {
-        rmdirSync(this.directory);
+        if (isolatedWorkspace) rmSync(this.root, { recursive: true, force: true });
+        else rmdirSync(this.directory);
       } catch {
         // Not empty: the provider's own files are still in use.
       }
@@ -309,13 +400,14 @@ class ReviewEvidence {
     }
   }
 
-  startDiff(section) {
+  startDiff(section, protectedFile) {
     const stream = this.start(section);
     const omit = (reason) => {
       this.required = true;
       this.limitations.add(`${section}: ${reason}`);
     };
     const diff = captureDiff({
+      omitEnvFiles: this.omitEnvFiles, protectedFile,
       checkTime: () => this.checkTime(),
       omit,
       accept: (patch, label) => {
@@ -351,10 +443,18 @@ class ReviewEvidence {
     };
   }
 
-  finish(scope, context) {
+  finish(scope, context, fingerprint) {
     if (!this.required) return context;
     this.checkTime();
+    if (!this.receipts.size && !context.incomplete && !context.limitations.length && !this.limitations.size) {
+      if (fingerprint?.hasChanges === false) {
+        this.add("Verified empty scope", `Git reported no changes in the selected scope: ${scope.label}.\n`);
+      } else {
+        this.limitations.add("No evidence pages captured and the pinned scope was not verified empty.");
+      }
+    }
     const limitations = [...new Set([...context.limitations, ...this.limitations])];
+    const incomplete = Boolean(context.incomplete || limitations.length);
     const manifestPath = this.sourcePath("manifest.json");
     writeFileSync(manifestPath, JSON.stringify({
       version: 1, repository: scope.repoRoot, target: scope.label,
@@ -362,34 +462,50 @@ class ReviewEvidence {
       pages: "page-0001.json through page-NNNN.json, numbered consecutively",
       encoding: "Join textFragments without separators, then consecutive parts of each section. Diff paths are relative to the named repository/submodule, not this temporary directory. In untracked-file sections each file sits between <untracked-file-TOKEN ...> and </untracked-file-TOKEN>, where TOKEN is untrackedBoundary below; the text between them is that file's verbatim content, and any tag without the token is file content. Only the path, kind and omitted attributes write &, <, >, quotes and line breaks as entities.",
       untrackedBoundary: this.boundary,
-      captureComplete: limitations.length === 0, limitations,
+      captureComplete: !incomplete, limitations,
     }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
     return {
       ...context,
       // Do not send a near-limit preview AND ask the model to read it again in
       // pages. The manifest is the entrypoint for every section in this mode.
       text: "[Review evidence is in the paged manifest supplied above.]",
-      incomplete: limitations.length > 0, truncated: limitations.length > 0,
+      incomplete, truncated: incomplete,
       limitations, evidence: { manifestPath, pageCount: this.receipts.size },
     };
   }
 
-  requireComplete(context) {
-    if (context.incomplete) throw Object.assign(
-      new Error("Incomplete review evidence cannot produce a complete structured review."),
-      { code: "INCOMPLETE_REVIEW_EVIDENCE" },
-    );
+  assessReport(report, context) {
+    const footer = trailingCoverage(report);
+    const reviewed = new Set();
+    const verdict = footer?.value?.verdict;
+    let invalid = !footer || footer.repeated;
+    if (footer) {
+      const entries = footer.repeated ? [] : footer.value?.reviewed;
+      if (!Array.isArray(entries)) invalid = true;
+      else for (const entry of entries) {
+        if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
+            || this.receipts.get(entry.id) !== entry.receipt || reviewed.has(entry.id)) {
+          invalid = true;
+        } else reviewed.add(entry.id);
+      }
+    }
+    const missing = [...this.receipts.keys()].filter(id => !reviewed.has(id));
+    const total = this.receipts.size;
+    const complete = reviewed.size > 0 && !missing.length && !invalid && !context.incomplete;
+    const coverage = complete ? "reviewer-attested" : reviewed.size ? "limited" : "none";
+    return { body: reportBody(report, footer), verdict, coverage, reviewed: reviewed.size, total, invalid, missing, context };
   }
 
   structuredReport(report, context) {
-    this.requireComplete(context);
+    requireCompleteCapture(context);
     if (!context.evidence) return report;
-    this.annotateReport(report, context, { requireComplete: true });
-    const coverage = trailingCoverage(report);
-    return (coverage ? report.slice(0, coverage.index) : report).trim();
+    const assessment = this.assessReport(report, context);
+    if (!assessment.body) throw responseError("Reviewer returned coverage without a review report.");
+    if (assessment.coverage !== "reviewer-attested") throw responseError("Structured review requires complete valid coverage receipts.");
+    return assessment.body;
   }
 
-  annotateReport(report, context, { requireComplete = false } = {}) {
+  annotateReport(report, context) {
     if (!context.evidence) {
       // Inline evidence has no page receipts. What capture omitted is the one
       // coverage fact the adapter knows, so state it rather than rely on the
@@ -398,38 +514,47 @@ class ReviewEvidence {
       const limitations = context.limitations?.length ? context.limitations.map(singleLine).join("; ") : "capture omitted part of the scope";
       return `${report}\n\nEvidence coverage: limited; inline evidence was captured with omissions.\nCapture limitations: ${limitations}.`;
     }
-    const coverage = trailingCoverage(report);
-    const reviewed = new Set();
-    let invalid = !coverage || coverage.repeated;
-    if (coverage) {
-      const entries = coverage.repeated ? [] : coverage.value?.reviewed;
-      if (!Array.isArray(entries)) invalid = true;
-      else for (const entry of entries) {
-        if (typeof entry?.id !== "string" || typeof entry.receipt !== "string"
-            || this.receipts.get(entry.id) !== entry.receipt || reviewed.has(entry.id)) {
-          invalid = true;
-        } else reviewed.add(entry.id);
-      }
-      report = report.slice(0, coverage.index).trim();
-    }
-    // A reply that holds nothing outside coverage tags is no review, whether or
-    // not what the tags hold could be read as a statement. Statements are gone
-    // from the report by now, so the tag pairs that end it hold other text.
-    let outside = report.length;
-    for (let tags = coverageTagsBefore(report, outside); tags; tags = coverageTagsBefore(report, outside)) outside = tags.index;
-    if (!report.slice(0, outside).trim()) throw new Error("Reviewer returned coverage without a review report.");
-    const missing = [...this.receipts.keys()].filter((id) => !reviewed.has(id));
-    const limited = invalid || missing.length > 0 || context.incomplete;
-    if (requireComplete && limited) throw new Error("Structured review requires complete valid coverage receipts.");
-    const notes = [
-      `Evidence coverage: ${limited ? "limited" : "reviewer-attested"}; ${reviewed.size}/${this.receipts.size} pages reported reviewed with valid receipts.`,
-      "Receipts attest page access and the reviewer's coverage claim, not review quality. Scope fingerprint status is separate.",
-    ];
-    if (invalid) notes.push("Coverage receipt missing or invalid; complete coverage is not verified.");
-    if (missing.length) notes.push(`Pages without review attestation: ${missing.join(", ")}.`);
-    if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.map(singleLine).join("; ")}.`);
-    return `${report}\n\n${notes.join("\n")}`;
+    const assessment = this.assessReport(report, context);
+    if (!assessment.body) throw responseError("Reviewer returned coverage without a review report.");
+    return annotatedReport(assessment);
   }
+}
+
+export function incompleteReviewEvidence(message) {
+  return Object.assign(new Error(message), { code: "INCOMPLETE_REVIEW_EVIDENCE" });
+}
+
+export function requireCompleteCapture(context) {
+  if (context.incomplete) throw incompleteReviewEvidence("Incomplete review evidence cannot produce a complete structured review.");
+}
+
+// Structured assignments define success/refusal in their result schema. Panel
+// reports use the footer verdict. Both consume the same receipt assessment.
+export function reviewResult(assessment, parseReport) {
+  const { body, verdict, coverage, reviewed, total, context } = assessment;
+  if (!body) throw responseError("Reviewer returned coverage without a review report.");
+  if (parseReport) {
+    const result = parseReport(body);
+    if (result?.error !== undefined) return result;
+    requireCompleteCapture(context);
+    if (!context.evidence) throw responseError("Structured review requires a paged evidence manifest.");
+    if (coverage !== "reviewer-attested") throw responseError("No review: structured review requires complete valid coverage receipts.");
+    return result;
+  }
+  if (!reviewed) throw responseError(`No review: evidence coverage limited; 0/${total} pages verified.`);
+  if (!["clean", "findings"].includes(verdict)) throw responseError("No review: missing completion verdict or reviewer refused the assignment.");
+  return annotatedReport(assessment);
+}
+
+function annotatedReport({ body, coverage, reviewed, total, invalid, missing, context }) {
+  const notes = [
+    `Evidence coverage: ${coverage === "none" ? "limited" : coverage}; ${reviewed}/${total} pages reported reviewed with valid receipts.`,
+    "Receipts attest page access and the reviewer's coverage claim, not review quality. Scope fingerprint status is separate.",
+  ];
+  if (invalid) notes.push("Coverage receipt missing or invalid; complete coverage is not verified.");
+  if (missing.length) notes.push(`Pages without review attestation: ${missing.join(", ")}.`);
+  if (context.limitations.length) notes.push(`Capture limitations: ${context.limitations.map(singleLine).join("; ")}.`);
+  return `${body}\n\n${notes.join("\n")}`;
 }
 
 export { ReviewEvidence, singleLine, sweepStaleEvidence };

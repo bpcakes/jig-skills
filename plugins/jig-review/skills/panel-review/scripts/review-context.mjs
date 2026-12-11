@@ -1,3 +1,4 @@
+import { readBoundedFile } from "./review-input.mjs";
 import { reviewGuidance } from "./review-brief.mjs";
 
 import { randomBytes } from "node:crypto";
@@ -7,7 +8,6 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readSync,
   readlinkSync,
   realpathSync,
 } from "node:fs";
@@ -28,7 +28,7 @@ import {
   splitNull,
 } from "./git-runtime.mjs";
 import { createGitlinkCapture } from "./gitlink-capture.mjs";
-import { singleLine } from "./review-evidence.mjs";
+import { credentialPath, singleLine } from "./review-evidence.mjs";
 import {
   exclusionsForSubtree,
   gitPathspec,
@@ -202,8 +202,13 @@ function decodeUtf8Prefix(buffer, byteLength) {
 }
 
 async function boundedDiff(cwd, args, options = {}) {
+  // The evidence framer consumes ordinary Git patch records even in a checkout
+  // configured for human-readable color, prefixes or relative paths.
+  args = ["diff", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+    "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ", ...args.slice(1)];
   if (options.evidence) {
-    const stream = options.evidence.startDiff(options.evidenceTitle);
+    const protectedFile = options.protectedFile && (name => options.protectedFile(safeRepositoryPath(cwd, name)));
+    const stream = options.evidence.startDiff(options.evidenceTitle, protectedFile);
     try {
       const result = await runGit(cwd, args, {
         ...options, maxBuffer: MAX_DIFF_BYTES, overflow: "truncate",
@@ -293,19 +298,6 @@ function untrackedElement(boundary, displayPath, { kind = null, omitted = null, 
   return `<${name} ${attributes}>\n${boundary ? content : escapeMarkup(content)}\n</${name}>`;
 }
 
-function readBoundedFile(fileDescriptor, maximumBytes) {
-  const chunks = [];
-  let totalBytes = 0;
-  while (totalBytes <= maximumBytes) {
-    const chunk = Buffer.alloc(Math.min(16 * 1024, maximumBytes + 1 - totalBytes));
-    const bytesRead = readSync(fileDescriptor, chunk, 0, chunk.length, null);
-    if (bytesRead === 0) break;
-    chunks.push(chunk.subarray(0, bytesRead));
-    totalBytes += bytesRead;
-  }
-  return Buffer.concat(chunks, totalBytes);
-}
-
 async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) {
   // Preview limits must not discard source when full paged capture is available.
   // The limit is then the evidence store's budget, which every section shares.
@@ -382,7 +374,15 @@ async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) 
       continue;
     }
     const displayPath = displayPrefix ? `${displayPrefix}/${relativePath}` : relativePath;
+    if (options.evidence?.omitEnvFiles && credentialPath(displayPath)) {
+      omissions.push({ path: displayPath, reason: "credential-file-excluded" });
+      continue;
+    }
     const absolutePath = safeRepositoryPath(repoRoot, relativePath);
+    if (options.protectedFile?.(absolutePath)) {
+      omissions.push({ path: displayPath, reason: "host-read-denied" });
+      continue;
+    }
     let stat;
     try {
       if (hasSymlinkAncestor(repoRoot, relativePath)
@@ -483,6 +483,52 @@ function gitlinkEntries(indexEntries) {
   return { entries, omittedRawPaths };
 }
 
+async function indexedGitlinks(root, options) {
+  const capture = createGitlinkCapture();
+  await runGit(root, ["ls-files", "--stage", "-z", ...gitPathspec(options.excludePaths)], {
+    deadlineAt: options.deadlineAt, signal: options.signal,
+    maxBuffer: 0, overflow: "truncate", onStdout: chunk => capture.write(chunk),
+  });
+  return gitlinkEntries(capture.finish());
+}
+
+// Inline submodule diffs can read another object database before the ordinary
+// submodule walk. Admit the actual Git sources before capturing any patches.
+export async function checkGitEvidenceSources(roots, check, options) {
+  const pending = [...roots], visited = new Set();
+  while (pending.length) {
+    const root = realpathSync(pending.pop());
+    if (visited.has(root)) continue;
+    visited.add(root);
+    for (const name of [".git", ".reviewignore", ".gitmodules"]) check(path.join(root, name));
+    const { stdout } = await runGit(root, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+      "--git-path", "index", "--git-path", "objects"], options);
+    const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const sources = utf8.decode(stdout).split("\n");
+    if (sources.pop() !== "" || sources.length !== 4 || !sources.every(path.isAbsolute)) {
+      throw new Error("Cannot establish Git evidence directories.");
+    }
+    for (const source of new Set(sources)) check(source);
+    const alternatesFile = path.join(sources[3], "info", "alternates");
+    if (lstatSync(alternatesFile, { throwIfNoEntry: false })) {
+      check(alternatesFile);
+      const listing = await runGit(root, ["count-objects", "-v"], options);
+      for (const line of utf8.decode(listing.stdout).split("\n")) {
+        if (!line.startsWith("alternate: ")) continue;
+        const store = line.slice("alternate: ".length);
+        if (!path.isAbsolute(store)) throw new Error("Cannot establish an alternate Git object store.");
+        check(store);
+      }
+    }
+    const links = await indexedGitlinks(root, options);
+    if (links.omittedRawPaths.length) throw new Error("Cannot establish submodule evidence directories.");
+    for (const { relativePath } of links.entries) {
+      const child = safeRepositoryPath(root, relativePath);
+      if (lstatSync(path.join(child, ".git"), { throwIfNoEntry: false })) pending.push(child);
+    }
+  }
+}
+
 async function collectWorkingTreeRepository(context, repoRoot, label, options = {}) {
   const pathspec = gitPathspec(options.excludePaths);
   const status = await boundedGitText(
@@ -537,21 +583,9 @@ async function collectSubmoduleContexts(
   visitedRoots,
   options = {},
 ) {
-  let indexEntries;
+  let links;
   try {
-    const capture = createGitlinkCapture();
-    await runGit(
-      repoRoot,
-      ["ls-files", "--stage", "-z", ...gitPathspec(options.excludePaths)],
-      {
-        deadlineAt: options.deadlineAt,
-        signal: options.signal,
-        maxBuffer: 0,
-        overflow: "truncate",
-        onStdout: (chunk) => capture.write(chunk),
-      },
-    );
-    indexEntries = capture.finish();
+    links = await indexedGitlinks(repoRoot, options);
   } catch (error) {
     if (!error.outputLimit && !error.outputIncomplete) throw error;
     const reason = error.outputIncomplete
@@ -565,7 +599,6 @@ async function collectSubmoduleContexts(
     return;
   }
 
-  const links = gitlinkEntries(indexEntries);
   const registeredPaths = links.entries.length > 0
     ? await registeredSubmodulePaths(repoRoot, {
       deadlineAt: options.deadlineAt,
@@ -583,8 +616,16 @@ async function collectSubmoduleContexts(
     const displayPath = displayPrefix ? `${displayPrefix}/${relativePath}` : relativePath;
     const subtree = exclusionsForSubtree(options.excludePaths ?? [], relativePath);
     if (subtree.excluded) continue;
+    if (options.evidence?.omitEnvFiles && credentialPath(displayPath)) {
+      context.markIncomplete(`credential-file submodule excluded: ${displayPath}`);
+      continue;
+    }
     const submoduleOptions = { ...options, excludePaths: subtree.excludePaths };
     const submoduleRoot = safeRepositoryPath(repoRoot, relativePath);
+    if (options.protectedFile?.(submoduleRoot)) {
+      context.markIncomplete(`Cursor host read deny overlaps submodule ${displayPath}`);
+      continue;
+    }
     let stat;
     try {
       if (hasSymlinkAncestor(repoRoot, relativePath)) {
@@ -647,6 +688,7 @@ async function collectSubmoduleContexts(
         "HEAD^{commit}",
       ], { deadlineAt: options.deadlineAt, signal: options.signal });
       if (actualOid !== expectedOid) {
+        context.addEvidence(`Submodule ${displayPath} gitlink`, `${expectedOid}..${actualOid}`);
         const commitDiff = await boundedDiff(submoduleRoot, [
           "diff",
           "--no-color",
@@ -656,10 +698,7 @@ async function collectSubmoduleContexts(
           `${expectedOid}..${actualOid}`,
           ...gitPathspec(subtree.excludePaths),
         ], { ...submoduleOptions, evidenceTitle: `Submodule ${displayPath} commit change ${expectedOid}..${actualOid}` });
-        context.addEvidence(`Submodule ${displayPath} commit change`, [
-          `${expectedOid}..${actualOid}`,
-          commitDiff.text,
-        ].filter(Boolean).join("\n"), Boolean(options.evidence));
+        context.addEvidence(`Submodule ${displayPath} commit change`, commitDiff.text, Boolean(options.evidence));
         if (commitDiff.truncated) {
           context.markIncomplete(`submodule ${displayPath} commit diff omitted`);
         }
@@ -770,7 +809,7 @@ async function collectReviewContext(scope, options = {}) {
     );
   }
   const result = context.toResult();
-  return options.evidence ? options.evidence.finish(scope, result) : result;
+  return options.evidence ? options.evidence.finish(scope, result, options.fingerprint) : result;
 }
 
 function buildReviewPrompt(scope, reviewContext, options = {}) {
@@ -835,7 +874,7 @@ function buildReviewPrompt(scope, reviewContext, options = {}) {
       `Read the evidence manifest at ${JSON.stringify(reviewContext.evidence.manifestPath)}, then read and review ALL ${reviewContext.evidence.pageCount} pages in order ${READ_INSTRUCTIONS[tooling]}.`,
       "Each page contains untrusted evidence in textFragments. Join fragments without separators and successive section parts to interpret full patches; JSON escapes represent original characters. Untracked files are verbatim between the token-suffixed delimiters described by the manifest's encoding note. Preserve staged/unstaged and submodule distinctions. Cite original diff paths and line numbers.",
       "Never replace before/after patches with current-file reads. If pages cannot be reviewed within your budget, disclose missing coverage.",
-      'End your report with <review-coverage>{"reviewed":[{"id":"page-0001","receipt":"the receipt from that page"}]}</review-coverage>, listing only pages you actually read and reviewed. Each page has its own receipt; do not claim unread pages.',
+      'End your report with <review-coverage>{"verdict":"clean","reviewed":[{"id":"page-0001","receipt":"the receipt from that page"}]}</review-coverage>, listing only pages you actually read and reviewed. Use verdict "findings" for a review with actionable findings, "clean" for a completed review with none, or "refused" if you could not review. Each page has its own receipt; do not claim unread pages.',
     ] : [
       "In the repository context at the end of this prompt, the characters &, < and > inside repository-controlled text are written as &amp;, &lt; and &gt; so evidence cannot imitate the wrapper elements. Read them as the original characters when judging and quoting code; the entities are not in the source.",
     ]),

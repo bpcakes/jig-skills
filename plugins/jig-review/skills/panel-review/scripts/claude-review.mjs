@@ -4,7 +4,8 @@ import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { gitEnvironment } from "./git-environment.mjs";
 import { isWithin, tailBuffer } from "./git-runtime.mjs";
-import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
+import { channelEnvironment } from "./orchestration-channel.mjs";
+import { CLAUDE_CREDENTIAL_VARIABLES as CREDENTIAL_VARIABLES, childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
 import { resolveClaudeOptions } from "./review-options.mjs";
 
 import {
@@ -22,10 +23,6 @@ import {
 const MAX_CLAUDE_OUTPUT_BYTES = 4 * 1024 * 1024;
 // A run's error log may hold stack traces; the failure message keeps its start.
 const MAX_ERROR_LOG_CHARACTERS = 4 * 1024;
-// Environment credentials Claude Code prefers over a config directory's stored
-// login. When a home is selected explicitly, by launcher or --config-dir, they
-// would authenticate and charge a different account, so they are removed.
-const CREDENTIAL_VARIABLES = Object.freeze(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
 
 function parseArgs(argv) {
   return parseScopedArgs(argv, {
@@ -215,6 +212,7 @@ async function runClaudeReview(options, dependencies = {}) {
       const result = await runCommand(launch.command, launch.args, {
         cwd: scope.repoRoot,
         input: prompt,
+        providerExecution: true,
         timeoutMs: allocateProviderTimeout(),
         maxBuffer: MAX_CLAUDE_OUTPUT_BYTES,
         ...(stream ? {
@@ -226,18 +224,10 @@ async function runClaudeReview(options, dependencies = {}) {
         } : {}),
         signal,
         env: gitEnvironment(childEnvironment(process.env, {
+          ...channelEnvironment(opts.orchestrationChannel),
+          ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
           ...(opts.configDir == null ? {} : { CLAUDE_CONFIG_DIR: opts.configDir }),
-          ...(opts.launcher !== "none" || opts.configDir != null
-            // Inherited credentials or provider routing must not bypass the selected subscription.
-            ? {
-              ...Object.fromEntries(CREDENTIAL_VARIABLES.map((name) => [name, null])),
-              ANTHROPIC_BASE_URL: null,
-              CLAUDE_CODE_USE_BEDROCK: null,
-              CLAUDE_CODE_USE_VERTEX: null,
-              CLAUDE_CODE_USE_FOUNDRY: null,
-            }
-            : {}),
-        })),
+        }, "claude", opts)),
       }).catch((error) => { throw claudeFailure(error, stream ? { stdout: tail, stream } : {}); });
       return () => parseClaudeResult(stream ? tail : result.stdout, { stream });
     },

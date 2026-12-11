@@ -3,7 +3,7 @@ import { normalizeExpectedFingerprint, normalizeTimeoutMs, parseScopedArgs } fro
 import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { readBrief } from "./review-brief.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "./review-context.mjs";
-import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
+import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
 import { openTranscript } from "./review-transcript.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { installSignalCancellation, runCliMain } from "./signal-cancellation.mjs";
@@ -107,16 +107,15 @@ function filePromptInstruction(promptPath) {
   ].join(" ");
 }
 
-async function runAdapterSession({
+async function withAdapterResources({
   label,
   options,
   dependencies = {},
   normalizeOptions = (opts) => opts,
   orchestration = false,
   cleanupEvidence = (evidence) => evidence.cleanup(),
-  prepare,
-  execute,
-}) {
+  createEvidence = (runtime) => new ReviewEvidence({ ...runtime, requireReceipts: true }),
+}, run) {
   assertSupportedAdapterPlatform();
   const rawOptions = options && typeof options === "object" ? options : {};
   const expectedFingerprint = normalizeExpectedFingerprint(
@@ -134,7 +133,6 @@ async function runAdapterSession({
     throw new Error("--task-brief and --task-brief-hash must be supplied together.");
   }
   const deadlineAt = Date.now() + options.timeoutMs;
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const signal = dependencies.signal ?? null;
   const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
   const scope = await resolveScope(options, { deadlineAt, signal });
@@ -142,7 +140,7 @@ async function runAdapterSession({
   if (orchestration) {
     options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
   }
-  const evidence = new ReviewEvidence({ deadlineAt, signal });
+  const evidence = createEvidence({ deadlineAt, signal }, scope, options);
   let transcript = null;
   let transcriptStarted = false;
   const startTranscript = (provider, kind) => {
@@ -157,36 +155,10 @@ async function runAdapterSession({
   let primaryError;
   let failed = false;
   try {
-    const prepared = prepare ? await prepare({ options, scope, evidence, deadlineAt, signal }) : undefined;
-    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
-    const context = prepared?.rewriteContext ? prepared.rewriteContext(collected) : collected;
-    if (dependencies.parseReport) evidence.requireComplete(context);
-    const buildPrompt = (promptOptions = {}) => buildReviewPrompt(scope, context, {
-      taskBrief,
-      ...(orchestration ? {
-        orchestrationChannel: options.orchestrationChannel,
-        orchestrationTask: process.env.ORCHESTRATION_TASK,
-      } : {}),
-      ...promptOptions,
-    }) + (dependencies.promptSuffix ?? "");
-    const getReport = await execute({
-      options,
-      dependencies,
-      scope,
-      evidence,
-      context,
-      prepared,
-      deadlineAt,
-      signal,
-      buildPrompt,
-      startTranscript,
-      allocateProviderTimeout,
+    return await run({
+      options, scope, evidence, deadlineAt, signal, initialFingerprint, startTranscript, allocateProviderTimeout,
+      verifyFinalScope: () => verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal),
     });
-    await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    const report = await (typeof getReport === "function" ? getReport() : getReport);
-    return dependencies.parseReport
-      ? dependencies.parseReport(evidence.structuredReport(report, context))
-      : evidence.annotateReport(report, context);
   } catch (error) {
     failed = true;
     primaryError = error;
@@ -219,6 +191,42 @@ async function runAdapterSession({
   }
 }
 
+async function runAdapterSession({ prepare, execute, dependencies = {}, ...session }) {
+  return withAdapterResources({ ...session, dependencies }, async ({
+    options, scope, evidence, deadlineAt, signal, initialFingerprint, startTranscript, allocateProviderTimeout, verifyFinalScope,
+  }) => {
+    const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
+    const prepared = prepare ? await prepare({ options, scope, evidence, deadlineAt, signal }) : undefined;
+    const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
+    const context = prepared?.rewriteContext ? prepared.rewriteContext(collected) : collected;
+    if (dependencies.parseReport) requireCompleteCapture(context);
+    const buildPrompt = (promptOptions = {}) => buildReviewPrompt(scope, context, {
+      taskBrief,
+      ...(session.orchestration ? {
+        orchestrationChannel: options.orchestrationChannel,
+        orchestrationTask: process.env.ORCHESTRATION_TASK,
+      } : {}),
+      ...promptOptions,
+    }) + (dependencies.promptSuffix ?? "");
+    const getReport = await execute({
+      options,
+      dependencies,
+      scope,
+      evidence,
+      context,
+      prepared,
+      deadlineAt,
+      signal,
+      buildPrompt,
+      startTranscript,
+      allocateProviderTimeout,
+    });
+    await verifyFinalScope();
+    const report = await (typeof getReport === "function" ? getReport() : getReport);
+    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
+  });
+}
+
 function runAdapterCli(metaUrl, name, parseArgs, runReview) {
   runCliMain(metaUrl, {
     subject: "adapter",
@@ -241,4 +249,5 @@ export {
   runAdapterCli,
   runAdapterSession,
   verifyScopeFingerprint,
+  withAdapterResources,
 };

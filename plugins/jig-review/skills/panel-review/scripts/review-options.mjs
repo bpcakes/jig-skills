@@ -43,6 +43,7 @@ const REVIEW_VALUE_FLAGS = new Map([
   ["--cursor-model", "cursorModel"],
   ["--cursor-effort", "cursorEffort"],
   ["--cursor-speed", "cursorSpeed"],
+  ["--cursor-file-access", "cursorFileAccess"],
   ["--antigravity-model", "antigravityModel"],
   ["--antigravity-shell", "antigravityShell"],
   ["--exclude-path", "excludePaths"],
@@ -322,7 +323,7 @@ function parseArgs(argv, parseOptions = {}) {
       "--claude-launcher",
     ],
     codex: ["--codex-model", "--codex-effort", "--codex-runtime", "--codex-launcher"],
-    cursor: ["--cursor-model", "--cursor-effort", "--cursor-speed"],
+    cursor: ["--cursor-model", "--cursor-effort", "--cursor-speed", "--cursor-file-access"],
     antigravity: ["--antigravity-model", "--antigravity-shell"],
   };
   for (const [reviewer, configurationFlags] of Object.entries(reviewerFlags)) {
@@ -347,6 +348,8 @@ function parseArgs(argv, parseOptions = {}) {
   const antigravity = selected.has("antigravity")
     ? resolveAntigravityOptions({ model: raw.antigravityModel, shell: raw.antigravityShell }, "--antigravity-")
     : null;
+
+  if (cursor && raw.cursorFileAccess != null) cursor.fileAccess = effort("--cursor-file-access", raw.cursorFileAccess, CLAUDE_FILE_ACCESS);
 
   const review = {
     ...(provided.has("--log-to-beads") ? { logToBeads: true } : {}),

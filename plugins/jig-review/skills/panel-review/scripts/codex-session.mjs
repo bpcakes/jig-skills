@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 
-// Starts one Codex CLI review session in the private home the adapter's shim
-// prepared. It runs after the Codex home is known, which under a Jig launcher
-// is only when Jig starts the shim, so the selected home's configuration can be
-// honored while everything it would add besides model settings is excluded.
+// Start a review with the frozen private configuration. A Jig launch names
+// its selected source home here because only Jig knows that account in time.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { installAdapterCancellation, remainingAdapterTime } from "./adapter-runtime.mjs";
 import { isWithin } from "./git-runtime.mjs";
 import { runCommand } from "./review-context.mjs";
+import { pinReviewFile, readPinnedFile } from "./review-input.mjs";
+import toml from "./vendor/smol-toml-1.9.1.cjs";
 import { CHANNEL_PERMISSION } from "./orchestration-channel.mjs";
 import { isMainModule } from "./signal-cancellation.mjs";
 
@@ -18,38 +18,106 @@ const RENDER_TIMEOUT_MS = 60 * 1000;
 const MAX_RENDER_BYTES = 64 * 1024 * 1024;
 const PROJECT_DOC_OVERRIDES = Object.freeze(["-c", "project_doc_max_bytes=0"]);
 const CONFIG_FILE = "config.toml";
+const MAX_CONFIG_BYTES = 4 * 1024 * 1024;
 
-// The selected home's config.toml applies, minus project trust and replacement
-// base instructions. Trust would load the reviewed repository's own
-// .codex/config.toml, which could add servers or redirect the model provider;
-// an instructions file would replace the review instructions. Removing the
-// lines is the only reliable form: a -c override merges into the projects
-// table instead of replacing it. Other additions (MCP servers, hooks, apps,
-// plugins, notify, developer instructions) are switched off on the command line.
-function reviewerConfig(text, { orchestrationChannel = false } = {}) {
-  const kept = [];
-  let inProjects = false, inPermissions = false;
-  for (const line of text.split("\n")) {
-    const header = /^\s*\[\[?\s*([^\]]*?)\s*\]\]?\s*(?:#.*)?\r?$/.exec(line);
-    if (header) {
-      inProjects = /^projects(?:\s*$|\s*\.)/.test(header[1]);
-      inPermissions = orchestrationChannel && /^(?:permissions|sandbox_workspace_write)(?:\s*$|\s*\.)/.test(header[1]);
-    }
-    if (inProjects || inPermissions) continue;
-    if (/^\s*projects\s*[.=]/.test(line)) continue;
-    if (/^\s*(?:model|experimental)_instructions_file\s*=/.test(line)) continue;
-    if (orchestrationChannel && /^\s*(?:permissions|default_permissions|sandbox_mode|sandbox_workspace_write)\s*[.=]/.test(line)) continue;
-    kept.push(line);
+export const MISSING_CREDENTIALS = "the Codex CLI reviewer requires file-based credentials in the selected home";
+const PRIVATE_PROVIDER_KEY = "JIG_REVIEW_CODEX_PROVIDER_KEY";
+
+// Keep transport settings under private names. A configured header might
+// name PATH or a loader variable, neither of which it may set on the child.
+function bindProviderEnvironment(provider, fromCheckout) {
+  const bindings = {};
+  const aliases = new Map();
+  function bind(source, alias) {
+    if (fromCheckout) throw isolationError("A configuration in the reviewed checkout cannot select provider credentials.");
+    if (aliases.has(source)) return aliases.get(source);
+    aliases.set(source, alias);
+    bindings[alias] = source;
+    return alias;
   }
-  return kept.join("\n");
+  if (typeof provider.env_key === "string") provider.env_key = bind(provider.env_key, PRIVATE_PROVIDER_KEY);
+  for (const [header, variable] of Object.entries(provider.env_http_headers ?? {})) {
+    if (typeof variable === "string") {
+      provider.env_http_headers[header] = bind(variable, `JIG_REVIEW_CODEX_PROVIDER_HEADER_KEY_${aliases.size}`);
+    }
+  }
+  return { bindings, changed: aliases.size > 0 };
 }
 
-function prepareHome(sourceHome, privateHome, options) {
-  if (!sourceHome) throw new Error("the shim did not name the selected Codex home.");
+// Older Codex versions can select a default profile in config.toml. Apply
+// that provider selection when present and strip project trust in each layer.
+function privateConfig(text, { orchestrationChannel, bindEnvironment, fromCheckout } = {}) {
+  let config;
+  try { config = toml.parse(text, { integersAsBigInt: true }); }
+  catch { throw isolationError("Invalid TOML in the selected Codex configuration."); }
+  const removed = ["projects", "model_instructions_file", "experimental_instructions_file"];
+  if (orchestrationChannel) removed.push("permissions", "default_permissions", "sandbox_mode", "sandbox_workspace_write");
+  let changed = false;
+  for (const layer of [config, ...Object.values(config.profiles ?? {})]) {
+    for (const key of removed) {
+      if (Object.hasOwn(layer, key)) {
+        delete layer[key];
+        changed = true;
+      }
+    }
+  }
+  const profile = typeof config.profile === "string" ? config.profiles?.[config.profile] : undefined;
+  const providerId = profile?.model_provider ?? config.model_provider;
+  const provider = typeof providerId === "string" && Object.hasOwn(config.model_providers ?? {}, providerId)
+    ? config.model_providers[providerId] : undefined;
+  const transport = bindEnvironment && provider ? bindProviderEnvironment(provider, fromCheckout) : { bindings: {}, changed: false };
+  if (transport.changed) {
+    const policy = config.shell_environment_policy ??= {};
+    for (const layer of [policy, profile?.shell_environment_policy].filter(Boolean)) {
+      layer.exclude = [...new Set([...(layer.exclude ?? policy.exclude ?? []), "JIG_REVIEW_CODEX_PROVIDER_*"])];
+    }
+  }
+  return { text: changed || transport.changed ? toml.stringify(config, { numbersAsFloat: true }) : text, bindings: transport.bindings };
+}
+
+function reviewerConfig(text, options) {
+  return privateConfig(text, options).text;
+}
+
+function prepareHome(sourceHome, privateHome, options = {}) {
   const source = path.join(sourceHome, CONFIG_FILE);
-  if (!existsSync(source)) return false;
-  writeFileSync(path.join(privateHome, CONFIG_FILE), reviewerConfig(readFileSync(source, "utf8"), options), { mode: 0o600 });
-  return true;
+  // Only a home configuration outside the reviewed source may select an
+  // additional inherited credential. Resolve links before granting access.
+  let file;
+  try { file = pinReviewFile(source); }
+  catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw isolationError("Cannot open the selected Codex configuration as a regular file.");
+  }
+  const fromCheckout = options.repositories?.some(root => {
+    const repository = realpathSync(root);
+    return [source, file.path].some(name => isWithin(name, repository));
+  });
+  const bytes = readPinnedFile(file, MAX_CONFIG_BYTES);
+  if (bytes.length > MAX_CONFIG_BYTES) throw isolationError("Codex configuration exceeds 4 MiB.");
+  const config = privateConfig(bytes.toString("utf8"), {
+    ...options, fromCheckout,
+  });
+  writeFileSync(path.join(privateHome, CONFIG_FILE), config.text, { flag: "wx", mode: 0o600 });
+  return config.bindings;
+}
+
+function prepareSessionHome(sourceHome, privateHome, options) {
+  const bindings = prepareHome(sourceHome, privateHome, options);
+  const auth = path.join(sourceHome, "auth.json");
+  const fileLogin = statSync(auth, { throwIfNoEntry: false })?.isFile() === true;
+  if (fileLogin) symlinkSync(auth, path.join(privateHome, "auth.json"));
+  return { bindings, fileLogin };
+}
+
+export function sessionCredentials({ bindings, fileLogin }, environment) {
+  const credentials = Object.fromEntries(Object.entries(bindings).filter(([, source]) => Object.hasOwn(environment, source))
+    .map(([alias, source]) => [alias, environment[source]]));
+  if (!fileLogin && !credentials[PRIVATE_PROVIDER_KEY]) {
+    const message = `the selected Codex home has no auth.json; ${MISSING_CREDENTIALS}`;
+    throw Object.assign(new Error(message), { providerError: message });
+  }
+  return credentials;
 }
 
 function isolationError(message) {
@@ -226,10 +294,22 @@ function execCodex(codexBin, args) {
 }
 
 async function main() {
-  const [codexBin, subcommand, ...rest] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  // The trusted setup subprocess returns variable names only. The supervisor
+  // enforces its deadline and supplies the selected values to the provider.
+  if (argv[0] === "--prepare-home") {
+    const [, sourceHome, privateHome, options] = argv;
+    const session = prepareSessionHome(sourceHome, privateHome, { ...JSON.parse(options), bindEnvironment: true });
+    process.stdout.write(JSON.stringify(session));
+    return;
+  }
+  const sourceHome = argv[0] === "--from-home" ? argv.splice(0, 2)[1] : null;
+  const [codexBin, subcommand, ...rest] = argv;
   if (subcommand !== "exec") throw new Error("codex-session only starts review sessions.");
   const privateHome = process.env.CODEX_HOME;
-  prepareHome(process.env.JIG_REVIEW_SOURCE_HOME, privateHome, { orchestrationChannel: pinnedOverrides(rest).includes(CHANNEL_PERMISSION) });
+  if (sourceHome) sessionCredentials(prepareSessionHome(sourceHome, privateHome, {
+    orchestrationChannel: pinnedOverrides(rest).includes(CHANNEL_PERMISSION),
+  }), {});
   const cancellation = installAdapterCancellation();
   let overrides;
   try {

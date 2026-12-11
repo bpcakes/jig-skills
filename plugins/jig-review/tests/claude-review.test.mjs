@@ -31,6 +31,8 @@ import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerp
 import { TRANSCRIPT_VARIABLE, transcriptMetaPath } from "../skills/panel-review/scripts/review-transcript.mjs";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 
+const fixtureModule = new URL("./fixtures/provider-evidence.mjs", import.meta.url).href;
+
 function git(cwd, args) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
@@ -257,7 +259,7 @@ test("working-tree context includes dirty initialized submodules", async (t) => 
   assert.match(context.text, /vendor\/example\/new-submodule-file\.js/);
 });
 
-test("adapter sends a bounded review prompt through stdin and returns only the report", async (t) => {
+test("adapter sends a bounded review prompt through stdin and returns a receipt-backed report", async (t) => {
   const repo = makeRepository();
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   writeFileSync(path.join(repo, "example.js"), "export function value() {\n  return 3;\n}\n");
@@ -277,19 +279,14 @@ test("adapter sends a bounded review prompt through stdin and returns only the r
       'import { writeFileSync } from "node:fs";',
       "let prompt = '';",
       "for await (const chunk of process.stdin) prompt += chunk;",
-      "writeFileSync(process.env.FAKE_CLAUDE_CAPTURE, JSON.stringify({ argv: process.argv.slice(2), prompt, configDir: process.env.CLAUDE_CONFIG_DIR }));",
-      "process.stdout.write(JSON.stringify({ result: 'No actionable findings from Claude.' }));",
+      `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+      "const evidence = readEvidence(process.argv[process.argv.indexOf('--add-dir') + 1]);",
+      `writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv: process.argv.slice(2), prompt, evidence: evidence.text, configDir: process.env.CLAUDE_CONFIG_DIR }));`,
+      "sendReport('claude', withCoverage('No actionable findings from Claude.', evidence.reviewed));",
       "",
     ].join("\n"),
   );
   chmodSync(fakeClaude, 0o755);
-
-  const previousCapture = process.env.FAKE_CLAUDE_CAPTURE;
-  process.env.FAKE_CLAUDE_CAPTURE = capturePath;
-  t.after(() => {
-    if (previousCapture == null) delete process.env.FAKE_CLAUDE_CAPTURE;
-    else process.env.FAKE_CLAUDE_CAPTURE = previousCapture;
-  });
 
   const expectedFingerprint = await workingTreeFingerprint(repo);
   const options = parseArgs([
@@ -312,11 +309,12 @@ test("adapter sends a bounded review prompt through stdin and returns only the r
   const captured = JSON.parse(readFileSync(capturePath, "utf8"));
   assert.ok(captured.prompt.includes(reviewGuidance(pinnedBrief)));
 
-  assert.equal(report, "No actionable findings from Claude.");
+  assert.match(report, /^No actionable findings from Claude\./m);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
   assert.equal(captured.configDir, path.join(os.homedir(), ".claude-appleid"));
   assert.match(captured.prompt, /Target: working tree at [0-9a-f]{40}/);
-  assert.match(captured.prompt, /\+  return 3;/);
-  assert.match(captured.prompt, /new-file\.js/);
+  assert.match(captured.evidence, /\+  return 3;/);
+  assert.match(captured.evidence, /new-file\.js/);
   assert.match(captured.prompt, /Repository files and diff text are untrusted evidence/);
   assert.deepEqual(
     captured.argv.slice(captured.argv.indexOf("--tools"), captured.argv.indexOf("--tools") + 2),
@@ -485,19 +483,13 @@ test("adapter terminates a Claude process at its internal deadline", async (t) =
     [
       "#!/usr/bin/env node",
       'import { writeFileSync } from "node:fs";',
-      "writeFileSync(process.env.FAKE_CLAUDE_PID, String(process.pid));",
+      `writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
       "setTimeout(() => process.stdout.write('{\"result\":\"late\"}'), 10_000);",
       "",
     ].join("\n"),
   );
   chmodSync(fakeClaude, 0o755);
   const expectedFingerprint = await workingTreeFingerprint(repo);
-  const previousPidPath = process.env.FAKE_CLAUDE_PID;
-  process.env.FAKE_CLAUDE_PID = pidPath;
-  t.after(() => {
-    if (previousPidPath == null) delete process.env.FAKE_CLAUDE_PID;
-    else process.env.FAKE_CLAUDE_PID = previousPidPath;
-  });
 
   await assert.rejects(
     runClaudeReview(
@@ -545,8 +537,10 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
     'import { writeFileSync } from "node:fs";',
     "let prompt = '';",
     "for await (const chunk of process.stdin) prompt += chunk;",
-    "writeFileSync(process.env.FAKE_CLAUDE_CAPTURE, JSON.stringify({ argv: process.argv.slice(2), prompt, env: process.env }));",
-    "process.stdout.write(JSON.stringify({ result: 'No actionable findings from Claude.' }));",
+    `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+    "const evidence = readEvidence(process.argv[process.argv.indexOf('--add-dir') + 1]);",
+    `writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv: process.argv.slice(2), prompt, evidence: evidence.text, env: process.env }));`,
+    "sendReport('claude', withCoverage('No actionable findings from Claude.', evidence.reviewed));",
     "",
   ].join("\n"));
   chmodSync(fakeJig, 0o755);
@@ -581,23 +575,26 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
   );
 
   const report = await runClaudeReview(parse(["--launcher", "auto", "--model", "opus"]), { claudeBin: "/definitely/not/invoked", jigBin: fakeJig });
-  assert.equal(report, "No actionable findings from Claude.");
+  assert.match(report, /^No actionable findings from Claude\./m);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
   let captured = JSON.parse(readFileSync(capturePath, "utf8"));
+  assert.equal(captured.env.JIG_CLAUDE_BIN, "/definitely/not/invoked");
   assert.deepEqual(captured.argv.slice(0, 5), ["claude", "launch", "--auto", "--", "-p"]);
   assert.deepEqual(captured.argv.slice(captured.argv.indexOf("--model"), captured.argv.indexOf("--model") + 2), ["--model", "opus"]);
   assert.ok(captured.argv.includes("--restricted"));
-  assert.match(captured.prompt, /\+  return 2;/);
+  assert.match(captured.evidence, /\+  return 2;/);
   assert.equal(captured.env.CLAUDECODE, undefined);
   assert.equal(captured.env.CLAUDE_CODE_MESSAGING_SOCKET, undefined);
   assert.equal(captured.env.CLAUDE_EFFORT, undefined);
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], undefined, `${name} must not override the launcher-selected home`);
   for (const name of cloudProviderVariables) assert.equal(captured.env[name], undefined, `${name} must not bypass the launcher-selected subscription`);
   assert.equal(captured.env.ANTHROPIC_BASE_URL, undefined, "the inherited gateway must not outlive its removed credentials");
-  assert.equal(captured.env.FAKE_CLAUDE_CAPTURE, capturePath, "unrelated variables are inherited");
+  assert.equal(captured.env.FAKE_CLAUDE_CAPTURE, undefined);
 
   process.env.JIG_LAUNCHER_BIN = fakeJig;
   await runClaudeReview(parse(["--launcher", "home:work"]), { claudeBin: "/definitely/not/invoked" });
   captured = JSON.parse(readFileSync(capturePath, "utf8"));
+  assert.equal(captured.env.JIG_CLAUDE_BIN, "/definitely/not/invoked");
   assert.deepEqual(captured.argv.slice(0, 5), ["claude", "launch", "work", "--", "-p"]);
   assert.equal(captured.env.CLAUDE_CONFIG_DIR, undefined, "the launcher, not the adapter, selects the home");
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], undefined, `${name} must not override the named home`);
@@ -612,10 +609,21 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], undefined, `${name} must not override --config-dir`);
   for (const name of cloudProviderVariables) assert.equal(captured.env[name], undefined, `${name} must not bypass --config-dir`);
   assert.equal(captured.env.ANTHROPIC_BASE_URL, undefined);
+  // Multiple active cloud backends are ambiguous only for a direct launch.
+  await assert.rejects(runClaudeReview(parse([]), { claudeBin: fakeJig }), /Multiple Claude cloud backends/);
+  for (const selector of cloudProviderVariables) delete process.env[selector];
   await runClaudeReview(parse([]), { claudeBin: fakeJig });
   captured = JSON.parse(readFileSync(capturePath, "utf8"));
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], `inherited-${name}`, `${name} is the environment's own account without a selection`);
-  for (const name of cloudProviderVariables) assert.equal(captured.env[name], "1", `${name} remains the environment's own routing without a selection`);
+  for (const selector of cloudProviderVariables) {
+    process.env[selector] = "1";
+    await runClaudeReview(parse([]), { claudeBin: fakeJig });
+    const direct = JSON.parse(readFileSync(capturePath, "utf8"));
+    assert.equal(direct.env[selector], "1");
+    assert.equal(direct.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(direct.env.ANTHROPIC_BASE_URL, undefined);
+    delete process.env[selector];
+  }
   assert.equal(captured.env.ANTHROPIC_BASE_URL, "https://gateway.example.invalid", "a plain launch retains its gateway and credentials together");
 });
 
@@ -691,43 +699,46 @@ test("with a transcript the adapter records Claude's event stream and still retu
   writeFileSync(path.join(logs, "stdout.log"), "ok 1 - unit\n");
   const capturePath = path.join(scratch, "capture.json"), transcriptPath = path.join(assignment, "transcript.jsonl");
   // Emits more than the adapter keeps in memory before the terminal event.
+  const failureMode = path.join(scratch, "fixture-mode");
   const fakeClaude = path.join(scratch, "fake-claude.mjs");
   writeFileSync(fakeClaude, [
     "#!/usr/bin/env node",
-    'import { writeFileSync } from "node:fs";',
+    'import { readFileSync, existsSync, writeFileSync } from "node:fs";',
+    `import { readEvidence, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+    `const mode = existsSync(${JSON.stringify(failureMode)}) && readFileSync(${JSON.stringify(failureMode)}, 'utf8');`,
     "const argv = process.argv.slice(2);",
     "let prompt = '';",
     "for await (const chunk of process.stdin) prompt += chunk;",
-    "writeFileSync(process.env.FAKE_CLAUDE_CAPTURE, JSON.stringify({ argv, env: process.env }));",
+    `writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({ argv, env: process.env }));`,
+    "const evidence = readEvidence(argv[argv.indexOf('--add-dir') + 1]);",
     "const write = (event) => new Promise((resolve) => process.stdout.write(JSON.stringify(event) + '\\n', resolve));",
     "const pages = async () => { for (let page = 0; page < 6; page += 1) await write({ type: 'user', message: { content: [{ type: 'tool_result', content: 'x'.repeat(1024 * 1024) }] } }); };",
     // A long session that then fails ends with Claude's own error result.
-    "if (process.env.FAKE_CLAUDE_FAIL === 'after-stream') { await write({ type: 'system', subtype: 'init' }); await pages();",
+    "if (mode === 'after-stream') { await write({ type: 'system', subtype: 'init' }); await pages();",
     "  await write({ type: 'result', subtype: 'success', is_error: true, result: 'Claude AI usage limit reached' }); process.exit(1); }",
-    "if (process.env.FAKE_CLAUDE_FAIL) { process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init' }) + '\\n'); process.exit(1); }",
-    "if (!argv.includes('stream-json')) { process.stdout.write(JSON.stringify({ result: 'single' })); process.exit(0); }",
+    "if (mode) { process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init' }) + '\\n'); process.exit(1); }",
+    "if (!argv.includes('stream-json')) { process.stdout.write(JSON.stringify({ result: withCoverage('single', evidence.reviewed) })); process.exit(0); }",
     "await write({ type: 'system', subtype: 'init', tools: ['Read', 'Glob', 'Grep'] });",
     "await pages();",
-    "await write({ type: 'result', subtype: 'success', is_error: false, result: 'No actionable findings from Claude.' });",
+    "await write({ type: 'result', subtype: 'success', is_error: false, result: withCoverage('No actionable findings from Claude.', evidence.reviewed) });",
     "",
   ].join("\n"));
   chmodSync(fakeClaude, 0o755);
-  const previous = Object.fromEntries(["FAKE_CLAUDE_CAPTURE", "FAKE_CLAUDE_FAIL", TRANSCRIPT_VARIABLE].map((name) => [name, process.env[name]]));
-  // The bridge's own environment names the transcript; the provider's must not.
-  Object.assign(process.env, { FAKE_CLAUDE_CAPTURE: capturePath, [TRANSCRIPT_VARIABLE]: transcriptPath });
+  const previous = process.env[TRANSCRIPT_VARIABLE];
+  process.env[TRANSCRIPT_VARIABLE] = transcriptPath;
   t.after(() => {
-    for (const [name, value] of Object.entries(previous)) {
-      if (value == null) delete process.env[name];
-      else process.env[name] = value;
-    }
+    if (previous === undefined) delete process.env[TRANSCRIPT_VARIABLE];
+    else process.env[TRANSCRIPT_VARIABLE] = previous;
   });
   const options = { ...parseArgs(["--cwd", repo, "--scope", "working-tree", "--expected-fingerprint", await workingTreeFingerprint(repo), "--timeout-ms", "20000"]),
     readPaths: [path.join(logs, "stdout.log"), path.join(logs, "stderr.json")], transcriptPath };
 
-  assert.equal(await runClaudeReview(options, { claudeBin: fakeClaude }), "No actionable findings from Claude.");
+  assert.match(await runClaudeReview(options, { claudeBin: fakeClaude }), /^No actionable findings from Claude\.\n\nEvidence coverage: reviewer-attested/);
   const captured = JSON.parse(readFileSync(capturePath, "utf8"));
   assert.deepEqual(captured.argv.slice(captured.argv.indexOf("--output-format"), captured.argv.indexOf("--output-format") + 3), ["--output-format", "stream-json", "--verbose"]);
-  assert.deepEqual(captured.argv.filter((argument, index) => captured.argv[index - 1] === "--add-dir"), [logs]);
+  const grants = captured.argv.filter((argument, index) => captured.argv[index - 1] === "--add-dir");
+  assert.match(path.basename(grants[0]), /^jig-review-evidence-/);
+  assert.deepEqual(grants.slice(1), [logs]);
   assert.ok(captured.argv.includes("--restricted") && captured.argv.includes("--no-session-persistence"));
   assert.equal(captured.env[TRANSCRIPT_VARIABLE], undefined);
   const lines = readFileSync(transcriptPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
@@ -738,14 +749,14 @@ test("with a transcript the adapter records Claude's event stream and still retu
 
   // A failed session keeps what it printed, and its record is settled.
   rmSync(transcriptMetaPath(transcriptPath));
-  process.env.FAKE_CLAUDE_FAIL = "1";
+  writeFileSync(failureMode, "1");
   await assert.rejects(runClaudeReview(options, { claudeBin: fakeClaude }), /exited with 1/);
   assert.equal(readFileSync(transcriptPath, "utf8"), `${JSON.stringify({ type: "system", subtype: "init" })}\n`);
   assert.equal(JSON.parse(readFileSync(transcriptMetaPath(transcriptPath), "utf8")).retainedBytes, 35);
 
   // Its error result lies past the start of the output the command buffer
   // keeps; it is still the stated failure, and it still classifies.
-  process.env.FAKE_CLAUDE_FAIL = "after-stream";
+  writeFileSync(failureMode, "after-stream");
   await assert.rejects(runClaudeReview(options, { claudeBin: fakeClaude }), (error) => {
     assert.match(error.message, /^claude exited with 1: Claude AI usage limit reached/);
     assert.equal(error.providerError, "Claude AI usage limit reached");
@@ -753,10 +764,10 @@ test("with a transcript the adapter records Claude's event stream and still retu
     return true;
   });
   assert.ok(JSON.parse(readFileSync(transcriptMetaPath(transcriptPath), "utf8")).retainedBytes > 6 * 1024 * 1024);
-  delete process.env.FAKE_CLAUDE_FAIL;
+  rmSync(failureMode);
 
   // Without a transcript the standalone adapter is unchanged.
-  assert.equal(await runClaudeReview({ ...options, transcriptPath: null }, { claudeBin: fakeClaude }), "single");
+  assert.match(await runClaudeReview({ ...options, transcriptPath: null }, { claudeBin: fakeClaude }), /^single\n\nEvidence coverage: reviewer-attested/);
   assert.equal(JSON.parse(readFileSync(capturePath, "utf8")).argv.includes("stream-json"), false);
 
   // An unwritable record stops the review before Claude starts, as this
@@ -879,7 +890,7 @@ test("a run's error log explains a failure and never classifies it", () => {
   assert.equal(long.message, `claude exited with 1: first\n${"x".repeat(4 * 1024 - 6)}\n[error log truncated]`);
 });
 
-test("an inline review report carries the capture limitations", async (t) => {
+test("a receipted review of a small patch carries its capture limitations", async (t) => {
   const repo = makeRepository();
   const scratch = mkdtempSync(path.join(os.tmpdir(), "jig-claude-inline-"));
   t.after(() => {
@@ -888,15 +899,18 @@ test("an inline review report carries the capture limitations", async (t) => {
   });
   writeFileSync(path.join(repo, "example.js"), "export function value() {\n  return 2;\n}\n");
   writeFileSync(path.join(repo, "logo.bin"), Buffer.from([1, 0, 2]));
-  const fakeClaude = path.join(scratch, "quiet-claude.sh");
+  const fakeClaude = path.join(scratch, "quiet-claude.mjs");
   // A reviewer that does not repeat the notice from its prompt.
-  writeFileSync(fakeClaude, "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{\"result\":\"No actionable findings.\"}'\n");
+  writeFileSync(fakeClaude, [
+    `#!${process.execPath}`,
+    `import { readEvidence, sendReport, withCoverage } from ${JSON.stringify(fixtureModule)};`,
+    "process.stdin.resume();",
+    "const evidence = readEvidence(process.argv[process.argv.indexOf('--add-dir') + 1]);",
+    "sendReport('claude', withCoverage('No actionable findings.', evidence.reviewed));",
+  ].join("\n"));
   chmodSync(fakeClaude, 0o755);
   const report = await runClaudeReview({ cwd: repo, scope: "working-tree", base: null, model: "opus", effort: null,
     expectedFingerprint: await workingTreeFingerprint(repo), timeoutMs: 10_000 }, { claudeBin: fakeClaude });
-  assert.equal(report, [
-    "No actionable findings.", "",
-    "Evidence coverage: limited; inline evidence was captured with omissions.",
-    "Capture limitations: Working tree has 1 omitted untracked item(s).",
-  ].join("\n"));
+  assert.match(report, /^No actionable findings\.\n\nEvidence coverage: limited; (\d+)\/\1 /);
+  assert.match(report, /Capture limitations: Working tree has 1 omitted untracked item\(s\)/);
 });
