@@ -5,6 +5,7 @@
 // here once, rather than re-derived from prose on every run.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { decodeSingleLinePath } from "./git-runtime.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { readOptionValue } from "./review-options.mjs";
 import { captureFingerprint, runGit } from "./scope-fingerprint.mjs";
@@ -60,7 +61,7 @@ async function resolveReviewScope(options) {
   options = validate({ scope: null, base: null, includeWorkingTree: false, excludePaths: [], ...options });
   const deadlineAt = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const git = (cwd, args) => runGit(cwd, args, deadlineAt, options.signal ?? null);
-  const repoRoot = (await git(options.cwd, ["rev-parse", "--show-toplevel"])).toString("utf8").trim();
+  const repoRoot = decodeSingleLinePath(await git(options.cwd, ["rev-parse", "--show-toplevel"]));
 
   // The commit a ref names, or null when Git found none, which `rev-parse
   // --verify --quiet` reports as status 1. For a ref this helper chose, any
