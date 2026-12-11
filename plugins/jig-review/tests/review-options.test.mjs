@@ -363,3 +363,9 @@ test("an omitted host inside a Claude Code session earns a note beside the uncha
   assert.equal(hostNote(["--host", "claude"], { CLAUDECODE: "1" }), null);
   assert.equal(hostNote([], {}), null);
 });
+
+test("blank Claude namespaced options and invalid multi-field ordering preserve diagnostics", () => {
+  assert.throws(() => parseArgs(["--claude-effort", " "]), /--claude-effort must not be blank\./);
+  assert.throws(() => parseArgs(["--claude-file-access", " "]), /--claude-file-access must not be blank\./);
+  assert.throws(() => parseArgs(["--claude-model", " ", "--claude-config-dir", "relative"]), /--claude-model must not be blank\./);
+});

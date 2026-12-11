@@ -8,8 +8,8 @@ import { isWithin } from "./git-runtime.mjs";
 import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { isExcludedPath, normalizeExcludePaths } from "./review-exclusions.mjs";
+import { REVIEWER_LABELS as REVIEWER_NAMES } from "./review-options.mjs";
 
-const REVIEWER_NAMES = ["Claude", "Codex", "Cursor", "Antigravity"];
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const text = value => typeof value === "string" && value.trim().length > 0;
 const hex = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
