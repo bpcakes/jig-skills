@@ -12,11 +12,11 @@ import {
   realpathSync,
 } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   gitText as runGitText,
   inspectScope,
   parseGitlinks,
+  parseScopedArgs,
   registeredSubmodulePaths as readRegisteredSubmodulePaths,
   remainingTimeout,
   runGitCommand,
@@ -26,9 +26,8 @@ import {
 import {
   exclusionsForSubtree,
   gitPathspec,
-  normalizeExcludePaths,
 } from "./review-exclusions.mjs";
-import { installSignalCancellation } from "./signal-cancellation.mjs";
+import { runCliMain } from "./signal-cancellation.mjs";
 
 const DEFAULT_FINGERPRINT_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -42,60 +41,11 @@ const PATH_INVENTORY_LIMITS = Object.freeze({
 });
 
 function parseArgs(argv) {
-  const options = {
-    cwd: process.cwd(),
-    scope: null,
-    base: null,
-    includeWorkingTree: false,
+  return parseScopedArgs(argv, {
     timeoutMs: DEFAULT_FINGERPRINT_TIMEOUT_MS,
-    excludePaths: [],
-  };
-  const seen = new Set();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (!["--cwd", "--scope", "--base", "--include-working-tree", "--timeout-ms", "--exclude-path"].includes(argument)) {
-      throw new Error(`Unsupported argument: ${argument}`);
-    }
-    if (seen.has(argument) && argument !== "--exclude-path") {
-      throw new Error(`Duplicate argument: ${argument}`);
-    }
-    seen.add(argument);
-    if (argument === "--include-working-tree") {
-      options.includeWorkingTree = true;
-      continue;
-    }
-    const value = argv[index + 1];
-    if (!value) throw new Error(`Missing value for ${argument}`);
-    if (argument === "--exclude-path") {
-      options.excludePaths.push(value);
-    } else if (argument === "--timeout-ms") {
-      options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) {
-        throw new Error("--timeout-ms must be a positive integer.");
-      }
-    } else {
-      options[argument.slice(2)] = value;
-    }
-    index += 1;
-  }
-
-  if (!options.scope) throw new Error("Missing required --scope.");
-  if (!["working-tree", "branch"].includes(options.scope)) {
-    throw new Error("--scope must be working-tree or branch.");
-  }
-  if (options.scope === "branch" && !options.base) {
-    throw new Error("Branch scope requires --base.");
-  }
-  if (options.scope === "working-tree" && options.base) {
-    throw new Error("Working-tree scope does not accept --base.");
-  }
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
-  options.excludePaths = normalizeExcludePaths(options.excludePaths);
-
-  return options;
+    requireFingerprint: false,
+    allowTaskBrief: false,
+  });
 }
 
 const assertWithinDeadline = (deadlineAt) => remainingTimeout(deadlineAt, Infinity, "fingerprint capture exceeded its deadline");
@@ -911,35 +861,11 @@ async function captureFingerprint(options) {
   };
 }
 
-async function main() {
-  const cancellation = installSignalCancellation({ subject: "fingerprint capture" });
-  try {
-    const result = await captureFingerprint({
-      ...parseArgs(process.argv.slice(2)),
-      signal: cancellation.signal,
-    });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } catch (error) {
-    if (cancellation.parentSignal && !error.parentSignal) error.parentSignal = cancellation.parentSignal;
-    throw error;
-  } finally {
-    cancellation.dispose();
-  }
-}
-
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
-  main().catch((error) => {
-    if (error.parentSignal) {
-      process.kill(process.pid, error.parentSignal);
-      return;
-    }
-    process.stderr.write(`scope-fingerprint: ${error.message}\n`);
-    process.exitCode = error.timedOut ? 124 : 1;
-  });
-}
+runCliMain(import.meta.url, {
+  subject: "fingerprint capture",
+  formatError: (error) => `scope-fingerprint: ${error.message}`,
+  run: async (signal) => JSON.stringify(await captureFingerprint({ ...parseArgs(process.argv.slice(2)), signal }), null, 2),
+});
 
 export {
   captureFingerprint,

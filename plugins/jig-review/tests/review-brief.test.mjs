@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -26,6 +27,11 @@ test('native and external reviewers receive exactly the same pinned task context
   assert.throws(() => readBrief(file, pinned.hash), /TASK_BRIEF_CHANGED/);
   writeFileSync(file, JSON.stringify({ ...brief, requirements: [...brief.requirements, ...brief.requirements] }));
   assert.throws(() => readBrief(file), /Invalid task brief/);
+  writeFileSync(file, 'x'.repeat(64 * 1024 + 1));
+  assert.throws(() => readBrief(file), /exceeds 64 KiB/);
+  const fifo = path.join(dir, 'brief.fifo');
+  execFileSync('mkfifo', [fifo]);
+  assert.throws(() => readBrief(fifo), /regular file/);
 });
 
 test('Beads flag is opt-in, duplicate-safe, and cannot be silently lost by the controller', () => {

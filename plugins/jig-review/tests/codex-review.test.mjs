@@ -1,7 +1,7 @@
 import { readBrief, reviewGuidance } from "../skills/panel-review/scripts/review-brief.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -265,6 +265,12 @@ test("the final message file is the report", (t) => {
   assert.throws(() => parseCodexResult(file), /no review output/);
   writeFileSync(file, "\nFindings\n");
   assert.equal(parseCodexResult(file), "Findings");
+  const link = path.join(directory, "link.txt");
+  symlinkSync(file, link);
+  assert.throws(() => parseCodexResult(link), /regular file/);
+  const fifo = path.join(directory, "pipe.txt");
+  execFileSync("mkfifo", [fifo]);
+  assert.throws(() => parseCodexResult(fifo), /regular file/);
 });
 
 test("the adapter runs Codex directly with a scrubbed environment and shell-oriented instructions", async (t) => {

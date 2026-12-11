@@ -1,18 +1,12 @@
 #!/usr/bin/env node
 
-import { readBrief } from "./review-brief.mjs";
-
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
-import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { isWithin, tailBuffer } from "./git-runtime.mjs";
+import { channelEnvironment } from "./orchestration-channel.mjs";
 import { CLAUDE_CREDENTIAL_VARIABLES as CREDENTIAL_VARIABLES, childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
-import { channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { resolveClaudeOptions } from "./review-options.mjs";
-import { openTranscript } from "./review-transcript.mjs";
 
 import {
   buildReviewPrompt,
@@ -21,112 +15,27 @@ import {
   runCommand,
 } from "./review-context.mjs";
 import {
-  assertSupportedAdapterPlatform,
-  assertScopeMatchesFingerprint,
-  installAdapterCancellation,
-  providerTimeout,
-  verifyScopeFingerprint,
+  parseScopedArgs,
+  runAdapterCli,
+  runAdapterSession,
 } from "./adapter-runtime.mjs";
 
-const DEFAULT_TIMEOUT_MS = 28 * 60 * 1000;
 const MAX_CLAUDE_OUTPUT_BYTES = 4 * 1024 * 1024;
 // A run's error log may hold stack traces; the failure message keeps its start.
 const MAX_ERROR_LOG_CHARACTERS = 4 * 1024;
-// Environment credentials Claude Code prefers over a config directory's stored
-// login. When a home is selected explicitly, by launcher or --config-dir, they
-// would authenticate and charge a different account, so they are removed.
 
 function parseArgs(argv) {
-  const options = {
-    cwd: process.cwd(),
-    scope: null,
-    base: null,
-    includeWorkingTree: false,
-    model: "opus",
-    effort: null,
-    fileAccess: "restricted",
-    configDir: null,
-    launcher: "none",
-    expectedFingerprint: null,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
-    excludePaths: [],
-  };
-  const supported = new Set([
-    "--cwd",
-    "--scope",
-    "--base",
-    "--include-working-tree",
-    "--model",
-    "--effort",
-    "--file-access",
-    "--config-dir",
-    "--launcher",
-    "--task-brief",
-    "--task-brief-hash",
-    "--expected-fingerprint",
-    "--timeout-ms",
-    "--exclude-path",
-  ]);
-  const seen = new Set();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (!supported.has(argument)) throw new Error(`Unsupported argument: ${argument}`);
-    if (seen.has(argument) && argument !== "--exclude-path") {
-      throw new Error(`Duplicate argument: ${argument}`);
-    }
-    seen.add(argument);
-    if (argument === "--include-working-tree") {
-      options.includeWorkingTree = true;
-      continue;
-    }
-    const value = argv[index + 1];
-    if (value == null || value === "") throw new Error(`Missing value for ${argument}`);
-    index += 1;
-    if (argument === "--task-brief") {
-      options.taskBrief = value;
-    } else if (argument === "--task-brief-hash") {
-      options.taskBriefHash = value;
-    } else if (argument === "--exclude-path") {
-      options.excludePaths.push(value);
-    } else if (argument === "--timeout-ms") {
-      options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) {
-        throw new Error("--timeout-ms must be a positive integer.");
-      }
-    } else if (argument === "--expected-fingerprint") {
-      options.expectedFingerprint = value;
-    } else if (argument === "--file-access") {
-      options.fileAccess = value;
-    } else if (argument === "--config-dir") {
-      options.configDir = value;
-    } else {
-      options[argument.slice(2)] = value;
-    }
-  }
-
-  if (!options.scope) throw new Error("Missing required --scope.");
-  if (!new Set(["working-tree", "branch"]).has(options.scope)) {
-    throw new Error("--scope must be working-tree or branch.");
-  }
-  if (options.scope === "branch" && !options.base) {
-    throw new Error("Branch scope requires --base.");
-  }
-  if (options.scope === "working-tree" && options.base) {
-    throw new Error("Working-tree scope does not accept --base.");
-  }
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
-  if (!options.expectedFingerprint) {
-    throw new Error("Missing required --expected-fingerprint.");
-  }
-  if (!/^[0-9a-f]{64}$/i.test(options.expectedFingerprint)) {
-    throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
-  }
-  options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
-  options.excludePaths = normalizeExcludePaths(options.excludePaths);
-  return { ...options, ...resolveClaudeOptions(options, "--") };
+  return parseScopedArgs(argv, {
+    defaults: { model: "opus", effort: null, fileAccess: "restricted", configDir: null, launcher: "none" },
+    extraFlags: {
+      "--model": "model",
+      "--effort": "effort",
+      "--file-access": "fileAccess",
+      "--config-dir": "configDir",
+      "--launcher": "launcher",
+    },
+    finalize: (options) => ({ ...options, ...resolveClaudeOptions(options, "--") }),
+  });
 }
 
 // The directories that hold the files an assignment grants beyond the
@@ -277,113 +186,55 @@ function claudeFailure(error, { stdout = error.stdout, stream = false } = {}) {
 }
 
 async function runClaudeReview(options, dependencies = {}) {
-  assertSupportedAdapterPlatform();
-  if (!options.expectedFingerprint) {
-    throw new Error("Claude review requires an expected scope fingerprint.");
-  }
-  options = {
-    ...options,
-    expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    ...resolveClaudeOptions(options, "--", { allowEmptyEffort: true }),
-  };
-  if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
-  const deadlineAt = Date.now() + options.timeoutMs;
-  const signal = dependencies.signal ?? null;
-  const initialFingerprint = await verifyScopeFingerprint(
+  return runAdapterSession({
+    label: "Claude",
     options,
-    options.expectedFingerprint,
-    deadlineAt,
-    signal,
-  );
-  const scope = await resolveScope(options, { deadlineAt, signal });
-  assertScopeMatchesFingerprint(scope, initialFingerprint);
-  options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-  const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
-  let transcript = null;
-  try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
-    if (dependencies.parseReport) requireCompleteCapture(context);
-    const prompt = buildReviewPrompt(scope, context, { taskBrief, orchestrationChannel: options.orchestrationChannel,
-      orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
-    transcript = openTranscript(options.transcriptPath, { provider: "claude", kind: "event-stream" });
-    const stream = Boolean(transcript);
-    // The stream repeats every file the reviewer reads, so only its tail, which
-    // holds the terminal result event, is kept in memory.
-    let tail = Buffer.alloc(0);
-    const claudeBin = dependencies.claudeBin ?? process.env.JIG_CLAUDE_BIN ?? "claude";
-    const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
-    const launch = resolveProviderLaunch({
-      provider: "claude",
-      launcher: options.launcher,
-      executable: claudeBin,
-      args: buildClaudeArgs(options, context.evidence ? evidence.directory : null,
-        { readDirectories: grantedReadDirectories(options.readPaths, scope.repoRoot), stream }),
-      inherited: process.env,
-      jigBin: dependencies.jigBin ?? null,
-    });
-    const result = await runCommand(launch.command, launch.args, {
-      cwd: scope.repoRoot,
-      input: prompt,
-      providerExecution: true,
-      timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
-      maxBuffer: MAX_CLAUDE_OUTPUT_BYTES,
-      ...(stream ? {
-        overflow: "truncate",
-        onStdout: (chunk) => {
-          transcript.write(chunk);
-          tail = tailBuffer(tail, chunk, MAX_CLAUDE_OUTPUT_BYTES);
-        },
-      } : {}),
-      signal,
-      env: gitEnvironment(childEnvironment(process.env, {
-        ...channelEnvironment(options.orchestrationChannel),
-        ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
-        ...(options.configDir == null ? {} : { CLAUDE_CONFIG_DIR: options.configDir }),
-      }, "claude", options)),
-    }).catch((error) => { throw claudeFailure(error, stream ? { stdout: tail, stream } : {}); });
-    await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    const report = parseClaudeResult(stream ? tail : result.stdout, { stream });
-    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
-  } finally {
-    transcript?.close();
-    evidence.cleanup();
-  }
-}
-
-async function main() {
-  sweepStaleEvidence();
-  const cancellation = installAdapterCancellation();
-  try {
-    const report = await runClaudeReview(
-      parseArgs(process.argv.slice(2)),
-      { signal: cancellation.signal },
-    );
-    process.stdout.write(`${report}\n`);
-  } catch (error) {
-    if (cancellation.parentSignal && !error.parentSignal) {
-      error.parentSignal = cancellation.parentSignal;
-    }
-    throw error;
-  } finally {
-    cancellation.dispose();
-  }
-}
-
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
-  main().catch((error) => {
-    if (error.parentSignal) {
-      process.kill(process.pid, error.parentSignal);
-      return;
-    }
-    const prefix = error.timedOut ? "claude-review timed out" : "claude-review failed";
-    process.stderr.write(`${prefix}: ${error.message}\n`);
-    process.exitCode = error.timedOut ? 124 : 1;
+    dependencies,
+    normalizeOptions: (raw) => resolveClaudeOptions(raw, "--", { allowEmptyEffort: true }),
+    orchestration: true,
+    execute: async ({ options: opts, scope, evidence, context, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
+      const prompt = buildPrompt();
+      const transcript = startTranscript("claude", "event-stream");
+      const stream = Boolean(transcript);
+      // The stream repeats every file the reviewer reads, so only its tail, which
+      // holds the terminal result event, is kept in memory.
+      let tail = Buffer.alloc(0);
+      const claudeBin = dependencies.claudeBin ?? process.env.JIG_CLAUDE_BIN ?? "claude";
+      const launch = resolveProviderLaunch({
+        provider: "claude",
+        launcher: opts.launcher,
+        executable: claudeBin,
+        args: buildClaudeArgs(opts, context.evidence ? evidence.directory : null,
+          { readDirectories: grantedReadDirectories(opts.readPaths, scope.repoRoot), stream }),
+        inherited: process.env,
+        jigBin: dependencies.jigBin ?? null,
+      });
+      const result = await runCommand(launch.command, launch.args, {
+        cwd: scope.repoRoot,
+        input: prompt,
+        providerExecution: true,
+        timeoutMs: allocateProviderTimeout(),
+        maxBuffer: MAX_CLAUDE_OUTPUT_BYTES,
+        ...(stream ? {
+          overflow: "truncate",
+          onStdout: (chunk) => {
+            transcript.write(chunk);
+            tail = tailBuffer(tail, chunk, MAX_CLAUDE_OUTPUT_BYTES);
+          },
+        } : {}),
+        signal,
+        env: gitEnvironment(childEnvironment(process.env, {
+          ...channelEnvironment(opts.orchestrationChannel),
+          ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
+          ...(opts.configDir == null ? {} : { CLAUDE_CONFIG_DIR: opts.configDir }),
+        }, "claude", opts)),
+      }).catch((error) => { throw claudeFailure(error, stream ? { stdout: tail, stream } : {}); });
+      return () => parseClaudeResult(stream ? tail : result.stdout, { stream });
+    },
   });
 }
+
+runAdapterCli(import.meta.url, "claude-review", parseArgs, runClaudeReview);
 
 export {
   CREDENTIAL_VARIABLES,

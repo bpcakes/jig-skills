@@ -4,7 +4,7 @@ import path from "node:path";
 import { localGitEnvironment } from "./git-environment.mjs";
 import { enforcedGit, gitStdio } from "./git-lease.mjs";
 import { decodeFilterNames, filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
-import { resolveReviewExclusions } from "./review-exclusions.mjs";
+import { normalizeExcludePaths, resolveReviewExclusions } from "./review-exclusions.mjs";
 
 // Linux guarantees /proc/self/fd entries can preserve raw path bytes across
 // spawn. Other platforms degrade non-UTF-8 submodule coverage instead of
@@ -123,7 +123,7 @@ function runCommand(command, args, options = {}) {
     const finish = (error = null) => {
       if (settled) return;
       settled = true;
-      if (error && child) signalProcessTree(child, "SIGKILL");
+      if (child) signalProcessTree(child, "SIGKILL");
       cleanup();
       if (error) {
         if (error !== options.signal?.reason) {
@@ -267,7 +267,7 @@ async function runGitCommand(cwd, args, options = {}) {
   const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const settings = {
     cwd,
-    env: localGitEnvironment(),
+    env: options.env ? { ...localGitEnvironment(), ...options.env } : localGitEnvironment(),
     inheritGitLease: true,
     maxBuffer,
     overflow: options.overflow ?? "error",
@@ -505,13 +505,105 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
   };
 }
 
+const DEFAULT_ADAPTER_TIMEOUT_MS = 28 * 60 * 1000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function normalizeTimeoutMs(value, defaultValue = DEFAULT_ADAPTER_TIMEOUT_MS) {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`--timeout-ms must be a positive integer of at most ${MAX_TIMEOUT_MS}.`);
+  }
+  return value;
+}
+
+function normalizeExpectedFingerprint(value, missingMessage = "Missing required --expected-fingerprint.") {
+  if (!value) throw new Error(missingMessage);
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value)) {
+    throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
+  }
+  return value.toLowerCase();
+}
+
+function parseScopedArgs(argv, {
+  defaults = {},
+  extraFlags = {},
+  timeoutMs = DEFAULT_ADAPTER_TIMEOUT_MS,
+  requireFingerprint = true,
+  allowTaskBrief = true,
+  finalize = (options) => options,
+} = {}) {
+  const options = {
+    cwd: process.cwd(),
+    scope: null,
+    base: null,
+    includeWorkingTree: false,
+    ...defaults,
+    ...(requireFingerprint ? { expectedFingerprint: null } : {}),
+    timeoutMs,
+    excludePaths: [],
+  };
+  const valueFlags = new Map([
+    ["--cwd", "cwd"],
+    ["--scope", "scope"],
+    ["--base", "base"],
+    ["--timeout-ms", "timeoutMs"],
+    ["--exclude-path", "excludePaths"],
+    ...(allowTaskBrief ? [["--task-brief", "taskBrief"], ["--task-brief-hash", "taskBriefHash"]] : []),
+    ...(requireFingerprint ? [["--expected-fingerprint", "expectedFingerprint"]] : []),
+    ...Object.entries(extraFlags),
+  ]);
+  const seen = new Set();
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument !== "--include-working-tree" && !valueFlags.has(argument)) {
+      throw new Error(`Unsupported argument: ${argument}`);
+    }
+    if (seen.has(argument) && argument !== "--exclude-path") {
+      throw new Error(`Duplicate argument: ${argument}`);
+    }
+    seen.add(argument);
+    if (argument === "--include-working-tree") {
+      options.includeWorkingTree = true;
+      continue;
+    }
+    const value = argv[index + 1];
+    if (value == null || value === "") throw new Error(`Missing value for ${argument}`);
+    index += 1;
+    if (argument === "--exclude-path") options.excludePaths.push(value);
+    else if (argument === "--timeout-ms") {
+      options.timeoutMs = normalizeTimeoutMs(Number(value));
+    } else {
+      options[valueFlags.get(argument)] = value;
+    }
+  }
+
+  if (!options.scope) throw new Error("Missing required --scope.");
+  if (!["working-tree", "branch"].includes(options.scope)) {
+    throw new Error("--scope must be working-tree or branch.");
+  }
+  if (options.scope === "branch" && !options.base) throw new Error("Branch scope requires --base.");
+  if (options.scope === "working-tree" && options.base) throw new Error("Working-tree scope does not accept --base.");
+  if (options.includeWorkingTree && options.scope !== "branch") {
+    throw new Error("--include-working-tree requires branch scope.");
+  }
+  if (requireFingerprint) {
+    options.expectedFingerprint = normalizeExpectedFingerprint(options.expectedFingerprint);
+  }
+  options.excludePaths = normalizeExcludePaths(options.excludePaths);
+  return finalize(options);
+}
+
 export {
   MAX_METADATA_BYTES,
   decodeSingleLinePath,
   gitText,
   inspectScope,
   isWithin,
+  normalizeExpectedFingerprint,
+  normalizeTimeoutMs,
   parseGitlinks,
+  parseScopedArgs,
   registeredSubmodulePaths,
   remainingTimeout,
   runCommand,

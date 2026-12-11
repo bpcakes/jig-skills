@@ -1,18 +1,13 @@
 #!/usr/bin/env node
 
-import { readBrief } from "./review-brief.mjs";
-
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidence } from "./review-evidence.mjs";
-import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
 import { resolveCodexCliOptions } from "./review-options.mjs";
-import { CHANNEL_SETTINGS, channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
-import { openTranscript } from "./review-transcript.mjs";
+import { CHANNEL_SETTINGS, channelEnvironment } from "./orchestration-channel.mjs";
 import {
   MISSING_CREDENTIALS,
   sessionCredentials,
@@ -24,22 +19,14 @@ import {
   renderPrompt,
 } from "./codex-session.mjs";
 
+import { runCommand } from "./review-context.mjs";
 import {
-  buildReviewPrompt,
-  collectReviewContext,
-  resolveScope,
-  runCommand,
-} from "./review-context.mjs";
-import {
-  assertSupportedAdapterPlatform,
-  assertScopeMatchesFingerprint,
-  installAdapterCancellation,
-  providerTimeout,
+  parseScopedArgs,
   remainingAdapterTime,
-  verifyScopeFingerprint,
+  runAdapterCli,
+  runAdapterSession,
 } from "./adapter-runtime.mjs";
 
-const DEFAULT_TIMEOUT_MS = 28 * 60 * 1000;
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const LAST_MESSAGE_FILE = "codex-last-message.txt";
 // Environment credentials that Codex would use instead of the selected home's,
@@ -173,88 +160,11 @@ function classifyFailure(error, transcript, started = null) {
 }
 
 function parseArgs(argv) {
-  const options = {
-    cwd: process.cwd(),
-    scope: null,
-    base: null,
-    includeWorkingTree: false,
-    model: null,
-    effort: null,
-    launcher: "none",
-    expectedFingerprint: null,
-    timeoutMs: DEFAULT_TIMEOUT_MS,
-    excludePaths: [],
-  };
-  const supported = new Set([
-    "--cwd",
-    "--scope",
-    "--base",
-    "--include-working-tree",
-    "--model",
-    "--effort",
-    "--launcher",
-    "--task-brief",
-    "--task-brief-hash",
-    "--expected-fingerprint",
-    "--timeout-ms",
-    "--exclude-path",
-  ]);
-  const seen = new Set();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (!supported.has(argument)) throw new Error(`Unsupported argument: ${argument}`);
-    if (seen.has(argument) && argument !== "--exclude-path") {
-      throw new Error(`Duplicate argument: ${argument}`);
-    }
-    seen.add(argument);
-    if (argument === "--include-working-tree") {
-      options.includeWorkingTree = true;
-      continue;
-    }
-    const value = argv[index + 1];
-    if (value == null || value === "") throw new Error(`Missing value for ${argument}`);
-    index += 1;
-    if (argument === "--task-brief") {
-      options.taskBrief = value;
-    } else if (argument === "--task-brief-hash") {
-      options.taskBriefHash = value;
-    } else if (argument === "--exclude-path") {
-      options.excludePaths.push(value);
-    } else if (argument === "--timeout-ms") {
-      options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) {
-        throw new Error("--timeout-ms must be a positive integer.");
-      }
-    } else if (argument === "--expected-fingerprint") {
-      options.expectedFingerprint = value;
-    } else {
-      options[argument.slice(2)] = value;
-    }
-  }
-
-  if (!options.scope) throw new Error("Missing required --scope.");
-  if (!new Set(["working-tree", "branch"]).has(options.scope)) {
-    throw new Error("--scope must be working-tree or branch.");
-  }
-  if (options.scope === "branch" && !options.base) {
-    throw new Error("Branch scope requires --base.");
-  }
-  if (options.scope === "working-tree" && options.base) {
-    throw new Error("Working-tree scope does not accept --base.");
-  }
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
-  if (!options.expectedFingerprint) {
-    throw new Error("Missing required --expected-fingerprint.");
-  }
-  if (!/^[0-9a-f]{64}$/i.test(options.expectedFingerprint)) {
-    throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
-  }
-  options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
-  options.excludePaths = normalizeExcludePaths(options.excludePaths);
-  return { ...options, ...resolveCodexCliOptions(options) };
+  return parseScopedArgs(argv, {
+    defaults: { model: null, effort: null, launcher: "none" },
+    extraFlags: { "--model": "model", "--effort": "effort", "--launcher": "launcher" },
+    finalize: (options) => ({ ...options, ...resolveCodexCliOptions(options) }),
+  });
 }
 
 // A read-only, ephemeral Codex session that uses the selected home's model
@@ -287,10 +197,38 @@ function buildCodexArgs(options, scope, lastMessagePath) {
 }
 
 function parseCodexResult(lastMessagePath) {
-  if (!existsSync(lastMessagePath)) throw new Error("Codex did not write a final message.");
-  const report = readFileSync(lastMessagePath, "utf8").trim();
-  if (!report) throw new Error("Codex returned no review output.");
-  return report;
+  let fd;
+  try {
+    fd = openSync(lastMessagePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (error.code === "ENOENT") throw new Error("Codex did not write a final message.");
+    if (error.code === "ELOOP" || error.code === "EMLINK") throw new Error("Codex final message must be a regular file.");
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Codex final message must be a regular file.");
+    if (stat.size > MAX_CODEX_OUTPUT_BYTES) {
+      throw new Error(`Codex final message exceeded ${MAX_CODEX_OUTPUT_BYTES} bytes.`);
+    }
+    const chunks = [];
+    let total = 0;
+    const chunk = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const count = readSync(fd, chunk, 0, Math.min(chunk.length, MAX_CODEX_OUTPUT_BYTES + 1 - total), null);
+      if (!count) break;
+      total += count;
+      if (total > MAX_CODEX_OUTPUT_BYTES) {
+        throw new Error(`Codex final message exceeded ${MAX_CODEX_OUTPUT_BYTES} bytes.`);
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
+    }
+    const report = Buffer.concat(chunks, total).toString("utf8").trim();
+    if (!report) throw new Error("Codex returned no review output.");
+    return report;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 async function prepareLaunch(options, scope, directory, dependencies, deadlineAt, signal) {
@@ -320,111 +258,56 @@ async function prepareLaunch(options, scope, directory, dependencies, deadlineAt
 }
 
 async function runCodexReview(options, dependencies = {}) {
-  assertSupportedAdapterPlatform();
-  if (!options.expectedFingerprint) {
-    throw new Error("Codex review requires an expected scope fingerprint.");
-  }
-  options = {
-    ...options,
-    expectedFingerprint: options.expectedFingerprint.toLowerCase(),
-    ...resolveCodexCliOptions(options),
-  };
-  if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) throw new Error("--task-brief and --task-brief-hash must be supplied together.");
-  const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
-  const deadlineAt = Date.now() + options.timeoutMs;
-  const signal = dependencies.signal ?? null;
-  const initialFingerprint = await verifyScopeFingerprint(
+  return runAdapterSession({
+    label: "Codex",
     options,
-    options.expectedFingerprint,
-    deadlineAt,
-    signal,
-  );
-  const scope = await resolveScope(options, { deadlineAt, signal });
-  assertScopeMatchesFingerprint(scope, initialFingerprint);
-  options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-  const evidence = new ReviewEvidence({ deadlineAt, signal, requireReceipts: true });
-  let record = null;
-  try {
-    const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, fingerprint: initialFingerprint });
-    if (dependencies.parseReport) requireCompleteCapture(context);
-    const prompt = buildReviewPrompt(scope, context, { taskBrief, tooling: "codex", orchestrationChannel: options.orchestrationChannel,
-      orchestrationTask: process.env.ORCHESTRATION_TASK }) + (dependencies.promptSuffix ?? "");
-    signal?.throwIfAborted();
-    const lastMessagePath = path.join(evidence.directory, LAST_MESSAGE_FILE);
-    const launch = await prepareLaunch(options, scope, evidence.directory, dependencies, deadlineAt, signal);
-    const environment = childEnvironment(process.env, { ...channelEnvironment(options.orchestrationChannel), ...launch.overrides }, "codex");
-    const allocateProviderTimeout = dependencies.providerTimeout ?? providerTimeout;
-    let transcript = Buffer.alloc(0);
-    let started = false;
-    // --json already puts every command Codex runs, with its output, on stdout;
-    // the durable record keeps that stream, not only the tail used on failure.
-    record = openTranscript(options.transcriptPath, { provider: "codex", kind: "event-stream" });
-    try {
-      await runCommand(launch.command, launch.args, {
-        cwd: scope.repoRoot,
-        input: prompt,
-        providerExecution: true,
-        timeoutMs: allocateProviderTimeout(deadlineAt, options.timeoutMs),
-        maxBuffer: MAX_CODEX_OUTPUT_BYTES,
-        overflow: "truncate",
-        onStdout: (chunk) => {
-          if (chunk.length) started = true;
-          transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
-          record?.write(chunk);
-        },
-        signal,
-        env: gitEnvironment(environment),
-      });
-    } catch (error) {
-      throw classifyFailure(error, transcript, started);
-    }
-    await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
-    let report;
-    try {
-      report = parseCodexResult(lastMessagePath);
-    } catch (error) {
-      throw classifyFailure(error, transcript, started);
-    }
-    return reviewResult(evidence.assessReport(report, context), dependencies.parseReport);
-  } finally {
-    record?.close();
-    evidence.cleanup();
-  }
-}
-
-async function main() {
-  sweepStaleEvidence();
-  const cancellation = installAdapterCancellation();
-  try {
-    const report = await runCodexReview(
-      parseArgs(process.argv.slice(2)),
-      { signal: cancellation.signal },
-    );
-    process.stdout.write(`${report}\n`);
-  } catch (error) {
-    if (cancellation.parentSignal && !error.parentSignal) {
-      error.parentSignal = cancellation.parentSignal;
-    }
-    throw error;
-  } finally {
-    cancellation.dispose();
-  }
-}
-
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
-  main().catch((error) => {
-    if (error.parentSignal) {
-      process.kill(process.pid, error.parentSignal);
-      return;
-    }
-    const prefix = error.timedOut ? "codex-review timed out" : "codex-review failed";
-    process.stderr.write(`${prefix}: ${error.message}\n`);
-    process.exitCode = error.timedOut ? 124 : 1;
+    dependencies,
+    normalizeOptions: resolveCodexCliOptions,
+    orchestration: true,
+    execute: async ({ options: opts, scope, evidence, deadlineAt, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
+      const prompt = buildPrompt({ tooling: "codex" });
+      signal?.throwIfAborted();
+      const lastMessagePath = path.join(evidence.directory, LAST_MESSAGE_FILE);
+      const launch = await prepareLaunch(opts, scope, evidence.directory, dependencies, deadlineAt, signal);
+      const environment = childEnvironment(process.env, {
+        ...channelEnvironment(opts.orchestrationChannel), ...launch.overrides,
+      }, "codex");
+      let transcript = Buffer.alloc(0);
+      let started = false;
+      // --json already puts every command Codex runs, with its output, on stdout;
+      // the durable record keeps that stream, not only the tail used on failure.
+      const record = startTranscript("codex", "event-stream");
+      try {
+        await runCommand(launch.command, launch.args, {
+          cwd: scope.repoRoot,
+          input: prompt,
+          providerExecution: true,
+          timeoutMs: allocateProviderTimeout(),
+          maxBuffer: MAX_CODEX_OUTPUT_BYTES,
+          overflow: "truncate",
+          onStdout: (chunk) => {
+            if (chunk.length) started = true;
+            transcript = tailBuffer(transcript, chunk, MAX_TRANSCRIPT_TAIL_BYTES);
+            record?.write(chunk);
+          },
+          signal,
+          env: gitEnvironment(environment),
+        });
+      } catch (error) {
+        throw classifyFailure(error, transcript, started);
+      }
+      return () => {
+        try {
+          return parseCodexResult(lastMessagePath);
+        } catch (error) {
+          throw classifyFailure(error, transcript, started);
+        }
+      };
+    },
   });
 }
+
+runAdapterCli(import.meta.url, "codex-review", parseArgs, runCodexReview);
 
 export {
   API_KEY_VARIABLES,

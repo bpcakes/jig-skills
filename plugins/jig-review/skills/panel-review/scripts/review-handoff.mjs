@@ -2,13 +2,13 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { readBrief, validateBrief } from "./review-brief.mjs";
 import { isWithin } from "./git-runtime.mjs";
 import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { isExcludedPath, normalizeExcludePaths } from "./review-exclusions.mjs";
 import { REVIEWER_LABELS as REVIEWER_NAMES } from "./review-options.mjs";
+import { isMainModule } from "./signal-cancellation.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const text = value => typeof value === "string" && value.trim().length > 0;
@@ -106,7 +106,7 @@ export async function verifyHandoffScope(handoff, cwd) {
   return current;
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     const args = process.argv.slice(2), flags = {};
     for (let i = 0; i < args.length; i += 2) {

@@ -284,9 +284,12 @@ class ReviewEvidence {
     this.renewal.unref();
     this.cleanup = () => {
       clearInterval(this.renewal);
-      rmSync(this.root, { recursive: true, force: true });
-      process.removeListener("exit", this.cleanup);
-      signal?.removeEventListener("abort", this.discardSource);
+      try {
+        rmSync(this.root, { recursive: true, force: true });
+      } finally {
+        process.removeListener("exit", this.cleanup);
+        signal?.removeEventListener("abort", this.discardSource);
+      }
     };
     // Cancellation removes the source before provider termination starts, so a
     // supervisor that kills this process during that wait leaves none behind.
@@ -303,7 +306,7 @@ class ReviewEvidence {
         }
       }
       try {
-        if (isolatedWorkspace) rmSync(this.directory, { recursive: true, force: true });
+        if (isolatedWorkspace) rmSync(this.root, { recursive: true, force: true });
         else rmdirSync(this.directory);
       } catch {
         // Not empty: the provider's own files are still in use.

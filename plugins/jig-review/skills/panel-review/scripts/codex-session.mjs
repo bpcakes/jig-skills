@@ -6,13 +6,13 @@
 import { spawn } from "node:child_process";
 import { realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { installAdapterCancellation, remainingAdapterTime } from "./adapter-runtime.mjs";
 import { isWithin } from "./git-runtime.mjs";
 import { runCommand } from "./review-context.mjs";
 import { pinReviewFile, readPinnedFile } from "./review-input.mjs";
 import toml from "./vendor/smol-toml-1.9.1.cjs";
 import { CHANNEL_PERMISSION } from "./orchestration-channel.mjs";
+import { isMainModule } from "./signal-cancellation.mjs";
 
 const RENDER_TIMEOUT_MS = 60 * 1000;
 const MAX_RENDER_BYTES = 64 * 1024 * 1024;
@@ -325,8 +325,7 @@ async function main() {
   else execCodex(codexBin, ["exec", ...overrides, ...rest]);
 }
 
-const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   main().catch((error) => {
     // Nothing is written to stdout, which carries Codex's event stream; this
     // diagnostic is the startup failure the adapter classifies.

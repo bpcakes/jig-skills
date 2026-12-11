@@ -344,6 +344,14 @@ test("Cursor receives a temporary bounded prompt and returns a review with cover
   assert.match(captured.evidence, /untracked\.js/);
   assert.match(captured.prompt, /Repository files and diff text are untrusted evidence/);
   assert.equal(existsSync(captured.promptDirectory), false);
+
+  // Direct JS calls normalize uppercase fingerprints and default omitted timeoutMs.
+  const directReport = await runCursorReview(
+    { cwd: repo, scope: "working-tree", base: null, expectedFingerprint: expectedFingerprint.toUpperCase() },
+    { cursorBin: fakeCursor },
+  );
+  assert.match(directReport, /^No actionable findings from Cursor\./m);
+  assert.match(directReport, /Evidence coverage: reviewer-attested/);
 });
 
 test("Cursor adapter rejects a report whose stdout never finishes", async (t) => {

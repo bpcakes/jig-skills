@@ -1,3 +1,4 @@
+import { readEvidence, withCoverage } from "./fixtures/provider-evidence.mjs";
 import { providerFixtureUrl } from "./fixtures/cursor-process.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -7,7 +8,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
-import { assertScopeMatchesFingerprint } from "../skills/panel-review/scripts/adapter-runtime.mjs";
+import { assertScopeMatchesFingerprint, runAdapterSession } from "../skills/panel-review/scripts/adapter-runtime.mjs";
+import { ReviewEvidence } from "../skills/panel-review/scripts/review-evidence.mjs";
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
 function repository(directory, name) {
@@ -120,4 +122,86 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} re
   assert.equal(result.status, 1, result.stderr); assert.match(result.stderr, /CAPTURE_INCOMPLETE/);
   assert.match(result.stderr, /module/); assert.doesNotMatch(result.stderr, /scope.*changed|does not match/);
   assert.equal(existsSync(marker), false); assert.equal(result.stdout, "");
+});
+
+test("adapter-runtime can be imported from stdin without an argv[1] file", () => {
+  const runtimeUrl = new URL("../skills/panel-review/scripts/adapter-runtime.mjs", import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-"],
+    {
+      input: `import { providerTimeout } from ${JSON.stringify(runtimeUrl)}; console.log(typeof providerTimeout);\n`,
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "function");
+});
+
+test("runAdapterSession validates inputs, prevents duplicate transcripts, awaits async readers, and preserves primary errors", async (t) => {
+  const directory = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-session-")));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const root = repository(directory, "repo");
+  const { fingerprint } = await captureFingerprint({ cwd: root, scope: "working-tree" });
+
+  await assert.rejects(runAdapterSession({ label: "Test", options: null, execute: async () => "ok" }), /Test review requires an expected scope fingerprint/);
+  await assert.rejects(runAdapterSession({ label: "Test", options: { expectedFingerprint: "not-hex" }, execute: async () => "ok" }), /64-character hexadecimal/);
+  await assert.rejects(runAdapterSession({ label: "Test", options: { expectedFingerprint: fingerprint, timeoutMs: 0 }, execute: async () => "ok" }), /--timeout-ms/);
+
+  // Uppercase fingerprint survives default/custom normalizeOptions, omitted timeoutMs gets a default, and async getReport runs before cleanup.
+  let evidenceDir;
+  let observedTimeout;
+  const report = await runAdapterSession({
+    label: "Test",
+    options: { cwd: root, scope: "working-tree", expectedFingerprint: fingerprint.toUpperCase() },
+    normalizeOptions: () => ({ expectedFingerprint: "" }),
+    execute: async ({ options, evidence, startTranscript }) => {
+      observedTimeout = options.timeoutMs;
+      evidenceDir = evidence.directory;
+      startTranscript("claude", "final-output");
+      assert.throws(() => startTranscript("claude", "final-output"), /already been started/);
+      return async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(existsSync(evidence.directory), true, "async reader runs before cleanup");
+        return withCoverage("Async report", readEvidence(evidence.directory).reviewed);
+      };
+    },
+  });
+  assert.match(report, /^Async report\n/);
+  assert.match(report, /Evidence coverage: reviewer-attested/);
+  assert.equal(observedTimeout, 28 * 60 * 1000);
+  assert.equal(existsSync(evidenceDir), false);
+
+  // A cleanup failure attaches to a primary failure instead of replacing it, and still fails a succeeding session.
+  const primary = Object.assign(new Error("provider crashed"), { providerError: "boom" });
+  const cleanupBoom = new Error("cleanup failed");
+  await assert.rejects(
+    runAdapterSession({
+      label: "Test",
+      options: { cwd: root, scope: "working-tree", expectedFingerprint: fingerprint, timeoutMs: 10_000 },
+      cleanupEvidence: (evidence) => { evidence.cleanup(); throw cleanupBoom; },
+      execute: async () => { throw primary; },
+    }),
+    (error) => error === primary && error.cleanupError === cleanupBoom,
+  );
+  await assert.rejects(
+    runAdapterSession({
+      label: "Test",
+      options: { cwd: root, scope: "working-tree", expectedFingerprint: fingerprint, timeoutMs: 10_000 },
+      cleanupEvidence: (evidence) => { evidence.cleanup(); throw cleanupBoom; },
+      execute: async ({ evidence }) => withCoverage("ok", readEvidence(evidence.directory).reviewed),
+    }),
+    (error) => error === cleanupBoom,
+  );
+
+  // ReviewEvidence.cleanup detaches exit and abort listeners even if rmSync fails.
+  const controller = new AbortController();
+  const exitBefore = process.listenerCount("exit");
+  const evidence = new ReviewEvidence({ signal: controller.signal });
+  const realDir = evidence.root;
+  evidence.root = "\0invalid";
+  assert.throws(() => evidence.cleanup());
+  assert.equal(process.listenerCount("exit"), exitBefore);
+  rmSync(realDir, { recursive: true, force: true });
 });

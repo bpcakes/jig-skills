@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -124,4 +124,49 @@ test("the loop's provider bridge reads an assignment that arrives split inside a
   assert.deepEqual([code, signal], [0, null]);
   // A provider that matched; with a damaged name the bridge reports a mismatch.
   assert.deepEqual(JSON.parse(output), { error: "Bridge requires a Claude, Codex, Cursor, or Antigravity review or adjudication assignment." });
+});
+
+test("runCliMain catches synchronous startup errors, disposes on non-Error throws, and parseScopedArgs caps timeout-ms", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-cli-main-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const beforeFail = path.join(dir, "before-fail.mjs");
+  writeFileSync(beforeFail, [
+    `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
+    'runCliMain(import.meta.url, { subject: "t", before: () => { throw new Error("startup boom"); }, formatError: (e) => `demo failed: ${e.message}`, run: async () => "ok" });',
+  ].join("\n"));
+  const beforeResult = spawnSync(process.execPath, [beforeFail], { encoding: "utf8" });
+  assert.equal(beforeResult.status, 1);
+  assert.equal(beforeResult.stderr, "demo failed: startup boom\n");
+
+  const nullThrow = path.join(dir, "null-throw.mjs");
+  writeFileSync(nullThrow, [
+    `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
+    'runCliMain(import.meta.url, { subject: "t", formatError: (e) => `demo failed: ${e.message}`, run: async () => { throw null; } });',
+  ].join("\n"));
+  const nullResult = spawnSync(process.execPath, [nullThrow], { encoding: "utf8" });
+  assert.equal(nullResult.status, 1);
+  assert.equal(nullResult.stderr, "demo failed: null\n");
+
+  const { parseScopedArgs } = await import("../skills/panel-review/scripts/git-runtime.mjs");
+  assert.throws(
+    () => parseScopedArgs(["--scope", "working-tree", "--timeout-ms", "3000000000"], { requireFingerprint: false, allowTaskBrief: false }),
+    /--timeout-ms must be a positive integer/,
+  );
+});
+
+test("every panel-review script can be imported from stdin without an argv[1] file", () => {
+  const scriptsDir = fileURLToPath(new URL("../skills/panel-review/scripts/", import.meta.url));
+  const files = readdirSync(scriptsDir).filter((name) => name.endsWith(".mjs")).sort();
+  const imports = files.map((name) => `await import(${JSON.stringify(new URL(`../skills/panel-review/scripts/${name}`, import.meta.url).href)});`).join("\n");
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-"],
+    {
+      input: `${imports}\nconsole.log(${files.length});\n`,
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), String(files.length));
 });

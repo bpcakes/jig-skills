@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 
-import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { normalizeLauncher, supportsAutoLauncher } from "./provider-launch.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
+import { isMainModule } from "./signal-cancellation.mjs";
 
 const REVIEWER_ORDER = ["claude", "codex", "cursor", "antigravity"];
 const REVIEWER_LABELS = Object.freeze(["Claude", "Codex", "Cursor", "Antigravity"]);
@@ -389,10 +388,7 @@ function main() {
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }
 
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   try {
     main();
   } catch (error) {

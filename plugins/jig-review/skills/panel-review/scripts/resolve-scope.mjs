@@ -3,13 +3,11 @@
 // Turns the user's scope flags into the concrete arguments that the fingerprint
 // helper and every adapter accept. The rules in references/scope.md are applied
 // here once, rather than re-derived from prose on every run.
-import { realpathSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { decodeSingleLinePath } from "./git-runtime.mjs";
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { readOptionValue } from "./review-options.mjs";
 import { captureFingerprint, runGit } from "./scope-fingerprint.mjs";
-import { installSignalCancellation } from "./signal-cancellation.mjs";
+import { runCliMain } from "./signal-cancellation.mjs";
 
 // The fingerprint helper's own budget: deciding `auto` may run one capture.
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -187,24 +185,10 @@ async function resolveReviewScope(options) {
   };
 }
 
-const isMain = process.argv[1]
-  && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
-  // Git runs in its own process group; a signal stops it before ending this one.
-  const cancellation = installSignalCancellation({ subject: "scope resolution" });
-  try {
-    const result = await resolveReviewScope({ ...parseArgs(process.argv.slice(2)), signal: cancellation.signal });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } catch (error) {
-    if (!cancellation.parentSignal) {
-      process.stderr.write(`resolve-scope: ${error.message}\n`);
-      process.exitCode = error.timedOut ? 124 : 1;
-    }
-  } finally {
-    cancellation.dispose();
-  }
-  if (cancellation.parentSignal) process.kill(process.pid, cancellation.parentSignal);
-}
+runCliMain(import.meta.url, {
+  subject: "scope resolution",
+  formatError: (error) => `resolve-scope: ${error.message}`,
+  run: async (signal) => JSON.stringify(await resolveReviewScope({ ...parseArgs(process.argv.slice(2)), signal }), null, 2),
+});
 
 export { parseArgs, resolveReviewScope };

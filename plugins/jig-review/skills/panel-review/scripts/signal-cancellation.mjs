@@ -1,3 +1,7 @@
+import { realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 // Signal handling shared by the command-line entry points. Each of them runs
 // child process groups that outlive this process unless it stops them, so a
 // signal becomes an abort the running work observes, and the entry point
@@ -52,4 +56,42 @@ function installSignalCancellation({ subject = "process", settleMs = SIGNAL_SETT
   };
 }
 
-export { CANCELLATION_SIGNALS, installSignalCancellation };
+function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  const target = fileURLToPath(metaUrl);
+  if (path.resolve(process.argv[1]) === target) return true;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(target);
+  } catch {
+    return false;
+  }
+}
+
+function runCliMain(metaUrl, { subject, formatError, before, run }) {
+  if (!isMainModule(metaUrl)) return;
+  (async () => {
+    let cancellation = null;
+    let parentSignal = null;
+    try {
+      before?.();
+      cancellation = installSignalCancellation({ subject });
+      const output = await run(cancellation.signal);
+      if (output !== undefined) process.stdout.write(`${output}\n`);
+      parentSignal = cancellation.parentSignal;
+    } catch (thrown) {
+      const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+      parentSignal = cancellation?.parentSignal
+        ?? (thrown && typeof thrown === "object" ? thrown.parentSignal : null)
+        ?? null;
+      if (!parentSignal) {
+        process.stderr.write(`${formatError(error)}\n`);
+        process.exitCode = error.timedOut ? 124 : 1;
+      }
+    } finally {
+      cancellation?.dispose();
+    }
+    if (parentSignal) process.kill(process.pid, parentSignal);
+  })();
+}
+
+export { CANCELLATION_SIGNALS, installSignalCancellation, isMainModule, runCliMain };

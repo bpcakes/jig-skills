@@ -832,7 +832,7 @@ function buildReviewPrompt(scope, reviewContext, options = {}) {
   );
   const exclusionNotice = scope.excludePaths?.length
     ? [
-        `Excluded paths (exact path plus descendants): ${scope.excludePaths.join(", ")}`,
+        `Excluded paths (exact path plus descendants): ${scope.excludePaths.map(singleLine).join(", ")}`,
         scope.reviewIgnoreRevision
           ? `.reviewignore policy source: ${scope.reviewIgnoreRevision}:.reviewignore`
           : ".reviewignore policy source: none; exclusions came from --exclude-path.",
