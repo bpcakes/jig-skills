@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { pinReviewFile } from "./review-input.mjs";
-import { readPinnedBrief } from "./review-brief.mjs";
+import { pinReviewFile, readPinnedFile } from "./review-input.mjs";
+import { MAX_BRIEF_BYTES, parseBriefBytes } from "./review-brief.mjs";
 
 import {
   closeSync,
@@ -305,7 +305,7 @@ async function runCursorReview(options, dependencies = {}) {
       deadlineAt, signal,
     });
     const { settings, protectedFile } = policy;
-    const taskBrief = briefFile ? readPinnedBrief(briefFile, options.taskBriefHash) : null;
+    const taskBrief = briefFile ? parseBriefBytes(readPinnedFile(briefFile, MAX_BRIEF_BYTES), options.taskBriefHash) : null;
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, protectedFile, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
     const logs = stageValidationLogs(logFiles, promptDirectory);
