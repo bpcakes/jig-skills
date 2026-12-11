@@ -106,6 +106,8 @@ test("complete CLI-backed review -> repair -> validation -> terminal quorum with
   assert.deepEqual([...new Set(assignments.map(a => a.repository))], [f.root]);
   for (const a of assignments) {
     assert.equal(a.findings, undefined); assert.equal(a.reports, undefined);
+    assert.match(a.instructions, /Do not execute project code, dependencies, or runtime probes/);
+    assert.doesNotMatch(a.instructions, /small (read-only|real) boundary probe/);
     assert.equal(hash(a.contract), run.contractHash);
     assert.deepEqual(a.resultSchema.oneOf[0].properties.findings.items.properties.severity.enum, ["critical", "high", "medium", "low"]);
   }
@@ -251,6 +253,10 @@ for (const mode of ["minimal", "balanced", "comprehensive"]) test(`CLI ${mode} r
     }
     if (a.role === "review") {
       assert.equal(a.findings, undefined); assert.equal(a.reports, undefined);
+      assert.match(a.instructions, /Do not execute project code, dependencies, or runtime probes/);
+      assert.doesNotMatch(a.instructions, /small (read-only|real) boundary probe/);
+    } else {
+      assert.match(a.instructions, /inspect its implementation or run a small real boundary probe/);
     }
     const result = nativeResult(r);
     if (a.role === "review" && r.round === 0) result.findings = [{ key: "value", path: "value.cjs", severity: "medium", title: "Wrong value", evidence: "The export is 1, while the contract requires 2" }];

@@ -1,5 +1,15 @@
 import { normalizeCommitMessage } from "./commit-messages.mjs";
 import { RECOVERY_ROUTES, STRATEGY_PATTERN } from "./recovery-policy.mjs";
+import {
+  ACTIONABLE_VALUE_PROFILES,
+  DEFERRED_VALUE_PROFILES,
+  FINDING_ORIGINS,
+  RISK_PROFILES,
+  ROOT_CAUSE_SCOPES,
+  VALUE_PROFILES,
+  isDeferredValueProfile,
+  validateClassification,
+} from "../../panel-review/scripts/review-classification.mjs";
 
 export const SEVERITY_RANK = Object.freeze({ critical: 0, high: 1, medium: 2, low: 3 });
 
@@ -23,6 +33,16 @@ export function resultSchema(assignment) {
       { minItems: assignment.contract.acceptanceCriteria.length, maxItems: assignment.contract.acceptanceCriteria.length }) });
   } else if (assignment.role === "triage") {
     const findingId = choice(assignment.findings.map(f => f.id));
+    const deferrableId = choice(assignment.findings.filter(f => !f.required).map(f => f.id));
+    const decision = (statuses, profiles, deferred = false) => object({
+      id: deferred ? deferrableId : findingId,
+      status: choice(statuses),
+      evidence: text,
+      origin: choice(FINDING_ORIGINS),
+      riskProfile: choice(RISK_PROFILES),
+      valueProfile: choice(profiles),
+      rootCauseScope: choice(ROOT_CAUSE_SCOPES),
+    }, ["id", "status", "evidence", ...(deferred ? ["origin", "riskProfile", "valueProfile"] : [])]);
     const localDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => ["repair", "reimplement"].includes(RECOVERY_ROUTES[k]));
     const adjudicateDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => RECOVERY_ROUTES[k] === "adjudicate");
     const otherDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => !["repair", "reimplement", "adjudicate"].includes(RECOVERY_ROUTES[k]));
@@ -42,7 +62,11 @@ export function resultSchema(assignment) {
         status: choice(["unaffected", "rerun"]), evidence: text,
       }), { minItems: assignment.validationAssessment.checks.length, maxItems: assignment.validationAssessment.checks.length }) } : {}),
       recovery,
-      decisions: array(object({ id: choice(assignment.findings.map(f => f.id)), status: choice(["actionable", "rejected", "fixed", "blocked", "awaiting-validation", ...(assignment.sourceChanges ? ["needs-validation"] : [])]), evidence: text }),
+      decisions: array({ oneOf: [
+        decision(["actionable"], ACTIONABLE_VALUE_PROFILES),
+        decision(["deferred"], DEFERRED_VALUE_PROFILES, true),
+        decision(["rejected", "fixed", "blocked", "awaiting-validation", ...(assignment.sourceChanges ? ["needs-validation"] : [])], VALUE_PROFILES),
+      ] },
         { minItems: assignment.findings.length, maxItems: assignment.findings.length }) },
     [...Object.keys(envelope), "decisions", ...(assignment.validationAssessment ? ["validationImpact"] : [])]),
     object({ ...envelope, question: object({ text, recommended: text, evidence: text,
@@ -103,7 +127,25 @@ function localRecoveryHint(assignment, result) {
   if (typeof recovery.strategy === "string" && !new RegExp(STRATEGY_PATTERN, "u").test(recovery.strategy)) return STRATEGY_HINT;
   if (Array.isArray(recovery.findingIds) && !recovery.findingIds.length) return LOCAL_FINDINGS_HINT;
 }
+function assertDecisionClassifications(assignment, result) {
+  if (assignment.role !== "triage" || !Array.isArray(result?.decisions)) return;
+  const findings = new Map(assignment.findings.map(f => [f.id, f]));
+  for (const decision of result.decisions) {
+    const finding = findings.get(decision?.id);
+    const deferred = decision?.status === "deferred";
+    const actionable = decision?.status === "actionable";
+    if (deferred && finding?.required) {
+      throw new Error("Malformed triage result: required acceptance or validation findings cannot be deferred.");
+    }
+    if (actionable && decision.valueProfile === undefined && isDeferredValueProfile(finding?.valueProfile)) {
+      throw new Error("Malformed triage result: reclassify the deferred finding as must-fix or worth-fixing before repair.");
+    }
+    const error = validateClassification(decision, { actionableOnly: actionable, requireDeferred: deferred });
+    if (error) throw new Error(`Malformed triage result: ${error}`);
+  }
+}
 export function assertResult(assignment, result) {
+  assertDecisionClassifications(assignment, result);
   if (!matches(resultSchema(assignment), result)) {
     throw new Error(localRecoveryHint(assignment, result) ?? `Malformed ${assignment.role} result: does not match the assignment result schema.`);
   }
@@ -121,11 +163,11 @@ export function assertResult(assignment, result) {
       throw new Error(LOCAL_FINDINGS_HINT);
     }
     if (route === "follow-up" && findings.some(f => f.required || assignment.minSeverity && f.severity && inThreshold(f)
-        && !result.decisions.some(d => d.id === f.id && d.status === "rejected" && !f.required))) {
+        && !result.decisions.some(d => d.id === f.id && ["rejected", "deferred"].includes(d.status) && !f.required))) {
       throw new Error("Malformed triage result: reviewer noise cannot defer in-threshold defects or required acceptance/validation.");
     }
-    if (route === "adjudicate" && findings.some(f => f.required || Array.isArray(f.history) && !f.history.some(item => item.status === "rejected"))) {
-      throw new Error("Malformed triage result: adjudication requires disputed, previously rejected code findings; it cannot waive required gates.");
+    if (route === "adjudicate" && findings.some(f => f.required || Array.isArray(f.history) && !f.history.some(item => ["rejected", "deferred"].includes(item.status)))) {
+      throw new Error("Malformed triage result: adjudication requires disputed, previously rejected or deferred code findings; it cannot waive required gates.");
     }
   }
   return result;

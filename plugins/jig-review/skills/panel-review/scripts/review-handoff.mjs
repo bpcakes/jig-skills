@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { readBrief, validateBrief } from "./review-brief.mjs";
+import { CLASSIFICATION_FIELDS, validateClassification } from "./review-classification.mjs";
 import { isWithin } from "./git-runtime.mjs";
 import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
@@ -25,11 +26,37 @@ function readInput(file) {
   if (bytes.length > 4 * 1024 * 1024) fail("Input exceeds 4 MiB.");
   return JSON.parse(bytes);
 }
+function validateFinding(f, { c, completed, keys, version, deferred }) {
+  const base = ["key", "path", "severity", "title", "evidence", "sources"];
+  const optional = version === 2 && f && typeof f === "object"
+    ? CLASSIFICATION_FIELDS.filter(name => Object.hasOwn(f, name) && f[name] !== undefined)
+    : [];
+  const allowed = deferred
+    ? [...base, "origin", "riskProfile", "valueProfile", ...(f && Object.hasOwn(f, "rootCauseScope") && f.rootCauseScope !== undefined ? ["rootCauseScope"] : [])]
+    : [...base, ...optional];
+  fields(f, allowed);
+  if (![f.key, f.path, f.title, f.evidence].every(text) || !["critical", "high", "medium", "low"].includes(f.severity)
+      || /[\\\0\r\n]/.test(f.path) || /^[A-Za-z]:/.test(f.path) || path.posix.isAbsolute(f.path)
+      || f.path.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
+      || isExcludedPath(f.path, c.excludePaths)
+      || !Array.isArray(f.sources) || !f.sources.length || new Set(f.sources).size !== f.sources.length
+      || f.sources.some(source => !completed.has(source))) fail("Invalid or excluded finding, or unsupported source attribution.");
+  const classificationError = validateClassification(f, deferred ? { requireDeferred: true } : { actionableOnly: true });
+  if (classificationError) fail(classificationError);
+  const key = JSON.stringify([f.path, f.key]);
+  if (keys.has(key)) fail("Duplicate finding identity.");
+  keys.add(key);
+}
 export function validateHandoff(handoff) {
   fields(handoff, ["version", "payload", "hash"]);
   if (![1, 2].includes(handoff.version) || !hex(handoff.hash) || digest(handoff.payload) !== handoff.hash) fail("Version or content hash mismatch.");
   const p = handoff.payload;
-  fields(p, ["capture", "brief", "reviewers", "findings", ...(handoff.version === 2 ? ["applicability"] : [])]);
+  fields(p, [
+    "capture", "brief", "reviewers", "findings",
+    ...(handoff.version === 2 ? ["applicability"] : []),
+    ...(handoff.version === 2 && p && Object.hasOwn(p, "deferredFindings") && p.deferredFindings !== undefined ? ["deferredFindings"] : []),
+    ...(handoff.version === 2 && p && Object.hasOwn(p, "structuralNotes") && p.structuralNotes !== undefined ? ["structuralNotes"] : []),
+  ]);
   const c = p.capture;
   if (!c || c.complete !== true || !Array.isArray(c.issues) || c.issues.length || !hex(c.fingerprint)
       || !text(c.repoRoot) || !path.isAbsolute(c.repoRoot) || !["working-tree", "branch"].includes(c.scope)
@@ -61,17 +88,15 @@ export function validateHandoff(handoff) {
   if (!completed.size) fail("No completed reviewer report.");
   if (!Array.isArray(p.findings) || p.findings.length > 128) fail("At most 128 adjudicated findings are supported.");
   const keys = new Set();
-  for (const f of p.findings) {
-    fields(f, ["key", "path", "severity", "title", "evidence", "sources"]);
-    if (![f.key, f.path, f.title, f.evidence].every(text) || !["critical", "high", "medium", "low"].includes(f.severity)
-        || /[\\\0\r\n]/.test(f.path) || /^[A-Za-z]:/.test(f.path) || path.posix.isAbsolute(f.path)
-        || f.path.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
-        || isExcludedPath(f.path, c.excludePaths)
-        || !Array.isArray(f.sources) || !f.sources.length || new Set(f.sources).size !== f.sources.length
-        || f.sources.some(source => !completed.has(source))) fail("Invalid or excluded finding, or unsupported source attribution.");
-    const key = JSON.stringify([f.path, f.key]);
-    if (keys.has(key)) fail("Duplicate finding identity.");
-    keys.add(key);
+  for (const f of p.findings) validateFinding(f, { c, completed, keys, version: handoff.version, deferred: false });
+  if (p.deferredFindings !== undefined) {
+    if (!Array.isArray(p.deferredFindings) || p.deferredFindings.length > 128) fail("At most 128 deferred findings are supported.");
+    for (const f of p.deferredFindings) validateFinding(f, { c, completed, keys, version: handoff.version, deferred: true });
+  }
+  if (p.structuralNotes !== undefined) {
+    if (!Array.isArray(p.structuralNotes) || p.structuralNotes.length > 32 || !p.structuralNotes.every(text)) {
+      fail("Structural notes must be an array of at most 32 non-empty strings.");
+    }
   }
   if (handoff.version === 2 && digest(p.applicability) !== digest(applicability(p))) fail("Applicability identity mismatch.");
   if (Buffer.byteLength(JSON.stringify(handoff)) > 4 * 1024 * 1024) fail("Handoff exceeds 4 MiB.");
@@ -82,8 +107,12 @@ function applicability({ capture, brief, reviewers }) {
   return reviewers.map(reviewer => reviewApplicability(capture, brief.hash, "panel-discovery-v1",
     { name: reviewer.name, status: reviewer.status, identity: reviewer.identity ?? null }, reviewer.coverage));
 }
-export function createHandoff({ capture, brief, reviewers, findings }) {
-  const payload = structuredClone({ capture, brief, reviewers, findings });
+export function createHandoff({ capture, brief, reviewers, findings, deferredFindings, structuralNotes }) {
+  const payload = structuredClone({
+    capture, brief, reviewers, findings,
+    ...(deferredFindings !== undefined ? { deferredFindings } : {}),
+    ...(structuralNotes !== undefined ? { structuralNotes } : {}),
+  });
   payload.applicability = applicability(payload);
   return validateHandoff({ version: 2, payload, hash: digest(payload) });
 }
@@ -115,7 +144,11 @@ if (isMainModule(import.meta.url)) {
     }
     if (Object.keys(flags).length !== 5) fail("All five arguments are required.");
     const review = readInput(flags["--review"]);
-    fields(review, ["reviewers", "findings"]);
+    fields(review, [
+      "reviewers", "findings",
+      ...(review && Object.hasOwn(review, "deferredFindings") ? ["deferredFindings"] : []),
+      ...(review && Object.hasOwn(review, "structuralNotes") ? ["structuralNotes"] : []),
+    ]);
     const handoff = createHandoff({ capture: readInput(flags["--capture"]), brief: readBrief(flags["--brief"], flags["--brief-hash"]), ...review });
     await verifyHandoffScope(handoff, handoff.payload.capture.repoRoot);
     const output = path.join(realpathSync(path.dirname(path.resolve(flags["--output"]))), path.basename(flags["--output"]));

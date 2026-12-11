@@ -8,7 +8,7 @@ command and assignment. Boundary failures do not fall back to host execution.
 This mode requires command-backed reviewers, triage and repair, and checkout
 validation; native assignments and copied validation workspaces are rejected.
 The boundary owns isolation and must preserve the selected model and command.
-Runs use version 17 so an older controller cannot silently ignore this field.
+Run format 17 introduced this boundary. The current controller pins it in version 18.
 See the Herdr orchestration skill's `references/communication.md` for its launcher
 and pinned profile policy. Existing runs still need their original controller.
 

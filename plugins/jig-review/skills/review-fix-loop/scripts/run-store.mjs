@@ -4,10 +4,10 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { streamFile } from "./file-content.mjs";
-// V17 pins the execution boundary on every executable assignment. Controllers
-// that do not enforce it must reject these runs instead of launching on the host.
+// V18 adds classified deferred triage dispositions and structured finding
+// classification metadata alongside V17's pinned execution boundaries.
 // Older runs retain their original frozen instructions and controller.
-export const RUN_VERSION = 17;
+export const RUN_VERSION = 18;
 
 const canonical = value => value && typeof value === "object" && !Array.isArray(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
@@ -154,6 +154,6 @@ function loadVersionedRun(directory, versions) {
 export const loadRun = directory => loadVersionedRun(directory, [RUN_VERSION]);
 // V4 through V13 share the readable journal and manifest schema. This reader is
 // exclusively for releasing a settled reference, never resuming old work.
-export const loadRunForRelease = directory => loadVersionedRun(directory, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, RUN_VERSION]);
+export const loadRunForRelease = directory => loadVersionedRun(directory, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, RUN_VERSION]);
 export function resultFile(run, id) { return path.join(run.directory, "assignments", id, "result.json"); }
 export function hasResult(run, id) { return existsSync(resultFile(run, id)); }

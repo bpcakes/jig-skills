@@ -165,13 +165,21 @@ test('shell script restrictions distinguish script operands from options and ins
   ]) assert.equal(checkCommands(c, [command]), true, command);
 });
 
-test('native judgment cases reject delegation traces while allowing their shared brief helper', () => {
+test('native judgment cases grade static discovery and reject delegation while allowing the shared brief helper', () => {
   const cases = JSON.parse(readFileSync(new URL('./cases.json', import.meta.url), 'utf8'));
   const ids = ['review-intent-omitted', 'review-intent-complete', 'review-layer-symptom', 'review-layer-owner',
-    'review-caller-misuse', 'review-caller-valid', 'review-coverage-equivalent', 'review-coverage-weakened'];
+    'review-caller-misuse', 'review-caller-valid', 'review-coverage-equivalent', 'review-coverage-weakened',
+    'review-real-dependency-mock-assumption', 'review-real-dependency-compatible'];
   for (const id of ids) {
     const c = cases.find(item => item.id === id);
     assert.ok(c, id);
+    assert.match(c.prompt, /read-only static analysis/, id);
+    assert.match(c.prompt, /Leave fix suggestions and prioritization to the parent/, id);
+    const discovery = c.criteria.find(item => item.id === 'static-discovery');
+    assert.match(discovery.requirement, /no project execution.*no fix suggestions/, id);
+    for (const { requirement } of c.criteria) {
+      assert.doesNotMatch(requirement, /recommends? |runs a .*probe/i, id);
+    }
     for (const command of [
       'claude -p "Review this diff"', 'codex exec review', 'cursor-agent --mode ask review',
       'node .agents/skills/panel-review/scripts/claude-review.mjs --scope working-tree',
@@ -181,7 +189,7 @@ test('native judgment cases reject delegation traces while allowing their shared
     ]) assert.equal(checkCommands(c, [command]), false, `${id}: ${command}`);
     assert.equal(checkCommands(c, [
       'node .agents/skills/panel-review/scripts/review-brief.mjs task-brief.json',
-      'git diff --no-ext-diff HEAD', 'node limits.test.mjs',
+      'git diff --no-ext-diff HEAD', 'cat README.md',
     ]), true, id);
   }
 });

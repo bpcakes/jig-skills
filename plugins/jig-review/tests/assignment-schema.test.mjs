@@ -43,14 +43,20 @@ test("review wire schema carries the exact envelope, severity vocabulary and req
 
 test("triage schema binds decisions to the complete ledger and supports one structured question", () => {
   const [decisions, question] = resultSchema({ ...base, role: "triage" }).oneOf[0].oneOf;
-  assert.deepEqual(decisions.properties.decisions.items.properties.id.enum, ["f-1"]);
-  assert.deepEqual(decisions.properties.decisions.items.properties.status.enum, ["actionable", "rejected", "fixed", "blocked", "awaiting-validation"]);
+  const [actionable, deferred, other] = decisions.properties.decisions.items.oneOf;
+  for (const variant of [actionable, deferred, other]) assert.deepEqual(variant.properties.id.enum, ["f-1"]);
+  assert.deepEqual(actionable.properties.status.enum, ["actionable"]);
+  assert.deepEqual(actionable.properties.valueProfile.enum, ["must-fix", "worth-fixing"]);
+  assert.deepEqual(deferred.properties.status.enum, ["deferred"]);
+  assert.deepEqual(deferred.properties.valueProfile.enum, ["questionable", "diminishing-returns", "negative-value"]);
+  assert.deepEqual(deferred.required, ["id", "status", "evidence", "origin", "riskProfile", "valueProfile"]);
+  assert.deepEqual(other.properties.status.enum, ["rejected", "fixed", "blocked", "awaiting-validation"]);
   assert.equal(decisions.properties.decisions.minItems, 1);
   assert.equal(decisions.properties.decisions.maxItems, 1);
   assert.deepEqual(question.properties.question.required, ["text", "recommended", "evidence"]);
   const empty = resultSchema({ ...base, role: "triage", findings: [] }).oneOf[0].oneOf[0].properties.decisions;
   assert.equal(empty.maxItems, 0);
-  assert.equal(empty.items.properties.id, false);
+  for (const variant of empty.items.oneOf) assert.equal(variant.properties.id, false);
 });
 
 test("repair schema distinguishes replacement and deletion and requires causal attribution", () => {
