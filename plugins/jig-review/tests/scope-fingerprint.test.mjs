@@ -615,21 +615,23 @@ test("assume-unchanged and skip-worktree edits are detected while absent sparse 
   assert.equal(clean.complete, true);
   assert.equal(clean.checkoutClean, true);
 
-  // Editing an assume-unchanged file makes capture incomplete and checkout dirty.
+  // Editing an assume-unchanged file changes the fingerprint and marks the checkout dirty for committed-only branch scope.
+  const cleanScope = await resolveScope({ cwd: repo, scope: "branch", base });
   writeFileSync(path.join(repo, "assumed.txt"), "hidden-edit\n");
   const dirtyAssumed = await captureFingerprint({ cwd: repo, scope: "branch", base });
-  assert.equal(dirtyAssumed.complete, false);
+  assert.equal(dirtyAssumed.complete, true);
   assert.equal(dirtyAssumed.checkoutClean, false);
-  assert.ok(dirtyAssumed.workingTreePathsDifferingFromIndex.includes("assumed.txt"));
-  assert.ok(dirtyAssumed.issues.some((issue) => issue.path === "assumed.txt" && issue.reason === "hidden-working-tree-change"));
+  assert.notEqual(dirtyAssumed.fingerprint, clean.fingerprint);
+  assert.throws(() => assertScopeMatchesFingerprint(cleanScope, dirtyAssumed), /clean checkout/);
 
   // Restoring assumed.txt and placing a modified skip-worktree file on disk is also detected.
   writeFileSync(path.join(repo, "assumed.txt"), "one\n");
   writeFileSync(path.join(repo, "sparse.txt"), "hidden-sparse-edit\n");
   const dirtySparse = await captureFingerprint({ cwd: repo, scope: "branch", base });
-  assert.equal(dirtySparse.complete, false);
+  assert.equal(dirtySparse.complete, true);
   assert.equal(dirtySparse.checkoutClean, false);
-  assert.ok(dirtySparse.issues.some((issue) => issue.path === "sparse.txt" && issue.reason === "hidden-working-tree-change"));
+  assert.notEqual(dirtySparse.fingerprint, clean.fingerprint);
+  assert.throws(() => assertScopeMatchesFingerprint(cleanScope, dirtySparse), /clean checkout/);
 });
 
 test("capped submodule inventory sort, submodule abort propagation, diff.ignoreSubmodules=all, and branch error precedence", async (t) => {
@@ -651,6 +653,8 @@ test("capped submodule inventory sort, submodule abort propagation, diff.ignoreS
   const base = git(repo, ["rev-parse", "HEAD"]);
 
   // Committed gitlink-only change is still visible even with diff.ignoreSubmodules=all.
+  git(path.join(repo, "m"), ["config", "user.name", "Test"]);
+  git(path.join(repo, "m"), ["config", "user.email", "t@e.invalid"]);
   writeFileSync(path.join(repo, "m", "f.txt"), "v2\n");
   git(path.join(repo, "m"), ["add", "."]);
   git(path.join(repo, "m"), ["commit", "-qm", "v2"]);

@@ -455,7 +455,7 @@ function parseFlaggedIndexEntries(indexEntries) {
     const skipWorktree = tag === "S" || tag === "s";
     if (!assumeUnchanged && !skipWorktree) continue;
     const relativePath = Buffer.from(entry.subarray(separator + 1));
-    entries.push({ tag, assumeUnchanged, skipWorktree, mode, oid, relativePath, hex: relativePath.toString("hex") });
+    entries.push({ tag, assumeUnchanged, skipWorktree, mode, oid, relativePath });
   }
   return entries.sort((left, right) => Buffer.compare(left.relativePath, right.relativePath));
 }
@@ -474,14 +474,13 @@ async function readBooleanGitConfig(repoRoot, key, defaultValue, deadlineAt, sig
 
 async function hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt, signal = null) {
   const entries = parseFlaggedIndexEntries(indexEntries);
-  if (entries.length === 0) return { hasChanges: false, changedPaths: [], issues: [] };
+  if (entries.length === 0) return { hasChanges: false, issues: [] };
   const checkFileMode = await readBooleanGitConfig(repoRoot, "core.filemode", true, deadlineAt, signal);
   const symlinksEnabled = await readBooleanGitConfig(repoRoot, "core.symlinks", true, deadlineAt, signal);
   let hasChanges = false;
-  const changedPaths = [];
   const issues = [];
 
-  for (const { tag, assumeUnchanged, skipWorktree, mode, oid, relativePath, hex } of entries) {
+  for (const { tag, assumeUnchanged, skipWorktree, mode, oid, relativePath } of entries) {
     assertWithinDeadline(deadlineAt);
     const displayPath = displayRawPath(relativePath);
     const filePath = absoluteBufferPath(repoRoot, relativePath);
@@ -494,8 +493,6 @@ async function hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt,
       if (ancestorState !== "ok") {
         hashField(hash, "flagged-kind", Buffer.from("deleted"));
         hasChanges = true;
-        changedPaths.push({ hex, displayPath });
-        issues.push({ path: displayPath, reason: "hidden-working-tree-change" });
         continue;
       }
       stat = lstatSync(filePath);
@@ -507,15 +504,11 @@ async function hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt,
         }
         hashField(hash, "flagged-kind", Buffer.from("deleted"));
         hasChanges = true;
-        changedPaths.push({ hex, displayPath });
-        issues.push({ path: displayPath, reason: "hidden-working-tree-change" });
         continue;
       }
       if (error?.code === "ENOTDIR") {
         hashField(hash, "flagged-kind", Buffer.from("deleted"));
         hasChanges = true;
-        changedPaths.push({ hex, displayPath });
-        issues.push({ path: displayPath, reason: "hidden-working-tree-change" });
         continue;
       }
       const reason = pathIssueReason(error);
@@ -568,13 +561,9 @@ async function hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt,
       hashField(hash, "flagged-kind", Buffer.from(stat.isDirectory() ? "directory" : "special"));
     }
 
-    if (!matchesIndex) {
-      hasChanges = true;
-      changedPaths.push({ hex, displayPath });
-      issues.push({ path: displayPath, reason: "hidden-working-tree-change" });
-    }
+    if (!matchesIndex) hasChanges = true;
   }
-  return { hasChanges, changedPaths, issues };
+  return { hasChanges, issues };
 }
 
 async function hashTrackedSubmodules(
@@ -818,14 +807,7 @@ async function workingTreeFingerprint(
   );
   const issues = [...pathIssues, ...flagged.issues, ...submodules.issues];
   const inventories = createInventoryGroup();
-  const unstagedHex = new Set();
-  for (const rawPath of unstaged) {
-    unstagedHex.add(rawPath.toString("hex"));
-    addPath(inventories.workingTreePathsDifferingFromIndex, displayRawPath(rawPath));
-  }
-  for (const { hex, displayPath } of flagged.changedPaths) {
-    if (!unstagedHex.has(hex)) addPath(inventories.workingTreePathsDifferingFromIndex, displayPath);
-  }
+  for (const rawPath of unstaged) addPath(inventories.workingTreePathsDifferingFromIndex, displayRawPath(rawPath));
   for (const rawPath of untracked) addPath(inventories.workingTreePathsAbsentFromIndex, displayRawPath(rawPath));
   mergeInventoryGroup(inventories, submodules.inventories);
   const fingerprint = hash.digest("hex");
