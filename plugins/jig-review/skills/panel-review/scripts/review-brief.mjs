@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { isMainModule } from './signal-cancellation.mjs';
 
 export const causalGuidance = `Assess the intended behavior as well as defects in changed lines. Trace each supplied requirement to implementation and relevant coverage; report satisfied, unmet, or uncertain with evidence. Unknown intent is a question, not an invented requirement.
 Investigate material questions using available read-only evidence and permitted tools before reporting them as unresolved. Check relevant repository contracts, callers, tests, configuration, and dependency implementations. Incorporate the answers and their sources into finding validity, requirement coverage, and suggested fixes. If a decision or missing evidence still prevents an answer, state what you checked, exactly what is needed, and which conclusion or recommendation depends on it; do not guess or expand your access. A question caused by your tool limits is for the parent to investigate, not automatically a request for user input. Keep unresolved recommendations conditional and preserve the original task brief.
@@ -38,7 +38,7 @@ export function reviewGuidance(pinnedBrief = null) {
     : 'No task brief was supplied. Use established repository contracts and identify unknown intent explicitly.'}`;
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     const [file, hash, ...extra] = process.argv.slice(2);
     if (!file || extra.length) throw new Error('Usage: review-brief.mjs <brief.json> [expected-sha256]');

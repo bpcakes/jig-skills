@@ -1,6 +1,8 @@
-import { captureFingerprint } from "./scope-fingerprint.mjs";
-import { installSignalCancellation } from "./signal-cancellation.mjs";
 import { realpathSync } from "node:fs";
+import { parseScopedArgs } from "./git-runtime.mjs";
+import { sweepStaleEvidence } from "./review-evidence.mjs";
+import { captureFingerprint } from "./scope-fingerprint.mjs";
+import { installSignalCancellation, runCliMain } from "./signal-cancellation.mjs";
 
 const MAX_FINAL_FINGERPRINT_RESERVE_MS = 5 * 60 * 1000;
 const MAX_FINGERPRINT_TIMEOUT_MS = 5 * 60 * 1000;
@@ -93,13 +95,24 @@ async function verifyScopeFingerprint(
   return result;
 }
 
+function runAdapterCli(metaUrl, name, parseArgs, runReview) {
+  runCliMain(metaUrl, {
+    subject: "adapter",
+    before: sweepStaleEvidence,
+    formatError: (error) => `${name} ${error.timedOut ? "timed out" : "failed"}: ${error.message}`,
+    run: (signal) => runReview(parseArgs(process.argv.slice(2)), { signal }),
+  });
+}
+
 export {
   assertCompleteFingerprint,
   assertScopeMatchesFingerprint,
   adapterTimeoutError,
   assertSupportedAdapterPlatform,
   installAdapterCancellation,
+  parseScopedArgs,
   providerTimeout,
   remainingAdapterTime,
+  runAdapterCli,
   verifyScopeFingerprint,
 };
