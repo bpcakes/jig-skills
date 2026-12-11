@@ -5,9 +5,9 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { REVIEWER_LABELS } from './review-options.mjs';
 import { captureFingerprint } from './scope-fingerprint.mjs';
+import { isMainModule } from './signal-cancellation.mjs';
 
 const priorities = { critical: 0, high: 1, medium: 2, low: 3 };
 const active = new Set(['open', 'in_progress', 'blocked', 'deferred']);
@@ -216,7 +216,7 @@ export async function logFindings(receipt, result) {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   try {
     const [command, first, second, ...extra] = process.argv.slice(2);
     let output;

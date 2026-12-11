@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -152,4 +152,21 @@ test("runCliMain catches synchronous startup errors, disposes on non-Error throw
     () => parseScopedArgs(["--scope", "working-tree", "--timeout-ms", "3000000000"], { requireFingerprint: false, allowTaskBrief: false }),
     /--timeout-ms must be a positive integer/,
   );
+});
+
+test("every panel-review script can be imported from stdin without an argv[1] file", () => {
+  const scriptsDir = fileURLToPath(new URL("../skills/panel-review/scripts/", import.meta.url));
+  const files = readdirSync(scriptsDir).filter((name) => name.endsWith(".mjs")).sort();
+  const imports = files.map((name) => `await import(${JSON.stringify(new URL(`../skills/panel-review/scripts/${name}`, import.meta.url).href)});`).join("\n");
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-"],
+    {
+      input: `${imports}\nconsole.log(${files.length});\n`,
+      encoding: "utf8",
+      timeout: 15000,
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), String(files.length));
 });

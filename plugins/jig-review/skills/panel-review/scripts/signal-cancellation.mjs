@@ -94,4 +94,4 @@ function runCliMain(metaUrl, { subject, formatError, before, run }) {
   })();
 }
 
-export { CANCELLATION_SIGNALS, installSignalCancellation, runCliMain };
+export { CANCELLATION_SIGNALS, installSignalCancellation, isMainModule, runCliMain };
