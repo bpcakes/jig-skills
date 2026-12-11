@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { readBrief } from "./review-brief.mjs";
+import { pinReviewFile } from "./review-input.mjs";
+import { readPinnedBrief } from "./review-brief.mjs";
 
 import {
   closeSync,
@@ -19,7 +20,7 @@ import { assertIndependentWorkspace, prepareCursorSession, resolveCursorPolicy }
 import { openTranscript } from "./review-transcript.mjs";
 
 import { restrictedCursorCommand } from "./cursor-sandbox.mjs";
-import { stageValidationLogs } from "./cursor-validation-logs.mjs";
+import { pinValidationLogs, stageValidationLogs } from "./cursor-validation-logs.mjs";
 import { resolveCursorExecutable } from "./provider-launch.mjs";
 import { resolveCursorOptions } from "./review-options.mjs";
 import {
@@ -295,16 +296,19 @@ async function runCursorReview(options, dependencies = {}) {
 
   try {
     assertIndependentWorkspace(promptDirectory, options.sourceRepository ?? scope.repoRoot);
+    const briefFile = options.taskBrief ? pinReviewFile(options.taskBrief) : null;
+    const logFiles = pinValidationLogs(options.readPaths);
+    const inputs = briefFile ? [...logFiles, briefFile] : logFiles;
     const policy = await resolveCursorPolicy(evidence.root, scope.repoRoot, {
       fileAccess: options.fileAccess, sourceRepository: options.sourceRepository,
-      inputs: [...(options.readPaths ?? []), ...(options.taskBrief ? [options.taskBrief] : [])],
+      inputs: [...new Set(inputs.flatMap(file => [file.source, file.path]))],
       deadlineAt, signal,
     });
     const { settings, protectedFile } = policy;
-    const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
+    const taskBrief = briefFile ? readPinnedBrief(briefFile, options.taskBriefHash) : null;
     const context = await collectReviewContext(scope, { deadlineAt, signal, evidence, protectedFile, fingerprint: initialFingerprint });
     if (dependencies.parseReport) requireCompleteCapture(context);
-    const logs = stageValidationLogs(options.readPaths, promptDirectory);
+    const logs = stageValidationLogs(logFiles, promptDirectory);
     const suffix = dependencies.promptForLogs ? dependencies.promptForLogs(logs) : dependencies.promptSuffix;
     const prompt = buildReviewPrompt(scope, context, { taskBrief }) + (suffix ?? "");
     signal?.throwIfAborted();

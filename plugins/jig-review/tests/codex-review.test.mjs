@@ -702,6 +702,30 @@ test("isolation fails closed when Codex still lists ambient skills or instructio
   assert.ok(!existsSync(f.capturePath), "the provider never started");
 });
 
+test("direct Codex rejects nonregular and oversized configuration before provider execution", async t => {
+  const f = await adapterFixture(t);
+  const file = path.join(f.sourceHome, "config.toml");
+  rmSync(file);
+  execFileSync("mkfifo", [file]);
+  // Keep the test runner interruptible if a regression introduces a blocking read.
+  const cli = fileURLToPath(new URL("../skills/panel-review/scripts/codex-review.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [cli, "--cwd", f.repo, "--scope", "working-tree",
+    "--expected-fingerprint", f.parse().expectedFingerprint, "--timeout-ms", "5000"], {
+    env: { ...process.env, JIG_CODEX_BIN: path.join(f.scratch, "unreached") }, encoding: "utf8", timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /regular file/);
+  rmSync(file);
+  writeFileSync(file, Buffer.alloc(4 * 1024 * 1024 + 1));
+  await assert.rejects(runCodexReview(f.parse(), { codexBin: path.join(f.scratch, "unreached") }), error => {
+    assert.match(error.message, /exceeds 4 MiB/);
+    assert.equal(failureResult(error).retryable, false);
+    assert.equal(error.execution, undefined);
+    return true;
+  });
+});
+
 test("a selected home without file-based credentials is a permanent failure", async (t) => {
   const f = await adapterFixture(t);
   rmSync(path.join(f.sourceHome, "auth.json"));

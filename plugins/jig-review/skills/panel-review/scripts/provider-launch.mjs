@@ -7,17 +7,21 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { userInfo } from "node:os";
+import { isWithin } from "./git-runtime.mjs";
 
 const unavailablePath = new Set(["ENOENT", "ENOTDIR", "EACCES", "ELOOP", "ENAMETOOLONG"]);
 
 // Resolve against the assignment's cwd and PATH before an adapter detaches.
-export function findExecutable(executable, cwd, environment = process.env) {
+export function findExecutable(executable, cwd, environment = process.env, select = file => file) {
   const dirs = executable.includes("/") ? [""] : (environment.PATH ?? "/usr/bin:/bin").split(path.delimiter);
   for (const dir of dirs) {
     const file = path.resolve(cwd, dir, executable);
     try {
       accessSync(file, constants.X_OK);
-      if (statSync(file).isFile()) return file;
+      if (statSync(file).isFile()) {
+        const selected = select(file);
+        if (selected) return selected;
+      }
     } catch (error) {
       if (!unavailablePath.has(error.code)) throw error;
     }
@@ -61,19 +65,22 @@ export function resolveCursorExecutable(repository, env = process.env, {
 } = {}) {
   const searchPath = (env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute);
   if (override == null && !searchPath.length) return null;
-  const selected = override != null ? findExecutable(override, sourceRepository, env)
-    : findExecutable("cursor-agent", repository, { PATH: searchPath.join(path.delimiter) });
-  if (!selected) return null;
-  const executable = realpathSync(selected);
   const roots = [sourceRepository, repository].map(file => realpathSync(file));
-  const inCheckout = file => roots.some(repo => file === repo || file.startsWith(repo + path.sep));
-  if (override == null && (inCheckout(executable) || inCheckout(realpathSync(path.dirname(selected))))) return null;
+  const inCheckout = file => roots.some(repo => isWithin(file, repo));
+  const selected = findExecutable(override ?? "cursor-agent", override == null ? repository : sourceRepository,
+    override == null ? { PATH: searchPath.join(path.delimiter) } : env, file => {
+      const executable = realpathSync(file);
+      if (override == null && (inCheckout(executable) || inCheckout(realpathSync(path.dirname(file))))) return null;
+      return { file, executable };
+    });
+  if (!selected) return null;
+  const { executable } = selected;
   const distribution = cursorReleaseDirectory(executable);
   const directories = fileAccess === "host" && override != null ? hostWrapperDirectories(searchPath, inCheckout) : [];
   const runtimePath = [...new Set([...directories, ...(distribution ? [] : [path.dirname(process.execPath)]),
     "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(path.delimiter);
   // Host-mode overrides keep their invocation name (including multicall shims).
-  return { executable: override == null ? executable : selected, distribution, runtimePath, installedLoginCandidate: override == null && distribution !== null };
+  return { executable: override == null ? executable : selected.file, distribution, runtimePath, installedLoginCandidate: override == null && distribution !== null };
 }
 
 const LAUNCHER_KINDS = new Set(["none", "auto"]);
@@ -135,7 +142,7 @@ function supportsAutoLauncher(provider, { inherited = process.env, cwd = process
   assertLauncherProvider(provider);
   try {
     const result = spawnSync(launcherBinary(inherited), [provider, "launch", "--help"], {
-      cwd, env: childEnvironment(inherited, {}, provider), encoding: "utf8", timeout: timeoutMs,
+      cwd, env: childEnvironment(inherited, {}, provider, { launcher: "auto" }), encoding: "utf8", timeout: timeoutMs,
       killSignal: "SIGKILL", maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"],
     });
     const help = result.stdout ?? "";
@@ -176,7 +183,8 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 
 // Unknown parent variables, including cloud credentials and loader settings,
 // stay out of the provider process. Only its own authentication is passed.
-export const PROXY_VARIABLES = Object.freeze(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
+export const HTTP_PROXY_VARIABLES = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"];
+export const PROXY_VARIABLES = Object.freeze([...HTTP_PROXY_VARIABLES, "ALL_PROXY", "all_proxy"]);
 // The Cursor adapter inspects these locations before staging evidence. The
 // provider itself receives none of them.
 export const credentialFileVariables = ["GOOGLE_APPLICATION_CREDENTIALS", "AWS_SHARED_CREDENTIALS_FILE", "KUBECONFIG"];
@@ -186,18 +194,54 @@ export function credentialFilePaths(name, value) {
 }
 // USER and LOGNAME identify the OS account to native credential stores.
 const runtimeVariables = [...PROXY_VARIABLES, "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"];
+export const CLAUDE_CREDENTIAL_VARIABLES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+const claudeTransports = {
+  CLAUDE_CODE_USE_BEDROCK: ["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "ANTHROPIC_BEDROCK_BASE_URL", "CLAUDE_CODE_SKIP_BEDROCK_AUTH"],
+  CLAUDE_CODE_USE_VERTEX: ["CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_VERTEX_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "CLOUDSDK_CONFIG", "CLAUDE_CODE_SKIP_VERTEX_AUTH"],
+  CLAUDE_CODE_USE_FOUNDRY: ["ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_AUTHORITY_HOST", "AZURE_CONFIG_DIR", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH"],
+};
 export const providerVariables = {
-  claude: ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "NODE_EXTRA_CA_CERTS"],
+  claude: ["CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS", ...CLAUDE_CREDENTIAL_VARIABLES, "ANTHROPIC_BASE_URL"],
   codex: ["CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_CA_CERTIFICATE", "SSL_CERT_FILE"],
   cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
   antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"],
 };
 
-function childEnvironment(inherited = process.env, overrides = {}, provider) {
-  const names = [...runtimeVariables, ...(providerVariables[provider] ?? [])];
+// The worker carries the selection to the adapter. Only the adapter starts a
+// provider, so conflicting selectors reach it without any cloud credentials.
+export function providerTransport(provider, env, { launcher, configDir } = {}) {
+  const variables = providerVariables[provider] ?? [];
+  if (provider !== "claude") return { variables };
+  const common = ["CLAUDE_CONFIG_DIR", "NODE_EXTRA_CA_CERTS"];
+  if (normalizeLauncher(launcher) !== "none" || configDir != null) return { variables: common };
+  const selectors = Object.keys(claudeTransports);
+  const enabled = value => /^(1|true|yes|on)$/i.test(value ?? "");
+  const active = selectors.filter(name => enabled(env[name]));
+  const invalid = selectors.some(name => env[name] && !enabled(env[name]) && !/^(0|false|no|off)$/i.test(env[name]));
+  if (invalid || active.length > 1) {
+    return { variables: selectors, error: invalid ? "Invalid Claude cloud backend selector." : "Multiple Claude cloud backends selected for direct review." };
+  }
+  if (!active.length) return { variables: [...variables, ...selectors] };
+  const [selector] = active;
+  const modelSettings = ["ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"];
+  const regions = selector === "CLAUDE_CODE_USE_VERTEX" ? Object.keys(env).filter(name => /^VERTEX_REGION_CLAUDE_[A-Z0-9_]+$/.test(name)) : [];
+  const backend = claudeTransports[selector];
+  const gateway = backend.some(name => name.startsWith("CLAUDE_CODE_SKIP_") && enabled(env[name])) ? ["ANTHROPIC_AUTH_TOKEN"] : [];
+  return { selector, variables: [...common, ...selectors, ...backend, ...regions, ...modelSettings, ...gateway] };
+}
+
+function childEnvironment(inherited = process.env, overrides = {}, provider, options) {
+  const transport = providerTransport(provider, inherited, options);
+  if (transport.error) throw Object.assign(new Error(transport.error), { retryable: false });
+  const names = [...runtimeVariables, ...transport.variables];
   const environment = Object.fromEntries(names.filter(name => inherited[name] !== undefined)
     .map(name => [name, inherited[name]]));
+  if (transport.selector) environment[transport.selector] = "1";
   for (const [name, value] of Object.entries(overrides)) {
     if (value == null) delete environment[name];
     else environment[name] = value;

@@ -8,6 +8,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
 import { assertIndependentWorkspace, cursorAuthentication, resolveCursorPolicy } from "../skills/panel-review/scripts/cursor-session.mjs";
+import { readBrief } from "../skills/panel-review/scripts/review-brief.mjs";
+import { runtimeDirectoryAccess } from "../skills/panel-review/scripts/cursor-sandbox.mjs";
 import { writeCursorPolicy } from "../skills/panel-review/scripts/cursor-policy.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
@@ -219,6 +221,26 @@ else console.log(result);
     assert.match(result.stderr, /Cannot preserve a relative Cursor host file permission/);
     assert.doesNotMatch(result.stdout, /Fixture review complete/);
   });
+  await t.test("host policy checks the physical brief selected by the caller", () => {
+    const profile = path.join(directory, "brief-profile");
+    const notes = path.join(directory, "notes");
+    mkdirSync(profile);
+    mkdirSync(path.join(notes, "subdir"), { recursive: true });
+    const file = path.join(notes, "brief.json");
+    writeFileSync(file, JSON.stringify({ goal: "Review this scope", requirements: [], constraints: [], nonGoals: [], unknowns: [] }));
+    const alias = path.join(directory, "notes-link");
+    symlinkSync(path.join(notes, "subdir"), alias);
+    const raw = alias + "/../brief.json";
+    const run = deny => {
+      writeFileSync(path.join(profile, "cli-config.json"), JSON.stringify({ permissions: { deny } }));
+      return launchWith({ CURSOR_CONFIG_DIR: profile }, "--file-access", "host", "--task-brief", raw, "--task-brief-hash", readBrief(file).hash);
+    };
+    const denied = run([`Read(${notes}/**)`]);
+    assert.match(denied.stderr, /host read deny/);
+    assert.equal(denied.status, 1);
+    const allowed = run([]);
+    assert.equal(allowed.status, 0, allowed.stderr);
+  });
   await t.test("a standalone sandbox policy survives relocation or fails before launch", () => {
     const emptyProfile = path.join(directory, "no-cli-config");
     const sandboxFile = path.join(config, "sandbox.json");
@@ -398,4 +420,21 @@ test("Cursor borrows only the selected account and bounds native credential look
   }), /cancelled by caller/);
   await assert.rejects(cursorAuthentication(env, true, { platform: "darwin", deadlineAt: Date.now() - 1, lookup: never }),
     error => error.timedOut === true);
+});
+
+
+test("Linux compatibility directories are checked with every runtime directory grant", t => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-linux-mounts-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const lib = path.join(root, "lib");
+  const bin = path.join(root, "bin");
+  const usrBin = path.join(root, "usr", "bin");
+  const home = path.join(root, "home");
+  mkdirSync(lib);
+  mkdirSync(usrBin, { recursive: true });
+  symlinkSync(usrBin, bin);
+  const plan = repo => runtimeDirectoryAccess([usrBin], [bin, lib], [repo], home);
+  assert.throws(() => plan(path.join(lib, "source")), /checkout or home overlaps/);
+  assert.throws(() => plan(path.join(usrBin, "source")), /checkout or home overlaps/);
+  assert.deepEqual(plan(path.join(root, "source")), { directories: [usrBin, lib], symlinks: ["--symlink", usrBin, bin] });
 });

@@ -2,7 +2,7 @@ import { providerFixtureUrl, fixtureHostProfile } from "./fixtures/cursor-proces
 import { readBrief, reviewGuidance } from "../skills/panel-review/scripts/review-brief.mjs";
 import assert from "node:assert/strict";
 import { failureResult } from "../skills/review-fix-loop/scripts/provider-bridge.mjs";
-import { stageValidationLogs } from "../skills/panel-review/scripts/cursor-validation-logs.mjs";
+import { pinValidationLogs, stageValidationLogs } from "../skills/panel-review/scripts/cursor-validation-logs.mjs";
 import { fixtureCursorKey } from "./fixtures/provider-evidence.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -13,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -154,6 +155,18 @@ if (["empty", "no-init", "cleanup-failure"].includes(model)) {
   }
 });
 
+test("staging refuses a different log at a previously authorized path", t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-log-selection-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "check.log");
+  writeFileSync(file, "first");
+  const logs = pinValidationLogs([file]);
+  renameSync(file, path.join(dir, "old.log"));
+  writeFileSync(file, "replacement");
+  assert.throws(() => stageValidationLogs(logs, dir), /changed after selection/);
+  assert.equal(existsSync(path.join(dir, "validation-1.log")), false);
+});
+
 test("exhausted validation log budgets are non-retryable capture failures", t => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "jig-log-budget-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -162,7 +175,7 @@ test("exhausted validation log budgets are non-retryable capture failures", t =>
     writeFileSync(file, i === 4 ? "stderr" : Buffer.alloc(1024 * 1024));
     return file;
   });
-  assert.throws(() => stageValidationLogs(logs, dir), error =>
+  assert.throws(() => stageValidationLogs(pinValidationLogs(logs), dir), error =>
     error.code === "INCOMPLETE_REVIEW_EVIDENCE" && failureResult(error).retryable === false);
 });
 

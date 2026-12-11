@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { json, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
-import { credentialFilePaths, credentialFileVariables, findExecutable, providerVariables, PROXY_VARIABLES } from "../../panel-review/scripts/provider-launch.mjs";
+import { credentialFilePaths, credentialFileVariables, findExecutable, HTTP_PROXY_VARIABLES, providerTransport, providerVariables, PROXY_VARIABLES } from "../../panel-review/scripts/provider-launch.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
 // The same cwd/PATH rules are used for capability checks and actual spawn.
@@ -102,8 +102,7 @@ export function resultEnvelope(result) {
 
 const localEnvironment = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
   "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "JAVA_HOME", "GOPATH", "GOENV", "GOCACHE", "GOMODCACHE",
-  "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC", "RUSTFLAGS", "NVM_DIR", "VIRTUAL_ENV", "PYENV_ROOT", "UV_CACHE_DIR",
-  ...PROXY_VARIABLES];
+  "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "RUSTC", "RUSTFLAGS", "NVM_DIR", "VIRTUAL_ENV", "PYENV_ROOT", "UV_CACHE_DIR"];
 const adapterVariables = {
   claude: ["JIG_LAUNCHER_BIN"],
   codex: ["JIG_LAUNCHER_BIN"],
@@ -112,9 +111,15 @@ const adapterVariables = {
 export const bundledProviderBridge = fileURLToPath(new URL("./provider-bridge.mjs", import.meta.url));
 export function commandEnvironment(request, inherited = process.env) {
   const provider = ["review", "adjudicate"].includes(request.role) ? request.assignment.provider : undefined;
-  const stagesCursorEvidence = provider === "cursor" && request.command?.[1] === bundledProviderBridge && request.command[2] === "cursor";
+  const bundled = provider && request.command?.[1] === bundledProviderBridge && request.command[2] === provider;
+  const stagesCursorEvidence = bundled && provider === "cursor";
+  const transport = bundled
+    ? providerTransport(provider, { ...inherited, ...request.environment }, request.assignment.providerOptions).variables
+    : providerVariables[provider] ?? [];
   const names = new Set([...localEnvironment, ...(request.environmentFrom ?? []),
-    ...(providerVariables[provider] ?? []), ...(adapterVariables[provider] ?? []), ...(stagesCursorEvidence ? credentialFileVariables : [])]);
+    ...(provider ? PROXY_VARIABLES : HTTP_PROXY_VARIABLES),
+    ...transport,
+    ...(adapterVariables[provider] ?? []), ...(stagesCursorEvidence ? credentialFileVariables : [])]);
   const environment = gitEnvironment({ ...Object.fromEntries([...names].filter(name => inherited[name] !== undefined).map(name => [name, inherited[name]])),
     ...request.environment, CI: "1" });
   if (stagesCursorEvidence) {

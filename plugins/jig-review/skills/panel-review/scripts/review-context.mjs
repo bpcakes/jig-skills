@@ -1,3 +1,4 @@
+import { readBoundedFile } from "./review-input.mjs";
 import { reviewGuidance } from "./review-brief.mjs";
 
 import { randomBytes } from "node:crypto";
@@ -7,7 +8,6 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readSync,
   readlinkSync,
   realpathSync,
 } from "node:fs";
@@ -298,19 +298,6 @@ function untrackedElement(boundary, displayPath, { kind = null, omitted = null, 
   const attributes = `path=${markupAttribute(displayPath)}${kind ? ` kind=${markupAttribute(kind)}` : ""}`;
   if (omitted != null) return `<${name} ${attributes} omitted=${markupAttribute(omitted)} />`;
   return `<${name} ${attributes}>\n${boundary ? content : escapeMarkup(content)}\n</${name}>`;
-}
-
-function readBoundedFile(fileDescriptor, maximumBytes) {
-  const chunks = [];
-  let totalBytes = 0;
-  while (totalBytes <= maximumBytes) {
-    const chunk = Buffer.alloc(Math.min(16 * 1024, maximumBytes + 1 - totalBytes));
-    const bytesRead = readSync(fileDescriptor, chunk, 0, chunk.length, null);
-    if (bytesRead === 0) break;
-    chunks.push(chunk.subarray(0, bytesRead));
-    totalBytes += bytesRead;
-  }
-  return Buffer.concat(chunks, totalBytes);
 }
 
 async function formatUntrackedFiles(repoRoot, displayPrefix = "", options = {}) {

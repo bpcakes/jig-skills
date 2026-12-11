@@ -120,10 +120,10 @@ function hostPermissions(policy = {}, home, repository) {
 // Compare lexical paths and their real ancestors, including deleted paths
 // and private copies. A case or Unicode spelling difference grants no access.
 function canonicalPath(file) {
-  const absolute = path.resolve(file);
+  const absolute = path.isAbsolute(file) ? file : process.cwd() + path.sep + file;
   for (let ancestor = absolute; ; ancestor = path.dirname(ancestor)) {
     try {
-      return path.join(realpathSync(ancestor), path.relative(ancestor, absolute));
+      return path.join(realpathSync.native(ancestor), path.relative(ancestor, absolute));
     } catch (error) {
       if (!["ENOENT", "ENOTDIR"].includes(error.code) || ancestor === path.dirname(ancestor)) {
         throw setupError("Cannot establish a Cursor evidence source path.");

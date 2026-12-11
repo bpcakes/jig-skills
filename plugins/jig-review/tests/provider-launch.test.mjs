@@ -32,6 +32,22 @@ test("executable resolution skips unusable candidates and continues on PATH", t 
   assert.equal(findExecutable("review", dir, { PATH: bad.join(path.delimiter) }), null);
 });
 
+test("automatic Cursor selection continues past checkout candidates while an explicit override is exact", t => {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-cursor-path-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const installed = path.join(root, "bin");
+  const aliases = path.join(root, "aliases");
+  for (const dir of [repo, installed, aliases]) mkdirSync(dir);
+  const local = path.join(repo, "cursor-agent"), external = path.join(installed, "cursor-agent");
+  for (const file of [local, external]) writeFileSync(file, "", { mode: 0o700 });
+  symlinkSync(local, path.join(aliases, "cursor-agent"));
+  const env = { PATH: [repo, aliases, installed].join(path.delimiter) };
+  assert.equal(resolveCursorExecutable(repo, env).executable, external);
+  assert.equal(resolveCursorExecutable(repo, env, { override: "./cursor-agent" }).executable, local);
+  assert.equal(resolveCursorExecutable(repo, { PATH: repo }), null);
+});
+
 test("saved Cursor grants belong only to the active release in the OS account's installation", async t => {
   const home = realpathSync(mkdtempSync(path.join(tmpdir(), "jig-installed-cursor-")));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -218,4 +234,48 @@ test("the Cursor worker binds profile selectors to their original directory", ()
   const configured = commandEnvironment({ ...request, environment: selectors }, {});
   assert.equal(configured.CURSOR_CONFIG_DIR, "/original/profile");
   assert.equal(configured.XDG_CONFIG_HOME, "/original/checkout/config");
+});
+
+test("the bundled Claude transport carries only the chosen backend through both filters", () => {
+  const cases = [
+    ["CLAUDE_CODE_USE_BEDROCK", { AWS_SESSION_TOKEN: "aws", AWS_PROFILE: "team", AWS_REGION: "us-west-2" }],
+    ["CLAUDE_CODE_USE_VERTEX", { GOOGLE_APPLICATION_CREDENTIALS: "/adc", CLOUD_ML_REGION: "global", ANTHROPIC_VERTEX_PROJECT_ID: "project" }],
+    ["CLAUDE_CODE_USE_FOUNDRY", { ANTHROPIC_FOUNDRY_API_KEY: "azure", ANTHROPIC_FOUNDRY_RESOURCE: "deployment" }],
+  ];
+  const backends = Object.assign({}, ...cases.map(([, settings]) => settings));
+  for (const [selector, settings] of cases) {
+    const inherited = { ...backends, [selector]: "1", ANTHROPIC_API_KEY: "other-account", UNRELATED: "private" };
+    const request = { role: "review", command: [process.execPath, bundledProviderBridge, "claude"], assignment: { provider: "claude" } };
+    const worker = commandEnvironment(request, inherited);
+    assert.deepEqual(childEnvironment(worker, {}, "claude"), { [selector]: "1", ...settings });
+    for (const options of [{ launcher: "auto" }, { configDir: "/selected" }]) {
+      const account = commandEnvironment({ ...request, assignment: { ...request.assignment, providerOptions: options } }, inherited);
+      assert.deepEqual(childEnvironment(account, {}, "claude", options), {});
+    }
+    const custom = commandEnvironment({ ...request, command: ["custom"] }, inherited);
+    for (const name of Object.keys(settings)) assert.equal(custom[name], undefined);
+  }
+});
+
+test("ambiguous Claude routing reaches the adapter without a fallback account", () => {
+  const inherited = { CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_USE_VERTEX: "1", AWS_SESSION_TOKEN: "private", ANTHROPIC_API_KEY: "other" };
+  const request = { role: "review", command: [process.execPath, bundledProviderBridge, "claude"], assignment: { provider: "claude" } };
+  const worker = commandEnvironment(request, inherited);
+  assert.equal(worker.AWS_SESSION_TOKEN, undefined);
+  assert.equal(worker.ANTHROPIC_API_KEY, undefined);
+  assert.throws(() => childEnvironment(worker, {}, "claude"), error => error.retryable === false && /Multiple Claude cloud backends/.test(error.message));
+  assert.equal(childEnvironment({ CLAUDE_CODE_USE_VERTEX: "true" }, {}, "claude").CLAUDE_CODE_USE_VERTEX, "1");
+});
+
+test("catch-all proxy routing is scoped to review or explicitly named by another role", () => {
+  const env = { ALL_PROXY: "http://account:fixture@proxy", all_proxy: "http://proxy", HTTPS_PROXY: "http://tls" };
+  for (const role of ["review", "adjudicate", "validate", "repair", "triage"]) {
+    const request = { role, assignment: { provider: "codex" } };
+    const worker = commandEnvironment(request, env);
+    assert.equal(worker.HTTPS_PROXY, env.HTTPS_PROXY);
+    for (const name of ["ALL_PROXY", "all_proxy"]) {
+      assert.equal(worker[name], ["review", "adjudicate"].includes(role) ? env[name] : undefined);
+      assert.equal(commandEnvironment({ ...request, environmentFrom: [name] }, env)[name], env[name]);
+    }
+  }
 });

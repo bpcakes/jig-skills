@@ -10,7 +10,7 @@ import { requireCompleteCapture, ReviewEvidence, reviewResult, sweepStaleEvidenc
 import { normalizeExcludePaths } from "./review-exclusions.mjs";
 import { gitEnvironment } from "./git-environment.mjs";
 import { isWithin, tailBuffer } from "./git-runtime.mjs";
-import { childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
+import { CLAUDE_CREDENTIAL_VARIABLES as CREDENTIAL_VARIABLES, childEnvironment, normalizeLauncher, resolveProviderLaunch } from "./provider-launch.mjs";
 import { channelEnvironment, verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { openTranscript } from "./review-transcript.mjs";
 
@@ -37,7 +37,6 @@ const MAX_ERROR_LOG_CHARACTERS = 4 * 1024;
 // Environment credentials Claude Code prefers over a config directory's stored
 // login. When a home is selected explicitly, by launcher or --config-dir, they
 // would authenticate and charge a different account, so they are removed.
-const CREDENTIAL_VARIABLES = Object.freeze(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
 
 function normalizeFileAccess(value = "restricted") {
   const normalized = String(value).trim().toLowerCase();
@@ -376,17 +375,7 @@ async function runClaudeReview(options, dependencies = {}) {
         ...channelEnvironment(options.orchestrationChannel),
         ...(launch.launcher !== "none" && (dependencies.claudeBin || process.env.JIG_CLAUDE_BIN) ? { JIG_CLAUDE_BIN: claudeBin } : {}),
         ...(options.configDir == null ? {} : { CLAUDE_CONFIG_DIR: options.configDir }),
-        ...(options.launcher !== "none" || options.configDir != null
-          // Inherited credentials or provider routing must not bypass the selected subscription.
-          ? {
-            ...Object.fromEntries(CREDENTIAL_VARIABLES.map((name) => [name, null])),
-            ANTHROPIC_BASE_URL: null,
-            CLAUDE_CODE_USE_BEDROCK: null,
-            CLAUDE_CODE_USE_VERTEX: null,
-            CLAUDE_CODE_USE_FOUNDRY: null,
-          }
-          : {}),
-      }, "claude")),
+      }, "claude", options)),
     }).catch((error) => { throw claudeFailure(error, stream ? { stdout: tail, stream } : {}); });
     await verifyScopeFingerprint(options, initialFingerprint.fingerprint, deadlineAt, signal);
     const report = parseClaudeResult(stream ? tail : result.stdout, { stream });

@@ -606,10 +606,21 @@ test("a Jig launcher wraps the Claude command, forwards its arguments, and exclu
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], undefined, `${name} must not override --config-dir`);
   for (const name of cloudProviderVariables) assert.equal(captured.env[name], undefined, `${name} must not bypass --config-dir`);
   assert.equal(captured.env.ANTHROPIC_BASE_URL, undefined);
+  // Multiple active cloud backends are ambiguous only for a direct launch.
+  await assert.rejects(runClaudeReview(parse([]), { claudeBin: fakeJig }), /Multiple Claude cloud backends/);
+  for (const selector of cloudProviderVariables) delete process.env[selector];
   await runClaudeReview(parse([]), { claudeBin: fakeJig });
   captured = JSON.parse(readFileSync(capturePath, "utf8"));
   for (const name of CREDENTIAL_VARIABLES) assert.equal(captured.env[name], `inherited-${name}`, `${name} is the environment's own account without a selection`);
-  for (const name of cloudProviderVariables) assert.equal(captured.env[name], undefined, `${name} is outside the provider allowlist`);
+  for (const selector of cloudProviderVariables) {
+    process.env[selector] = "1";
+    await runClaudeReview(parse([]), { claudeBin: fakeJig });
+    const direct = JSON.parse(readFileSync(capturePath, "utf8"));
+    assert.equal(direct.env[selector], "1");
+    assert.equal(direct.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(direct.env.ANTHROPIC_BASE_URL, undefined);
+    delete process.env[selector];
+  }
   assert.equal(captured.env.ANTHROPIC_BASE_URL, "https://gateway.example.invalid", "a plain launch retains its gateway and credentials together");
 });
 

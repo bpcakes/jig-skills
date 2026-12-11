@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { pinReviewFile, readPinnedFile } from "./review-input.mjs";
 import { fileURLToPath } from 'node:url';
 
 export const causalGuidance = `Assess the intended behavior as well as defects in changed lines. Trace each supplied requirement to implementation and relevant coverage; report satisfied, unmet, or uncertain with evidence. Unknown intent is a question, not an invented requirement.
@@ -11,7 +12,11 @@ Separate demonstrated defects from supporting test/documentation obligations. A 
 export function readBrief(file, expectedHash) {
   if (!file && !expectedHash) return null;
   if (!file) throw new Error('A task brief path is required with its hash.');
-  const bytes = readFileSync(file);
+  return readPinnedBrief(pinReviewFile(file), expectedHash);
+}
+
+export function readPinnedBrief(file, expectedHash) {
+  const bytes = readPinnedFile(file, 64 * 1024);
   if (bytes.length > 64 * 1024) throw new Error('Task brief exceeds 64 KiB.');
   const hash = createHash('sha256').update(bytes).digest('hex');
   if (expectedHash != null && expectedHash !== hash) throw new Error('TASK_BRIEF_CHANGED: task brief hash mismatch.');

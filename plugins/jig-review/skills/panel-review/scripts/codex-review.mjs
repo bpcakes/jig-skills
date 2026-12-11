@@ -15,7 +15,7 @@ import { CHANNEL_SETTINGS, channelEnvironment, verifiedReadOnlyChannel } from ".
 import { openTranscript } from "./review-transcript.mjs";
 import {
   MISSING_CREDENTIALS,
-  prepareSessionHome,
+  sessionCredentials,
   ambientSkills,
   instructionsLoaded,
   isolate,
@@ -321,10 +321,15 @@ async function prepareLaunch(options, scope, directory, dependencies, deadlineAt
   const args = buildCodexArgs(options, scope, path.join(directory, LAST_MESSAGE_FILE));
   if (options.launcher === "none") {
     const sourceHome = path.resolve(scope.repoRoot, process.env.CODEX_HOME || path.join(process.env.HOME, ".codex"));
-    const credentials = prepareSessionHome(sourceHome, privateHome, {
-      orchestrationChannel: options.orchestrationChannel, environment: process.env,
-      repositories: [...new Set([scope.repoRoot, options.sourceRepository ?? scope.repoRoot])],
+    const config = { orchestrationChannel: Boolean(options.orchestrationChannel),
+      repositories: [...new Set([scope.repoRoot, options.sourceRepository ?? scope.repoRoot])] };
+    const prepared = await runCommand(process.execPath, [SESSION_SCRIPT, "--prepare-home", sourceHome, privateHome, JSON.stringify(config)], {
+      env: {}, label: "Codex home preparation", signal, timeoutMs: remainingAdapterTime(deadlineAt),
+    }).catch(error => {
+      if (error.stderr) error.providerError = error.stderr;
+      throw error;
     });
+    const credentials = sessionCredentials(JSON.parse(prepared.stdout), process.env);
     return { command: process.execPath, args: [SESSION_SCRIPT, codexBin, ...args],
       overrides: { CODEX_HOME: privateHome, ...credentials } };
   }
