@@ -16,6 +16,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { assertScopeMatchesFingerprint } from "../skills/panel-review/scripts/adapter-runtime.mjs";
+import { collectReviewContext, resolveScope } from "../skills/panel-review/scripts/review-context.mjs";
 import { captureFingerprint, runGit as runFingerprintGit } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 
 const fingerprintScript = fileURLToPath(new URL(
@@ -466,4 +468,265 @@ test("repository directory name with a trailing space is preserved during captur
   const capture = await captureFingerprint({ cwd: repo, scope: "working-tree" });
   assert.equal(capture.complete, true);
   assert.equal(path.basename(capture.repoRoot), "repo ");
+});
+
+test("direct capture rejects invalid scope, preserves plain abort reasons, and handles symlink/ENOTDIR gitlink ancestors", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-fp-edge-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const outside = path.join(root, "outside");
+  mkdirSync(repo); mkdirSync(outside);
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "a.txt"), "1\n");
+  git(repo, ["add", "."]); git(repo, ["commit", "-qm", "init"]);
+  const head = git(repo, ["rev-parse", "HEAD"]);
+
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "auto", base: "HEAD" }),
+    /--scope must be working-tree or branch/,
+  );
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "branch" }),
+    /Branch scope requires --base/,
+  );
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "branch", base: "HEAD", includeWorkingTree: "false" }),
+    /--include-working-tree must be a boolean/,
+  );
+
+  // Plain Error abort reason propagates by identity, and a non-Error string abort normalizes to cancelled Error.
+  writeFileSync(path.join(repo, "blob.bin"), Buffer.alloc(1024 * 1024, 2));
+  const originalCreateReadStream = fs.createReadStream;
+  const plainController = new AbortController();
+  const plainReason = new Error("plain caller abort");
+  fs.createReadStream = (...args) => {
+    const stream = originalCreateReadStream(...args);
+    queueMicrotask(() => plainController.abort(plainReason));
+    return stream;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.createReadStream = originalCreateReadStream; syncBuiltinESMExports(); });
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "working-tree", signal: plainController.signal }),
+    (error) => error === plainReason,
+  );
+  const stringController = new AbortController();
+  fs.createReadStream = (...args) => {
+    const stream = originalCreateReadStream(...args);
+    queueMicrotask(() => stringController.abort("stop"));
+    return stream;
+  };
+  syncBuiltinESMExports();
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "working-tree", signal: stringController.signal }),
+    (error) => error instanceof Error && error.cancelled === true,
+  );
+  fs.createReadStream = originalCreateReadStream;
+  syncBuiltinESMExports();
+  rmSync(path.join(repo, "blob.bin"));
+
+  // Multi-component symlink ancestor records submodule-symlink-ancestor without traversing outside.
+  const extSub = path.join(outside, "b", "sub");
+  mkdirSync(extSub, { recursive: true });
+  git(extSub, ["init", "-q", "-b", "main"]);
+  git(extSub, ["config", "user.name", "Test"]); git(extSub, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(extSub, "secret.txt"), "x\n");
+  git(extSub, ["add", "."]); git(extSub, ["commit", "-qm", "ext"]);
+  writeFileSync(path.join(extSub, "outside-untracked.txt"), "must-not-appear\n");
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${git(extSub, ["rev-parse", "HEAD"])},a/b/sub`]);
+  symlinkSync(outside, path.join(repo, "a"));
+  const viaSymlink = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(viaSymlink.complete, false);
+  assert.equal(viaSymlink.submoduleCount, 0);
+  assert.deepEqual(viaSymlink.dirtySubmodulePaths, []);
+  assert.ok(!viaSymlink.workingTreePathsAbsentFromIndex.some((entry) => entry.includes("outside-untracked")));
+  assert.ok(viaSymlink.issues.some((issue) => issue.path === "a/b/sub" && issue.reason === "submodule-symlink-ancestor"));
+
+  // Non-directory ancestor (ENOTDIR) records submodule-path-not-directory instead of throwing.
+  rmSync(path.join(repo, "a"));
+  writeFileSync(path.join(repo, "a"), "regular-file\n");
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${head},a/b/sub`]);
+  const viaFile = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(viaFile.complete, false);
+  assert.ok(viaFile.issues.some((issue) => issue.path === "a/b/sub" && issue.reason === "submodule-path-not-directory"));
+
+  // Unreadable ancestor (EACCES) records submodule-unreadable instead of aborting capture (non-root only).
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    rmSync(path.join(repo, "a"));
+    mkdirSync(path.join(repo, "a", "b"), { recursive: true });
+    chmodSync(path.join(repo, "a"), 0o000);
+    t.after(() => { try { chmodSync(path.join(repo, "a"), 0o700); } catch {} });
+    const unreadable = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+    chmodSync(path.join(repo, "a"), 0o700);
+    assert.equal(unreadable.complete, false);
+    assert.ok(unreadable.issues.some((issue) => issue.path === "a/b/sub" && issue.reason === "submodule-unreadable"));
+  }
+});
+
+test("ordinary tracked files never follow symlink ancestors and handle dir-to-file replacement cleanly", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-fp-symfile-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const outside = path.join(root, "outside");
+  mkdirSync(path.join(repo, "dir"), { recursive: true });
+  mkdirSync(outside);
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "dir", "file.txt"), "tracked\n");
+  git(repo, ["add", "."]); git(repo, ["commit", "-qm", "init"]);
+
+  // Replace tracked dir with a symlink pointing outside; outside/file.txt bytes must not affect the fingerprint.
+  writeFileSync(path.join(outside, "file.txt"), "secret-v1\n");
+  rmSync(path.join(repo, "dir"), { recursive: true, force: true });
+  symlinkSync(outside, path.join(repo, "dir"));
+  const first = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(first.complete, true);
+  writeFileSync(path.join(outside, "file.txt"), "secret-v2-different-length\n");
+  const second = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(second.complete, true);
+  assert.equal(second.fingerprint, first.fingerprint);
+
+  // Replace dir with a regular file (ENOTDIR on dir/file.txt) — still complete.
+  rmSync(path.join(repo, "dir"));
+  writeFileSync(path.join(repo, "dir"), "now-a-file\n");
+  const replaced = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(replaced.complete, true);
+  assert.equal(replaced.hasChanges, true);
+});
+
+test("assume-unchanged and skip-worktree edits are detected while absent sparse entries stay clean", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-fp-flags-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  mkdirSync(repo);
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "assumed.txt"), "one\n");
+  writeFileSync(path.join(repo, "sparse.txt"), "two\n");
+  git(repo, ["add", "."]); git(repo, ["commit", "-qm", "init"]);
+  const base = git(repo, ["rev-parse", "HEAD"]);
+
+  // Clean assume-unchanged and absent skip-worktree remain clean and complete.
+  git(repo, ["update-index", "--assume-unchanged", "assumed.txt"]);
+  git(repo, ["update-index", "--skip-worktree", "sparse.txt"]);
+  rmSync(path.join(repo, "sparse.txt"));
+  const clean = await captureFingerprint({ cwd: repo, scope: "branch", base });
+  assert.equal(clean.complete, true);
+  assert.equal(clean.checkoutClean, true);
+
+  // Editing an assume-unchanged file changes the fingerprint and marks the checkout dirty for committed-only branch scope.
+  const cleanScope = await resolveScope({ cwd: repo, scope: "branch", base });
+  writeFileSync(path.join(repo, "assumed.txt"), "hidden-edit\n");
+  const dirtyAssumed = await captureFingerprint({ cwd: repo, scope: "branch", base });
+  assert.equal(dirtyAssumed.complete, true);
+  assert.equal(dirtyAssumed.checkoutClean, false);
+  assert.notEqual(dirtyAssumed.fingerprint, clean.fingerprint);
+  assert.throws(() => assertScopeMatchesFingerprint(cleanScope, dirtyAssumed), /clean checkout/);
+
+  // Restoring assumed.txt and placing a modified skip-worktree file on disk is also detected.
+  writeFileSync(path.join(repo, "assumed.txt"), "one\n");
+  writeFileSync(path.join(repo, "sparse.txt"), "hidden-sparse-edit\n");
+  const dirtySparse = await captureFingerprint({ cwd: repo, scope: "branch", base });
+  assert.equal(dirtySparse.complete, true);
+  assert.equal(dirtySparse.checkoutClean, false);
+  assert.notEqual(dirtySparse.fingerprint, clean.fingerprint);
+  assert.throws(() => assertScopeMatchesFingerprint(cleanScope, dirtySparse), /clean checkout/);
+});
+
+test("capped submodule inventory sort, submodule abort propagation, diff.ignoreSubmodules=all, and branch error precedence", async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "jig-fp-sub-edge-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const remote = path.join(root, "remote");
+  const repo = path.join(root, "repo");
+  mkdirSync(remote); mkdirSync(repo);
+  git(remote, ["init", "-q", "-b", "main"]);
+  git(remote, ["config", "user.name", "Test"]); git(remote, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(remote, "f.txt"), "v1\n");
+  git(remote, ["add", "."]); git(remote, ["commit", "-qm", "v1"]);
+
+  git(repo, ["init", "-q", "-b", "main"]);
+  git(repo, ["config", "user.name", "Test"]); git(repo, ["config", "user.email", "t@e.invalid"]);
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, "m"]);
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", remote, "m-1"]);
+  git(repo, ["commit", "-qm", "add submodules"]);
+  const base = git(repo, ["rev-parse", "HEAD"]);
+
+  // Committed gitlink-only change is still visible even with diff.ignoreSubmodules=all.
+  git(path.join(repo, "m"), ["config", "user.name", "Test"]);
+  git(path.join(repo, "m"), ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(repo, "m", "f.txt"), "v2\n");
+  git(path.join(repo, "m"), ["add", "."]);
+  git(path.join(repo, "m"), ["commit", "-qm", "v2"]);
+  git(repo, ["add", "m"]);
+  git(repo, ["commit", "-qm", "bump m"]);
+  git(repo, ["config", "diff.ignoreSubmodules", "all"]);
+  const branchFp = await captureFingerprint({ cwd: repo, scope: "branch", base });
+  assert.equal(branchFp.hasChanges, true);
+  const branchScope = await resolveScope({ cwd: repo, scope: "branch", base });
+  const branchCtx = await collectReviewContext(branchScope);
+  assert.match(branchCtx.text, /^M\tm$/m);
+
+  // Hidden dirty submodule (submodule.<name>.ignore=dirty): resolveScope passes, captureFingerprint sets checkoutClean:false, and assertScopeMatchesFingerprint refuses it.
+  git(repo, ["config", "submodule.m.ignore", "dirty"]);
+  writeFileSync(path.join(repo, "m", "f.txt"), "dirty-hidden\n");
+  const hiddenScope = await resolveScope({ cwd: repo, scope: "branch", base });
+  const hiddenFp = await captureFingerprint({ cwd: repo, scope: "branch", base });
+  assert.equal(hiddenFp.complete, true);
+  assert.equal(hiddenFp.checkoutClean, false);
+  assert.throws(() => assertScopeMatchesFingerprint(hiddenScope, hiddenFp), /clean checkout/);
+  git(path.join(repo, "m"), ["checkout", "--", "f.txt"]);
+  git(repo, ["config", "--unset", "submodule.m.ignore"]);
+
+  // Plain Error abort during hashing inside a submodule propagates by identity.
+  writeFileSync(path.join(repo, "m-1", "big.bin"), Buffer.alloc(1024 * 1024, 3));
+  const originalCreateReadStream = fs.createReadStream;
+  const subController = new AbortController();
+  const subReason = new Error("submodule plain abort");
+  fs.createReadStream = (filePath, ...rest) => {
+    const stream = originalCreateReadStream(filePath, ...rest);
+    if (String(filePath).includes("big.bin")) queueMicrotask(() => subController.abort(subReason));
+    return stream;
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.createReadStream = originalCreateReadStream; syncBuiltinESMExports(); });
+  await assert.rejects(
+    captureFingerprint({ cwd: repo, scope: "working-tree", signal: subController.signal }),
+    (error) => error === subReason,
+  );
+  fs.createReadStream = originalCreateReadStream;
+  syncBuiltinESMExports();
+  rmSync(path.join(repo, "m-1", "big.bin"));
+
+  // Restored capped inventory sort: 255 root files + m/a and m-1/a -> m-1/a sorts before m/a and takes slot 256.
+  for (let i = 0; i < 255; i += 1) writeFileSync(path.join(repo, `r${String(i).padStart(3, "0")}.txt`), "x\n");
+  writeFileSync(path.join(repo, "m", "a"), "x\n");
+  writeFileSync(path.join(repo, "m-1", "a"), "x\n");
+  const capped = await captureFingerprint({ cwd: repo, scope: "working-tree" });
+  assert.equal(capped.workingTreePathsAbsentFromIndexCount, 257);
+  assert.equal(capped.workingTreePathsAbsentFromIndexTruncated, true);
+  assert.equal(capped.workingTreePathsAbsentFromIndex.length, 256);
+  assert.ok(capped.workingTreePathsAbsentFromIndex.includes("m-1/a"));
+  assert.ok(!capped.workingTreePathsAbsentFromIndex.includes("m/a"));
+
+  // Branch error precedence: unrelated histories + malformed base .reviewignore.
+  const precRepo = path.join(root, "prec");
+  mkdirSync(precRepo);
+  git(precRepo, ["init", "-q", "-b", "main"]);
+  git(precRepo, ["config", "user.name", "Test"]); git(precRepo, ["config", "user.email", "t@e.invalid"]);
+  writeFileSync(path.join(precRepo, ".reviewignore"), "*.tmp\n");
+  git(precRepo, ["add", "."]); git(precRepo, ["commit", "-qm", "bad policy"]);
+  const unrelatedBase = git(precRepo, ["rev-parse", "HEAD"]);
+  git(precRepo, ["checkout", "--orphan", "other", "-q"]);
+  git(precRepo, ["rm", "-rfq", "."]);
+  writeFileSync(path.join(precRepo, "clean.txt"), "ok\n");
+  git(precRepo, ["add", "."]); git(precRepo, ["commit", "-qm", "orphan"]);
+  await assert.rejects(
+    captureFingerprint({ cwd: precRepo, scope: "branch", base: unrelatedBase }),
+    /glob patterns and backslashes are not supported/,
+  );
+  await assert.rejects(
+    resolveScope({ cwd: precRepo, scope: "branch", base: unrelatedBase }),
+    (error) => error.exitCode === 1 && /git exited with 1/.test(error.message),
+  );
 });

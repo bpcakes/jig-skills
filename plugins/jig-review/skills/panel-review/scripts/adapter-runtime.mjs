@@ -20,6 +20,11 @@ function assertScopeMatchesFingerprint(scope, fingerprint) {
       || JSON.stringify(scope.excludePaths ?? []) !== JSON.stringify(fingerprint.excludePaths ?? [])) {
     throw Object.assign(new Error("Review evidence scope does not match the pinned fingerprint."), { scopeChanged: true });
   }
+  if (scope.scope === "branch" && !scope.includeWorkingTree && fingerprint.checkoutClean !== true) {
+    throw new Error(
+      "Branch scope requires a clean checkout so repository tools match the pinned HEAD. Clean the checkout or use --include-working-tree to review branch and local changes together.",
+    );
+  }
 }
 
 function adapterTimeoutError(message = "adapter exceeded its overall deadline") {

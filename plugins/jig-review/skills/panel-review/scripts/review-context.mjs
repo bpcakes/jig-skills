@@ -16,15 +16,15 @@ import { StringDecoder } from "node:string_decoder";
 import {
   MAX_METADATA_BYTES,
   gitText,
+  inspectScope,
   isWithin,
   parseGitlinks,
-  readFileAtRevision,
   registeredSubmodulePaths,
   remainingTimeout,
-  resolveHeadOid,
   runCommand,
   runGitCommand as runGit,
   sameFileState,
+  scopeLabel,
   splitNull,
 } from "./git-runtime.mjs";
 import { createGitlinkCapture } from "./gitlink-capture.mjs";
@@ -32,7 +32,6 @@ import { singleLine } from "./review-evidence.mjs";
 import {
   exclusionsForSubtree,
   gitPathspec,
-  resolveReviewExclusions,
 } from "./review-exclusions.mjs";
 
 const MAX_CONTEXT_BYTES = 768 * 1024;
@@ -503,7 +502,7 @@ async function collectWorkingTreeRepository(context, repoRoot, label, options = 
   const shared = ["--no-ext-diff", "--no-textconv", "--find-renames"];
   const staged = await boundedDiff(
     repoRoot,
-    ["diff", "--cached", "--submodule=diff", ...shared, ...pathspec],
+    ["diff", "--cached", "--ignore-submodules=none", "--submodule=diff", ...shared, ...pathspec],
     { ...options, evidenceTitle: `${label} staged diff` },
   );
   const unstaged = await boundedDiff(
@@ -701,96 +700,12 @@ async function collectSubmoduleContexts(
 }
 
 async function resolveScope(options, runtime = {}) {
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
-  const gitOptions = { deadlineAt: runtime.deadlineAt, signal: runtime.signal };
-  const repoRoot = await gitText(
-    options.cwd,
-    ["rev-parse", "--show-toplevel"],
-    gitOptions,
+  const inspected = await inspectScope(
+    options,
+    { deadlineAt: runtime.deadlineAt, signal: runtime.signal },
+    { requireCleanBranch: true },
   );
-  const headOid = await resolveHeadOid(repoRoot, gitOptions);
-  if (options.scope === "working-tree") {
-    const exclusions = await resolveReviewExclusions({
-      revision: headOid,
-      explicitPaths: options.excludePaths,
-      readFileAtRevision: (revision, filePath) => readFileAtRevision(
-        repoRoot,
-        revision,
-        filePath,
-        gitOptions,
-      ),
-    });
-    return {
-      scope: "working-tree",
-      repoRoot,
-      headOid,
-      baseOid: null,
-      mergeBaseOid: null,
-      ...exclusions,
-      label: headOid ? `working tree at ${headOid}` : "working tree with unborn HEAD",
-    };
-  }
-
-  if (!headOid) {
-    throw new Error(
-      "Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.",
-    );
-  }
-
-  if (!options.includeWorkingTree) {
-    let status;
-    try {
-      status = await gitText(
-        repoRoot,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        gitOptions,
-      );
-    } catch (error) {
-      if (error.outputLimit) {
-        throw new Error("Branch scope requires a clean checkout, but status exceeded the verification limit.");
-      }
-      throw error;
-    }
-    if (status) {
-      throw new Error(
-        "Branch scope requires a clean checkout so repository tools match the pinned HEAD. Clean the checkout or use --include-working-tree to review branch and local changes together.",
-      );
-    }
-  }
-
-  const baseOid = await gitText(repoRoot, [
-    "rev-parse",
-    "--verify",
-    "--end-of-options",
-    `${options.base}^{commit}`,
-  ], gitOptions);
-  const mergeBaseOid = await gitText(
-    repoRoot,
-    ["merge-base", headOid, baseOid],
-    gitOptions,
-  );
-  const exclusions = await resolveReviewExclusions({
-    revision: baseOid,
-    explicitPaths: options.excludePaths,
-    readFileAtRevision: (revision, filePath) => readFileAtRevision(
-      repoRoot,
-      revision,
-      filePath,
-      gitOptions,
-    ),
-  });
-  return {
-    scope: "branch",
-    repoRoot,
-    headOid,
-    baseOid,
-    mergeBaseOid,
-    includeWorkingTree: options.includeWorkingTree ?? false,
-    ...exclusions,
-    label: `branch changes ${mergeBaseOid}..${headOid} (base ${baseOid})${options.includeWorkingTree ? " plus staged, unstaged, untracked, and initialized submodule changes" : ""}`,
-  };
+  return { ...inspected, label: scopeLabel(inspected) };
 }
 
 async function collectReviewContext(scope, options = {}) {
@@ -820,6 +735,7 @@ async function collectReviewContext(scope, options = {}) {
         "diff",
         "--name-status",
         "--no-renames",
+        "--ignore-submodules=none",
         range,
         ...gitPathspec(options.excludePaths),
       ],
@@ -832,6 +748,7 @@ async function collectReviewContext(scope, options = {}) {
       "diff",
       "--no-ext-diff",
       "--no-textconv",
+      "--ignore-submodules=none",
       "--submodule=diff",
       "--find-renames",
       range,

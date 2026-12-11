@@ -15,11 +15,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   gitText as runGitText,
+  inspectScope,
   parseGitlinks,
-  readFileAtRevision as readGitFileAtRevision,
   registeredSubmodulePaths as readRegisteredSubmodulePaths,
   remainingTimeout,
-  resolveHeadOid as readHeadOid,
   runGitCommand,
   sameFileState,
   splitNull,
@@ -28,7 +27,6 @@ import {
   exclusionsForSubtree,
   gitPathspec,
   normalizeExcludePaths,
-  resolveReviewExclusions,
 } from "./review-exclusions.mjs";
 import { installSignalCancellation } from "./signal-cancellation.mjs";
 
@@ -118,10 +116,6 @@ async function runGit(cwd, args, deadlineAt, signal = null) {
 }
 
 const gitText = (cwd, args, deadlineAt, signal = null) => runGitText(cwd, args, fingerprintGitOptions(deadlineAt, signal));
-const readFileAtRevision = (repoRoot, revision, filePath, deadlineAt, signal = null) => readGitFileAtRevision(
-  repoRoot, revision, filePath, fingerprintGitOptions(deadlineAt, signal),
-);
-const resolveHeadOid = (repoRoot, deadlineAt, signal = null) => readHeadOid(repoRoot, fingerprintGitOptions(deadlineAt, signal));
 
 function hashField(hash, label, value) {
   hash.update(label, "utf8");
@@ -148,14 +142,29 @@ function childRepositoryPath(repoRoot, relativePath) {
 }
 
 function repositoryPathKey(filePath) {
-  if (Buffer.isBuffer(filePath)) return `raw:${filePath.toString("hex")}`;
-  return realpathSync(filePath, { encoding: "buffer" }).toString("hex");
+  return realpathSync.native(filePath, { encoding: "buffer" }).toString("hex");
 }
 
-function trimLineEnding(buffer) {
+function isStrictlyWithinBuffer(child, parent) {
+  if (parent.length === 1 && parent[0] === 0x2f) return child.length > 1 && child[0] === 0x2f;
+  return child.length > parent.length
+    && child.subarray(0, parent.length).equals(parent)
+    && child[parent.length] === 0x2f;
+}
+
+function trimSingleLineEnding(buffer) {
   let end = buffer.length;
-  while (end > 0 && (buffer[end - 1] === 10 || buffer[end - 1] === 13)) end -= 1;
+  if (end > 0 && buffer[end - 1] === 10) {
+    end -= 1;
+    if (end > 0 && buffer[end - 1] === 13) end -= 1;
+  }
   return buffer.subarray(0, end);
+}
+
+function normalizeAbortError(signal, fallbackMessage = "fingerprint capture cancelled") {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : Object.assign(new Error(fallbackMessage), { cancelled: true });
 }
 
 function changedFileError() {
@@ -173,7 +182,7 @@ function pathIssueReason(error) {
   return "file-read-failed";
 }
 
-async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
+async function hashFile(filePath, expectedStat, deadlineAt, signal = null, { gitBlobAlgorithm = null } = {}) {
   const remaining = assertWithinDeadline(deadlineAt);
   return await new Promise((resolve, reject) => {
     let fileDescriptor;
@@ -193,6 +202,9 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
     }
     const stream = createReadStream(filePath, { fd: fileDescriptor, autoClose: false });
     const contentHash = createHash("sha256");
+    const blobHash = gitBlobAlgorithm ? createHash(gitBlobAlgorithm) : null;
+    if (blobHash) blobHash.update(`blob ${expectedStat.size}\0`);
+    let bytesRead = 0;
     let closed = false;
     const closeFile = () => {
       if (closed) return;
@@ -210,9 +222,7 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
       closed = true;
       stream.destroy(error);
     };
-    const handleAbort = () => abandon(signal.reason instanceof Error
-      ? signal.reason
-      : Object.assign(new Error("fingerprint capture cancelled"), { cancelled: true }));
+    const handleAbort = () => abandon(normalizeAbortError(signal));
     const timer = setTimeout(
       () => abandon(deadlineError()),
       remaining,
@@ -223,7 +233,9 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
         abandon(deadlineError());
         return;
       }
+      bytesRead += chunk.length;
       contentHash.update(chunk);
+      blobHash?.update(chunk);
     });
     stream.on("error", (error) => {
       clearTimeout(timer);
@@ -236,10 +248,11 @@ async function hashFile(filePath, expectedStat, deadlineAt, signal = null) {
       signal?.removeEventListener("abort", handleAbort);
       try {
         const finalStat = fstatSync(fileDescriptor);
-        if (!sameFileState(expectedStat, finalStat)) {
+        if (!sameFileState(expectedStat, finalStat) || bytesRead !== expectedStat.size) {
           throw changedFileError();
         }
-        resolve(contentHash.digest());
+        const digest = contentHash.digest();
+        resolve(blobHash ? { digest, blobOid: blobHash.digest("hex") } : digest);
       } catch (error) {
         reject(error);
       } finally {
@@ -265,9 +278,20 @@ async function hashPathStates(
     hashField(hash, `${label}-path`, relativePath);
     let stat;
     try {
+      const ancestorState = inspectAncestorsBuffer(repoRoot, relativePath);
+      if (ancestorState !== "ok") {
+        hashField(hash, `${label}-kind`, Buffer.from("deleted"));
+        if (label === "untracked") {
+          issues.push({
+            path: displayRawPath(relativePath),
+            reason: "changed-during-capture",
+          });
+        }
+        continue;
+      }
       stat = lstatSync(filePath);
     } catch (error) {
-      if (error?.code === "ENOENT") {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
         hashField(hash, `${label}-kind`, Buffer.from("deleted"));
         if (label === "untracked") {
           issues.push({
@@ -301,6 +325,7 @@ async function hashPathStates(
         hashField(hash, `${label}-content-sha256`, digest);
       } catch (error) {
         if (error.timedOut || error.cancelled) throw error;
+        if (signal?.aborted) throw error === signal.reason ? error : normalizeAbortError(signal);
         const reason = pathIssueReason(error);
         hashField(hash, `${label}-issue`, Buffer.from(reason));
         issues.push({ path: displayRawPath(relativePath), reason });
@@ -333,8 +358,14 @@ function displayRawPath(rawPath) {
     : decoded;
 }
 
-function createPathInventory() {
-  return { paths: [], count: 0, jsonBytes: 4, truncated: false };
+const INVENTORY_KEYS = Object.freeze([
+  "workingTreePathsDifferingFromIndex",
+  "workingTreePathsAbsentFromIndex",
+  "dirtySubmodulePaths",
+]);
+
+function createInventoryGroup() {
+  return Object.fromEntries(INVENTORY_KEYS.map((key) => [key, { paths: [], count: 0, jsonBytes: 4, truncated: false }]));
 }
 
 function retainPath(inventory, displayPath) {
@@ -354,21 +385,185 @@ function addPath(inventory, displayPath) {
   retainPath(inventory, displayPath);
 }
 
-function mergePathInventory(inventory, child, prefix = "") {
-  inventory.count += child.count;
-  inventory.truncated ||= child.truncated;
-  for (const childPath of child.paths) {
-    retainPath(inventory, prefix ? `${prefix}/${childPath}` : childPath);
+function mergeInventoryGroup(target, source, prefix = "") {
+  for (const key of INVENTORY_KEYS) {
+    const child = source[key] && !Array.isArray(source[key])
+      ? source[key]
+      : { paths: source[key], count: source[`${key}Count`], truncated: source[`${key}Truncated`] };
+    const inventory = target[key];
+    inventory.count += child.count;
+    inventory.truncated ||= child.truncated;
+    for (const childPath of child.paths) {
+      retainPath(inventory, prefix ? `${prefix}/${childPath}` : childPath);
+    }
   }
 }
 
-function finishPathInventory(inventory) {
-  inventory.paths.sort();
-  return {
-    paths: inventory.paths,
-    count: inventory.count,
-    truncated: inventory.truncated || inventory.paths.length !== inventory.count,
+function serializeInventoryGroup(group, complete) {
+  const finished = Object.fromEntries(INVENTORY_KEYS.map((key) => {
+    const inv = group[key];
+    inv.paths.sort();
+    return [key, { paths: inv.paths, count: inv.count, truncated: inv.truncated || inv.paths.length !== inv.count }];
+  }));
+  const output = {
+    pathInventoryComplete: complete && INVENTORY_KEYS.every((key) => !finished[key].truncated),
+    pathInventoryLimits: PATH_INVENTORY_LIMITS,
   };
+  for (const key of INVENTORY_KEYS) {
+    output[`${key}Count`] = finished[key].count;
+    output[`${key}Truncated`] = finished[key].truncated;
+  }
+  for (const key of INVENTORY_KEYS) output[key] = finished[key].paths;
+  return output;
+}
+
+function copyInventoryFields(checkout) {
+  const output = {
+    pathInventoryComplete: checkout.pathInventoryComplete,
+    pathInventoryLimits: checkout.pathInventoryLimits,
+  };
+  for (const key of INVENTORY_KEYS) {
+    output[`${key}Count`] = checkout[`${key}Count`];
+    output[`${key}Truncated`] = checkout[`${key}Truncated`];
+  }
+  for (const key of INVENTORY_KEYS) output[key] = checkout[key];
+  return output;
+}
+
+function inspectAncestorsBuffer(repoRoot, relativePath) {
+  for (let slash = relativePath.indexOf(0x2f); slash !== -1; slash = relativePath.indexOf(0x2f, slash + 1)) {
+    if (slash === 0) continue;
+    const ancestor = absoluteBufferPath(repoRoot, relativePath.subarray(0, slash));
+    const stat = lstatSync(ancestor);
+    if (stat.isSymbolicLink()) return "symlink";
+    if (!stat.isDirectory()) return "not-directory";
+  }
+  return "ok";
+}
+
+function parseFlaggedIndexEntries(indexEntries) {
+  const entries = [];
+  for (const entry of splitNull(indexEntries)) {
+    const separator = entry.indexOf(9);
+    if (separator < 0) continue;
+    const parts = entry.subarray(0, separator).toString("ascii").split(" ");
+    if (parts.length !== 4) continue;
+    const [tag, mode, oid, stage] = parts;
+    if (stage !== "0" || mode === "160000") continue;
+    const code = tag.charCodeAt(0);
+    const assumeUnchanged = code >= 0x61 && code <= 0x7a;
+    const skipWorktree = tag === "S" || tag === "s";
+    if (!assumeUnchanged && !skipWorktree) continue;
+    const relativePath = Buffer.from(entry.subarray(separator + 1));
+    entries.push({ tag, assumeUnchanged, skipWorktree, mode, oid, relativePath });
+  }
+  return entries.sort((left, right) => Buffer.compare(left.relativePath, right.relativePath));
+}
+
+async function readBooleanGitConfig(repoRoot, key, defaultValue, deadlineAt, signal) {
+  try {
+    const value = await gitText(repoRoot, ["config", "--bool", key], deadlineAt, signal);
+    if (value === "true") return true;
+    if (value === "false") return false;
+  } catch (error) {
+    if (error.timedOut || error.outputLimit || error.cancelled) throw error;
+    if (signal?.aborted) throw error === signal.reason ? error : normalizeAbortError(signal);
+  }
+  return defaultValue;
+}
+
+async function hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt, signal = null) {
+  const entries = parseFlaggedIndexEntries(indexEntries);
+  if (entries.length === 0) return { hasChanges: false, issues: [] };
+  const checkFileMode = await readBooleanGitConfig(repoRoot, "core.filemode", true, deadlineAt, signal);
+  const symlinksEnabled = await readBooleanGitConfig(repoRoot, "core.symlinks", true, deadlineAt, signal);
+  let hasChanges = false;
+  const issues = [];
+
+  for (const { tag, assumeUnchanged, skipWorktree, mode, oid, relativePath } of entries) {
+    assertWithinDeadline(deadlineAt);
+    const displayPath = displayRawPath(relativePath);
+    const filePath = absoluteBufferPath(repoRoot, relativePath);
+    hashField(hash, "flagged-path", relativePath);
+    hashField(hash, "flagged-tag", Buffer.from(tag));
+
+    let stat;
+    try {
+      const ancestorState = inspectAncestorsBuffer(repoRoot, relativePath);
+      if (ancestorState !== "ok") {
+        hashField(hash, "flagged-kind", Buffer.from("deleted"));
+        hasChanges = true;
+        continue;
+      }
+      stat = lstatSync(filePath);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        if (skipWorktree && !assumeUnchanged) {
+          hashField(hash, "flagged-kind", Buffer.from("sparse-absent"));
+          continue;
+        }
+        hashField(hash, "flagged-kind", Buffer.from("deleted"));
+        hasChanges = true;
+        continue;
+      }
+      if (error?.code === "ENOTDIR") {
+        hashField(hash, "flagged-kind", Buffer.from("deleted"));
+        hasChanges = true;
+        continue;
+      }
+      const reason = pathIssueReason(error);
+      hashField(hash, "flagged-kind", Buffer.from("unavailable"));
+      hashField(hash, "flagged-issue", Buffer.from(reason));
+      hasChanges = true;
+      issues.push({ path: displayPath, reason });
+      continue;
+    }
+
+    hashField(hash, "flagged-mode", Buffer.from(stat.mode.toString(8)));
+    const gitBlobAlgorithm = oid.length === 64 ? "sha256" : "sha1";
+    let matchesIndex = false;
+    if (stat.isSymbolicLink()) {
+      hashField(hash, "flagged-kind", Buffer.from("symlink"));
+      try {
+        const target = readlinkSync(filePath, { encoding: "buffer" });
+        hashField(hash, "flagged-target", target);
+        const targetOid = createHash(gitBlobAlgorithm)
+          .update(`blob ${target.length}\0`)
+          .update(target)
+          .digest("hex");
+        matchesIndex = mode === "120000" && targetOid === oid;
+      } catch (error) {
+        const reason = pathIssueReason(error);
+        hashField(hash, "flagged-issue", Buffer.from(reason));
+        hasChanges = true;
+        issues.push({ path: displayPath, reason });
+        continue;
+      }
+    } else if (stat.isFile()) {
+      hashField(hash, "flagged-kind", Buffer.from("file"));
+      try {
+        const { digest, blobOid } = await hashFile(filePath, stat, deadlineAt, signal, { gitBlobAlgorithm });
+        hashField(hash, "flagged-content-sha256", digest);
+        if (mode === "120000") matchesIndex = !symlinksEnabled && blobOid === oid;
+        else if (mode === "100644" || mode === "100755") {
+          matchesIndex = blobOid === oid && (!checkFileMode || Boolean(stat.mode & 0o100) === (mode === "100755"));
+        }
+      } catch (error) {
+        if (error.timedOut || error.cancelled) throw error;
+        if (signal?.aborted) throw error === signal.reason ? error : normalizeAbortError(signal);
+        const reason = pathIssueReason(error);
+        hashField(hash, "flagged-issue", Buffer.from(reason));
+        hasChanges = true;
+        issues.push({ path: displayPath, reason });
+        continue;
+      }
+    } else {
+      hashField(hash, "flagged-kind", Buffer.from(stat.isDirectory() ? "directory" : "special"));
+    }
+
+    if (!matchesIndex) hasChanges = true;
+  }
+  return { hasChanges, issues };
 }
 
 async function hashTrackedSubmodules(
@@ -387,9 +582,16 @@ async function hashTrackedSubmodules(
   let hasChanges = false;
   let submoduleCount = 0;
   const issues = [];
-  const pathsDifferingFromIndex = createPathInventory();
-  const pathsAbsentFromIndex = createPathInventory();
-  const dirtySubmodulePaths = createPathInventory();
+  const inventories = createInventoryGroup();
+
+  const recordMissingWorktree = (relativePath, displayPath, unregisteredState) => {
+    const registered = registeredPaths.has(relativePath.toString("hex"));
+    hashField(hash, "submodule-state", Buffer.from(registered ? "registered-worktree-missing" : unregisteredState));
+    if (registered) {
+      issues.push({ path: displayPath, reason: "registered-submodule-worktree-missing" });
+      hasChanges = true;
+    }
+  };
 
   for (const { oid: expectedOid, relativePath } of entries) {
     assertWithinDeadline(deadlineAt);
@@ -404,20 +606,35 @@ async function hashTrackedSubmodules(
     const submodulePath = childRepositoryPath(repoRoot, relativePath);
     let stat;
     try {
+      const ancestorState = inspectAncestorsBuffer(repoRoot, relativePath);
+      if (ancestorState === "symlink") {
+        hashField(hash, "submodule-state", Buffer.from("symlink-ancestor"));
+        issues.push({ path: displayPath, reason: "submodule-symlink-ancestor" });
+        hasChanges = true;
+        continue;
+      }
+      if (ancestorState === "not-directory") {
+        hashField(hash, "submodule-state", Buffer.from("not-directory"));
+        issues.push({ path: displayPath, reason: "submodule-path-not-directory" });
+        hasChanges = true;
+        continue;
+      }
       stat = lstatSync(submodulePath);
     } catch (error) {
       if (error?.code === "ENOENT") {
-        const registered = registeredPaths.has(relativePath.toString("hex"));
-        hashField(hash, "submodule-state", Buffer.from(
-          registered ? "registered-worktree-missing" : "absent",
-        ));
-        if (registered) {
-          issues.push({
-            path: displayRawPath(relativePath),
-            reason: "registered-submodule-worktree-missing",
-          });
-          hasChanges = true;
-        }
+        recordMissingWorktree(relativePath, displayPath, "absent");
+        continue;
+      }
+      if (error?.code === "ENOTDIR") {
+        hashField(hash, "submodule-state", Buffer.from("not-directory"));
+        issues.push({ path: displayPath, reason: "submodule-path-not-directory" });
+        hasChanges = true;
+        continue;
+      }
+      if (["EACCES", "EPERM"].includes(error?.code)) {
+        hashField(hash, "submodule-state", Buffer.from("unreadable"));
+        issues.push({ path: displayPath, reason: "submodule-unreadable" });
+        hasChanges = true;
         continue;
       }
       throw error;
@@ -425,33 +642,32 @@ async function hashTrackedSubmodules(
 
     if (!stat.isDirectory()) {
       hashField(hash, "submodule-state", Buffer.from("not-directory"));
-      issues.push({
-        path: displayRawPath(relativePath),
-        reason: "submodule-path-not-directory",
-      });
+      issues.push({ path: displayPath, reason: "submodule-path-not-directory" });
       hasChanges = true;
       continue;
     }
 
     try {
-      const prefix = trimLineEnding(
+      const prefix = trimSingleLineEnding(
         await runGit(submodulePath, ["rev-parse", "--show-prefix"], deadlineAt, signal),
       );
       if (prefix.length > 0) {
-        const registered = registeredPaths.has(relativePath.toString("hex"));
-        hashField(hash, "submodule-state", Buffer.from(
-          registered ? "registered-worktree-missing" : "uninitialized",
-        ));
-        if (registered) {
-          issues.push({
-            path: displayRawPath(relativePath),
-            reason: "registered-submodule-worktree-missing",
-          });
-          hasChanges = true;
-        }
+        recordMissingWorktree(relativePath, displayPath, "uninitialized");
         continue;
       }
-      const canonicalRootKey = repositoryPathKey(submodulePath);
+      const canonicalParent = realpathSync.native(repoRoot, { encoding: "buffer" });
+      const canonicalChild = realpathSync.native(submodulePath, { encoding: "buffer" });
+      const gitToplevel = realpathSync.native(
+        trimSingleLineEnding(await runGit(submodulePath, ["rev-parse", "--show-toplevel"], deadlineAt, signal)),
+        { encoding: "buffer" },
+      );
+      if (!isStrictlyWithinBuffer(canonicalChild, canonicalParent) || !gitToplevel.equals(canonicalChild)) {
+        hashField(hash, "submodule-state", Buffer.from("outside-repository"));
+        issues.push({ path: displayPath, reason: "submodule-outside-repository" });
+        hasChanges = true;
+        continue;
+      }
+      const canonicalRootKey = canonicalChild.toString("hex");
       if (visitedRoots.has(canonicalRootKey)) {
         hashField(hash, "submodule-state", Buffer.from("cycle"));
         continue;
@@ -465,7 +681,7 @@ async function hashTrackedSubmodules(
         "HEAD^{commit}",
       ], deadlineAt, signal);
       hashField(hash, "submodule-head", Buffer.from(submoduleHead));
-      if (submoduleHead !== expectedOid) addPath(pathsDifferingFromIndex, displayPath);
+      if (submoduleHead !== expectedOid) addPath(inventories.workingTreePathsDifferingFromIndex, displayPath);
       const result = await workingTreeFingerprint(
         submodulePath,
         submoduleHead,
@@ -475,22 +691,8 @@ async function hashTrackedSubmodules(
         subtree.excludePaths,
       );
       hashField(hash, "submodule-fingerprint", Buffer.from(result.fingerprint));
-      if (result.hasChanges) addPath(dirtySubmodulePaths, displayPath);
-      mergePathInventory(pathsDifferingFromIndex, {
-        paths: result.workingTreePathsDifferingFromIndex,
-        count: result.workingTreePathsDifferingFromIndexCount,
-        truncated: result.workingTreePathsDifferingFromIndexTruncated,
-      }, displayPath);
-      mergePathInventory(pathsAbsentFromIndex, {
-        paths: result.workingTreePathsAbsentFromIndex,
-        count: result.workingTreePathsAbsentFromIndexCount,
-        truncated: result.workingTreePathsAbsentFromIndexTruncated,
-      }, displayPath);
-      mergePathInventory(dirtySubmodulePaths, {
-        paths: result.dirtySubmodulePaths,
-        count: result.dirtySubmodulePathsCount,
-        truncated: result.dirtySubmodulePathsTruncated,
-      }, displayPath);
+      if (result.hasChanges) addPath(inventories.dirtySubmodulePaths, displayPath);
+      mergeInventoryGroup(inventories, result, displayPath);
       hasChanges ||= submoduleHead !== expectedOid || result.hasChanges;
       submoduleCount += 1 + result.submoduleCount;
       issues.push(...result.issues.map((issue) => ({
@@ -499,29 +701,15 @@ async function hashTrackedSubmodules(
       })));
     } catch (error) {
       if (error.timedOut || error.outputLimit || error.cancelled) throw error;
+      if (signal?.aborted) throw error === signal.reason ? error : normalizeAbortError(signal);
       hashField(hash, "submodule-state", Buffer.from("unavailable"));
       issues.push({ path: displayPath, reason: "submodule-unavailable" });
       hasChanges = true;
     }
   }
 
-  const differing = finishPathInventory(pathsDifferingFromIndex);
-  const absent = finishPathInventory(pathsAbsentFromIndex);
-  const dirty = finishPathInventory(dirtySubmodulePaths);
-  return {
-    hasChanges,
-    submoduleCount,
-    issues,
-    pathsDifferingFromIndex: differing.paths,
-    pathsDifferingFromIndexCount: differing.count,
-    pathsDifferingFromIndexTruncated: differing.truncated,
-    pathsAbsentFromIndex: absent.paths,
-    pathsAbsentFromIndexCount: absent.count,
-    pathsAbsentFromIndexTruncated: absent.truncated,
-    dirtySubmodulePaths: dirty.paths,
-    dirtySubmodulePathsCount: dirty.count,
-    dirtySubmodulePathsTruncated: dirty.truncated,
-  };
+  for (const key of INVENTORY_KEYS) inventories[key].paths.sort();
+  return { hasChanges, submoduleCount, issues, inventories };
 }
 
 async function workingTreeFingerprint(
@@ -554,7 +742,7 @@ async function workingTreeFingerprint(
 
   const indexEntries = await runGit(
     repoRoot,
-    ["ls-files", "--stage", "-z", ...pathspec],
+    ["ls-files", "-v", "--stage", "-z", ...pathspec],
     deadlineAt,
     signal,
   );
@@ -566,6 +754,7 @@ async function workingTreeFingerprint(
     "--name-only",
     "--no-ext-diff",
     "--no-textconv",
+    "--ignore-submodules=none",
     "-z",
     ...pathspec,
   ], deadlineAt, signal);
@@ -606,6 +795,7 @@ async function workingTreeFingerprint(
     signal,
   ));
 
+  const flagged = await hashIndexFlaggedEntries(hash, repoRoot, indexEntries, deadlineAt, signal);
   const submodules = await hashTrackedSubmodules(
     hash,
     repoRoot,
@@ -615,30 +805,11 @@ async function workingTreeFingerprint(
     signal,
     excludePaths,
   );
-  const issues = [...pathIssues, ...submodules.issues];
-  const pathsDifferingFromIndex = createPathInventory();
-  for (const rawPath of unstaged) addPath(pathsDifferingFromIndex, displayRawPath(rawPath));
-  mergePathInventory(pathsDifferingFromIndex, {
-    paths: submodules.pathsDifferingFromIndex,
-    count: submodules.pathsDifferingFromIndexCount,
-    truncated: submodules.pathsDifferingFromIndexTruncated,
-  });
-  const pathsAbsentFromIndex = createPathInventory();
-  for (const rawPath of untracked) addPath(pathsAbsentFromIndex, displayRawPath(rawPath));
-  mergePathInventory(pathsAbsentFromIndex, {
-    paths: submodules.pathsAbsentFromIndex,
-    count: submodules.pathsAbsentFromIndexCount,
-    truncated: submodules.pathsAbsentFromIndexTruncated,
-  });
-  const dirtySubmoduleInventory = createPathInventory();
-  mergePathInventory(dirtySubmoduleInventory, {
-    paths: submodules.dirtySubmodulePaths,
-    count: submodules.dirtySubmodulePathsCount,
-    truncated: submodules.dirtySubmodulePathsTruncated,
-  });
-  const differing = finishPathInventory(pathsDifferingFromIndex);
-  const absent = finishPathInventory(pathsAbsentFromIndex);
-  const dirty = finishPathInventory(dirtySubmoduleInventory);
+  const issues = [...pathIssues, ...flagged.issues, ...submodules.issues];
+  const inventories = createInventoryGroup();
+  for (const rawPath of unstaged) addPath(inventories.workingTreePathsDifferingFromIndex, displayRawPath(rawPath));
+  for (const rawPath of untracked) addPath(inventories.workingTreePathsAbsentFromIndex, displayRawPath(rawPath));
+  mergeInventoryGroup(inventories, submodules.inventories);
   const fingerprint = hash.digest("hex");
   const complete = issues.length === 0;
 
@@ -648,50 +819,26 @@ async function workingTreeFingerprint(
     headOid,
     baseOid: null,
     mergeBaseOid: null,
-    hasChanges: status.length > 0 || staged.length > 0 || submodules.hasChanges,
+    hasChanges: status.length > 0 || staged.length > 0 || unstaged.length > 0 || untracked.length > 0
+      || flagged.hasChanges || submodules.hasChanges,
     submoduleCount: submodules.submoduleCount,
     complete,
     issues,
     excludePaths,
     fingerprint,
-    pathInventoryComplete: complete
-      && !differing.truncated
-      && !absent.truncated
-      && !dirty.truncated,
-    pathInventoryLimits: PATH_INVENTORY_LIMITS,
-    workingTreePathsDifferingFromIndexCount: differing.count,
-    workingTreePathsDifferingFromIndexTruncated: differing.truncated,
-    workingTreePathsAbsentFromIndexCount: absent.count,
-    workingTreePathsAbsentFromIndexTruncated: absent.truncated,
-    dirtySubmodulePathsCount: dirty.count,
-    dirtySubmodulePathsTruncated: dirty.truncated,
-    workingTreePathsDifferingFromIndex: differing.paths,
-    workingTreePathsAbsentFromIndex: absent.paths,
-    dirtySubmodulePaths: dirty.paths,
+    ...serializeInventoryGroup(inventories, complete),
   };
 }
 
 async function branchFingerprint(
-  repoRoot,
-  headOid,
-  baseOid,
+  { repoRoot, headOid, baseOid, mergeBaseOid, excludePaths, includeWorkingTree },
   deadlineAt,
   signal = null,
-  excludePaths = [],
-  includeWorkingTree = false,
 ) {
-  if (!headOid) {
-    throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
-  }
-  const mergeBaseOid = await gitText(
-    repoRoot,
-    ["merge-base", headOid, baseOid],
-    deadlineAt,
-    signal,
-  );
   const changedPaths = await runGit(repoRoot, [
     "diff",
     "--name-only",
+    "--ignore-submodules=none",
     "-z",
     `${mergeBaseOid}..${headOid}`,
     ...gitPathspec(excludePaths),
@@ -734,75 +881,34 @@ async function branchFingerprint(
     issues: checkout.issues,
     excludePaths,
     fingerprint: hash.digest("hex"),
-    pathInventoryComplete: checkout.pathInventoryComplete,
-    pathInventoryLimits: checkout.pathInventoryLimits,
-    workingTreePathsDifferingFromIndexCount: checkout.workingTreePathsDifferingFromIndexCount,
-    workingTreePathsDifferingFromIndexTruncated: checkout.workingTreePathsDifferingFromIndexTruncated,
-    workingTreePathsAbsentFromIndexCount: checkout.workingTreePathsAbsentFromIndexCount,
-    workingTreePathsAbsentFromIndexTruncated: checkout.workingTreePathsAbsentFromIndexTruncated,
-    dirtySubmodulePathsCount: checkout.dirtySubmodulePathsCount,
-    dirtySubmodulePathsTruncated: checkout.dirtySubmodulePathsTruncated,
-    workingTreePathsDifferingFromIndex: checkout.workingTreePathsDifferingFromIndex,
-    workingTreePathsAbsentFromIndex: checkout.workingTreePathsAbsentFromIndex,
-    dirtySubmodulePaths: checkout.dirtySubmodulePaths,
+    ...copyInventoryFields(checkout),
   };
 }
 
 async function captureFingerprint(options) {
-  if (options.includeWorkingTree && options.scope !== "branch") {
-    throw new Error("--include-working-tree requires branch scope.");
-  }
   const deadlineAt = Date.now() + (options.timeoutMs ?? DEFAULT_FINGERPRINT_TIMEOUT_MS);
-  const repoRoot = await gitText(
-    options.cwd,
-    ["rev-parse", "--show-toplevel"],
-    deadlineAt,
-    options.signal,
+  const inspected = await inspectScope(
+    options,
+    fingerprintGitOptions(deadlineAt, options.signal),
+    { resolveExclusionsBeforeMergeBase: true },
   );
-  const headOid = await resolveHeadOid(repoRoot, deadlineAt, options.signal);
-  let baseOid = null;
-  if (options.scope === "branch") {
-    if (!headOid) {
-      throw new Error("Branch scope requires HEAD to resolve to a commit; use working-tree scope for an unborn repository.");
-    }
-    baseOid = await gitText(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--end-of-options",
-      `${options.base}^{commit}`,
-    ], deadlineAt, options.signal);
-  }
-  const reviewIgnoreRevision = options.scope === "branch" ? baseOid : headOid;
-  const exclusions = await resolveReviewExclusions({
-    revision: reviewIgnoreRevision,
-    explicitPaths: options.excludePaths,
-    readFileAtRevision: (revision, filePath) => readFileAtRevision(
-      repoRoot,
-      revision,
-      filePath,
-      deadlineAt,
-      options.signal,
-    ),
-  });
-  const result = options.scope === "working-tree"
+  const result = inspected.scope === "working-tree"
     ? await workingTreeFingerprint(
-      repoRoot,
-      headOid,
+      inspected.repoRoot,
+      inspected.headOid,
       new Set(),
       deadlineAt,
       options.signal,
-      exclusions.excludePaths,
+      inspected.excludePaths,
     )
-    : await branchFingerprint(
-      repoRoot,
-      headOid,
-      baseOid,
-      deadlineAt,
-      options.signal,
-      exclusions.excludePaths,
-      options.includeWorkingTree,
-    );
-  return { ...result, ...exclusions };
+    : await branchFingerprint(inspected, deadlineAt, options.signal);
+  return {
+    ...result,
+    excludePaths: inspected.excludePaths,
+    explicitExcludePaths: inspected.explicitExcludePaths,
+    reviewIgnorePaths: inspected.reviewIgnorePaths,
+    reviewIgnoreRevision: inspected.reviewIgnoreRevision,
+  };
 }
 
 async function main() {
