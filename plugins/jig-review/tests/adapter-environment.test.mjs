@@ -172,10 +172,10 @@ test("runAdapterSession validates inputs, prevents duplicate transcripts, awaits
 
   // Caller env overrides passed to runGitCommand/gitText still pass through localGitEnvironment sanitization.
   const other = repository(directory, "other");
-  const resolvedTopLevel = await gitText(root, ["rev-parse", "--show-toplevel"], {
+  const resolvedGitDir = await gitText(root, ["rev-parse", "--absolute-git-dir"], {
     env: { GIT_DIR: path.join(other, ".git"), GIT_OPTIONAL_LOCKS: "1", LC_ALL: "C" },
   });
-  assert.equal(realpathSync(resolvedTopLevel), realpathSync(root));
+  assert.equal(realpathSync(resolvedGitDir), realpathSync(path.join(root, ".git")));
 
   // A cleanup failure attaches to a primary failure instead of replacing it, and still fails a succeeding session.
   const primary = Object.assign(new Error("provider crashed"), { providerError: "boom" });

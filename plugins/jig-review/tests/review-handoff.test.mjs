@@ -205,7 +205,7 @@ test("version 1 handoffs remain readable without inventing applicability", async
   assert.equal(legacy.payload.applicability, undefined);
 });
 
-test("handoff CLI keeps serialized output within 4 MiB and honors cancellation signals", async t => {
+test("handoff CLI keeps serialized output within 4 MiB, checks full capture metadata, and honors cancellation signals", async t => {
   const f = fixture(t);
   // Compact JSON stays below 4 MiB while 2-space pretty-printing exceeds 4 MiB.
   f.reviewers[0].limitations = Array.from({ length: 50_000 }, (_, i) => `lim-${String(i).padStart(5, "0")}-${"x".repeat(62)}`);
@@ -220,6 +220,50 @@ test("handoff CLI keeps serialized output within 4 MiB and honors cancellation s
   execFileSync(process.execPath, [exporter, "--capture", captureFile, "--brief", f.briefFile, "--brief-hash", handoff.payload.brief.hash, "--review", reviewFile, "--output", output]);
   assert.ok(statSync(output).size <= 4 * 1024 * 1024);
   assert.deepEqual(readHandoff(output), handoff);
+
+  // Exact 4,194,304-byte compact handoff is also exported and read back cleanly.
+  const exactFixture = fixture(t);
+  const baseHandoff = await exactFixture.handoff();
+  const pad = 4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(baseHandoff));
+  exactFixture.reviewers[0].report += "z".repeat(pad);
+  const exactHandoff = await exactFixture.handoff();
+  assert.equal(Buffer.byteLength(JSON.stringify(exactHandoff)), 4 * 1024 * 1024);
+  const exactCapture = path.join(exactFixture.artifacts, "capture-exact.json");
+  const exactReview = path.join(exactFixture.artifacts, "review-exact.json");
+  const exactOutput = path.join(exactFixture.artifacts, "handoff-exact.json");
+  writeFileSync(exactCapture, JSON.stringify(exactHandoff.payload.capture));
+  writeFileSync(exactReview, JSON.stringify({ reviewers: exactFixture.reviewers, findings: exactFixture.findings }));
+  execFileSync(process.execPath, [exporter, "--capture", exactCapture, "--brief", exactFixture.briefFile, "--brief-hash", exactHandoff.payload.brief.hash, "--review", exactReview, "--output", exactOutput]);
+  assert.equal(statSync(exactOutput).size, 4 * 1024 * 1024);
+  assert.deepEqual(readHandoff(exactOutput), exactHandoff);
+
+  // verifyHandoffScope rejects tampered checkoutClean or reviewedContent even when fingerprint matches.
+  const branchFixture = fixture(t);
+  const base = branchFixture.git("rev-parse", "HEAD").toString().trim();
+  branchFixture.git("add", ".");
+  branchFixture.git("commit", "-qm", "branch work");
+  const branchCapture = await captureFingerprint({ cwd: branchFixture.root, scope: "branch", base });
+  const tamperedTree = structuredClone(branchCapture);
+  tamperedTree.reviewedContent.tree = "0".repeat(40);
+  const tamperedHandoff = createHandoff({
+    capture: tamperedTree,
+    brief: readBrief(branchFixture.briefFile),
+    reviewers: branchFixture.reviewers,
+    findings: branchFixture.findings,
+  });
+  await assert.rejects(verifyHandoffScope(tamperedHandoff, branchFixture.root), /REVIEW_HANDOFF_STALE/);
+
+  writeFileSync(path.join(branchFixture.root, "dirty.txt"), "uncommitted\n");
+  const dirtyCapture = await captureFingerprint({ cwd: branchFixture.root, scope: "branch", base });
+  assert.equal(dirtyCapture.checkoutClean, false);
+  const falsifiedClean = { ...dirtyCapture, checkoutClean: true };
+  const dirtyHandoff = createHandoff({
+    capture: falsifiedClean,
+    brief: readBrief(branchFixture.briefFile),
+    reviewers: branchFixture.reviewers,
+    findings: branchFixture.findings,
+  });
+  await assert.rejects(verifyHandoffScope(dirtyHandoff, branchFixture.root), /REVIEW_HANDOFF_STALE/);
 
   const reason = Object.assign(new Error("handoff aborted"), { cancelled: true });
   await assert.rejects(

@@ -28,7 +28,7 @@ import {
   splitNull,
 } from "./git-runtime.mjs";
 import { createGitlinkCapture } from "./gitlink-capture.mjs";
-import { singleLine } from "./review-evidence.mjs";
+import { BoundedLimitations, singleLine } from "./review-evidence.mjs";
 import {
   exclusionsForSubtree,
   gitPathspec,
@@ -146,7 +146,7 @@ class ContextBuilder {
     this.parts = [];
     this.bytes = 0;
     this.incomplete = false;
-    this.limitations = new Set();
+    this.limitations = new BoundedLimitations();
   }
 
   markIncomplete(reason) {
@@ -191,7 +191,7 @@ class ContextBuilder {
       text: this.parts.join("\n"),
       incomplete: this.incomplete,
       truncated: this.incomplete,
-      limitations: [...this.limitations],
+      limitations: this.limitations.toArray(),
     };
   }
 }
@@ -770,7 +770,7 @@ async function collectReviewContext(scope, options = {}) {
     );
   }
   const result = context.toResult();
-  return options.evidence ? options.evidence.finish(scope, result) : result;
+  return options.evidence ? options.evidence.finish(scope, result, context.limitations) : result;
 }
 
 function buildReviewPrompt(scope, reviewContext, options = {}) {

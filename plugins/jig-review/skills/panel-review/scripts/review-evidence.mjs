@@ -164,6 +164,57 @@ function trailingCoverage(report) {
   return { index, value: last.value, repeated: index !== last.index };
 }
 
+class BoundedLimitations {
+  constructor({ maxEntries = MAX_LIMITATION_ENTRIES, maxBytes = MAX_LIMITATION_BYTES } = {}) {
+    this.entries = new Set();
+    this.bytes = 0;
+    this.omittedCount = 0;
+    this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes;
+  }
+
+  get size() {
+    return this.entries.size;
+  }
+
+  has(message) {
+    return this.entries.has(message);
+  }
+
+  [Symbol.iterator]() {
+    return this.entries[Symbol.iterator]();
+  }
+
+  add(message) {
+    if (!message || this.entries.has(message)) return;
+    const entryBytes = Buffer.byteLength(message, "utf8");
+    if (this.entries.size >= this.maxEntries || this.bytes + entryBytes > this.maxBytes) {
+      this.omittedCount += 1;
+      return;
+    }
+    this.entries.add(message);
+    this.bytes += entryBytes;
+  }
+
+  merge(other) {
+    if (other instanceof BoundedLimitations) {
+      for (const entry of other.entries) this.add(entry);
+      this.omittedCount += other.omittedCount;
+      return;
+    }
+    for (const entry of other ?? []) this.add(entry);
+  }
+
+  toArray() {
+    return [
+      ...this.entries,
+      ...(this.omittedCount > 0
+        ? [`${this.omittedCount} additional capture limitation(s) omitted from list`]
+        : []),
+    ];
+  }
+}
+
 // Each page fits ordinary Read tool line/size limits, including very long diff
 // lines. Concatenating textFragments, then successive pages, restores the patch.
 class ReviewEvidence {
@@ -181,11 +232,10 @@ class ReviewEvidence {
     this.maxBytes = maxBytes;
     this.bytes = 0;
     this.receipts = new Map();
-    this.limitations = new Set();
-    this.limitationBytes = 0;
-    this.omittedLimitationCount = 0;
-    this.maxLimitations = maxLimitations;
-    this.maxLimitationBytes = maxLimitationBytes;
+    this.limitations = new BoundedLimitations({
+      maxEntries: maxLimitations,
+      maxBytes: maxLimitationBytes,
+    });
     this.required = false;
     // Delimits verbatim untracked files in pages. File content was written
     // before this run chose the token, so it cannot imitate a boundary.
@@ -254,20 +304,6 @@ class ReviewEvidence {
     }
   }
 
-  recordLimitation(message) {
-    if (this.limitations.has(message)) return;
-    const entryBytes = Buffer.byteLength(message, "utf8");
-    if (
-      this.limitations.size >= this.maxLimitations
-      || this.limitationBytes + entryBytes > this.maxLimitationBytes
-    ) {
-      this.omittedLimitationCount += 1;
-      return;
-    }
-    this.limitations.add(message);
-    this.limitationBytes += entryBytes;
-  }
-
   start(section) {
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     let pending = Buffer.alloc(0);
@@ -276,7 +312,7 @@ class ReviewEvidence {
     const omit = (reason) => {
       failed = true;
       this.required = true;
-      this.recordLimitation(`${section}: ${reason}`);
+      this.limitations.add(`${section}: ${reason}`);
       return Object.assign(new Error(reason), { evidenceLimit: true });
     };
     const flush = (final = false) => {
@@ -340,7 +376,7 @@ class ReviewEvidence {
     const stream = this.start(section);
     const omit = (reason) => {
       this.required = true;
-      this.recordLimitation(`${section}: ${reason}`);
+      this.limitations.add(`${section}: ${reason}`);
     };
     const diff = captureDiff({
       checkTime: () => this.checkTime(),
@@ -378,16 +414,16 @@ class ReviewEvidence {
     };
   }
 
-  finish(scope, context) {
+  finish(scope, context, contextLimitations = context.limitations) {
     if (!this.required) return context;
     this.checkTime();
-    const limitations = [...new Set([
-      ...context.limitations,
-      ...this.limitations,
-      ...(this.omittedLimitationCount > 0
-        ? [`${this.omittedLimitationCount} additional capture limitation(s) omitted from list`]
-        : []),
-    ])];
+    const merged = new BoundedLimitations({
+      maxEntries: this.limitations.maxEntries,
+      maxBytes: this.limitations.maxBytes,
+    });
+    merged.merge(contextLimitations);
+    merged.merge(this.limitations);
+    const limitations = merged.toArray();
     const manifestPath = this.sourcePath("manifest.json");
     writeFileSync(manifestPath, JSON.stringify({
       version: 1, repository: scope.repoRoot, target: scope.label,
@@ -465,4 +501,4 @@ class ReviewEvidence {
   }
 }
 
-export { ReviewEvidence, singleLine, sweepStaleEvidence };
+export { BoundedLimitations, ReviewEvidence, singleLine, sweepStaleEvidence };

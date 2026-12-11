@@ -117,7 +117,7 @@ function assertOutsideRepository(directory, repoRoot) {
 }
 
 const OUTSIDE_WORK_TREE_PATTERN =
-  /^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point )/m;
+  /^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point [^\r\n]+(?:\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)?)$/;
 
 // The same holds for any other Git work tree around the private directory, such
 // as the main checkout of a reviewed linked worktree or a superproject: its

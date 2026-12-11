@@ -798,12 +798,19 @@ test("submodule inspection propagates cancellation instead of returning partial 
 });
 
 test("runCommand terminates same-group descendants with closed stdio on ordinary settlement", async (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-desc-"));
+  const socketRoot = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+  const dir = mkdtempSync(path.join(socketRoot, "jig-d-"));
   const sock = path.join(dir, "s");
-  const ready = path.join(dir, "ready");
+  const ready = path.join(dir, "r");
   let descendantPid = null;
+  let helperClosed = false;
   let resolveClosed;
-  const closed = new Promise((resolve) => { resolveClosed = resolve; });
+  const closed = new Promise((resolve) => {
+    resolveClosed = () => {
+      helperClosed = true;
+      resolve();
+    };
+  });
   const server = net.createServer((socket) => {
     socket.once("close", resolveClosed);
     let buffer = "";
@@ -816,16 +823,16 @@ test("runCommand terminates same-group descendants with closed stdio on ordinary
       }
     });
   });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(sock, resolve);
-  });
   t.after(() => {
     server.close();
-    if (descendantPid) {
+    if (descendantPid && !helperClosed) {
       try { process.kill(descendantPid, "SIGKILL"); } catch {}
     }
     rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sock, resolve);
   });
 
   const helperSource = [
@@ -853,11 +860,19 @@ test("runCommand terminates same-group descendants with closed stdio on ordinary
   );
   assert.equal(result.stdout.toString("utf8"), "done");
   assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "helper must have started before settlement");
-  const outcome = await Promise.race([
-    closed.then(() => "closed"),
-    new Promise((resolve) => setTimeout(() => resolve("timeout"), 5_000)),
-  ]);
-  assert.equal(outcome, "closed", "same-group helper must not outlive runCommand");
+  let timer;
+  try {
+    const outcome = await Promise.race([
+      closed.then(() => "closed"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), 2_000);
+        timer.unref?.();
+      }),
+    ]);
+    assert.equal(outcome, "closed", "same-group helper must not outlive runCommand");
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 test("exclusion paths reject and escape Unicode line separators", () => {

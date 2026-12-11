@@ -8,7 +8,7 @@ import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { isExcludedPath, normalizeExcludePaths } from "./review-exclusions.mjs";
 import { REVIEWER_LABELS as REVIEWER_NAMES } from "./review-options.mjs";
-import { runCliMain } from "./signal-cancellation.mjs";
+import { isMainModule, withSignalCancellation } from "./signal-cancellation.mjs";
 
 const MAX_HANDOFF_BYTES = 4 * 1024 * 1024;
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -83,6 +83,8 @@ function serializeHandoff(handoff) {
   if (Buffer.byteLength(pretty) <= MAX_HANDOFF_BYTES) return pretty;
   const compact = `${JSON.stringify(handoff)}\n`;
   if (Buffer.byteLength(compact) <= MAX_HANDOFF_BYTES) return compact;
+  const exact = JSON.stringify(handoff);
+  if (Buffer.byteLength(exact) <= MAX_HANDOFF_BYTES) return exact;
   fail("Handoff exceeds 4 MiB.");
 }
 function applicability({ capture, brief, reviewers }) {
@@ -100,13 +102,18 @@ export const readHandoff = file => validateHandoff(readInput(file));
 // Recompute the original review mode, including committed-only branch scope.
 // The loop may then pin its own branch-including-worktree capture for repairs.
 export async function verifyHandoffScope(handoff, cwd, { signal } = {}) {
+  signal?.throwIfAborted();
   validateHandoff(handoff);
   const c = handoff.payload.capture;
   if (realpathSync(cwd) !== realpathSync(c.repoRoot)) throw new Error("REVIEW_HANDOFF_STALE: repository differs; no discovery review was started.");
   const current = await captureFingerprint({ cwd, scope: c.scope, base: c.baseOid,
     includeWorkingTree: c.includeWorkingTree === true, excludePaths: c.explicitExcludePaths, timeoutMs: 300000, signal });
+  signal?.throwIfAborted();
   if (!current.complete || current.fingerprint !== c.fingerprint
       || current.headOid !== c.headOid || current.baseOid !== c.baseOid
+      || current.mergeBaseOid !== c.mergeBaseOid
+      || (c.scope === "branch" && c.includeWorkingTree !== true && current.checkoutClean !== true)
+      || (handoff.version === 2 && JSON.stringify(current.reviewedContent ?? null) !== JSON.stringify(c.reviewedContent ?? null))
       || current.reviewIgnoreRevision !== c.reviewIgnoreRevision
       || JSON.stringify(current.excludePaths) !== JSON.stringify(c.excludePaths)) {
     throw new Error("REVIEW_HANDOFF_STALE: reviewed scope, source, or index changed; reconcile the findings and refresh the handoff explicitly. No discovery review was started.");
@@ -114,10 +121,8 @@ export async function verifyHandoffScope(handoff, cwd, { signal } = {}) {
   return current;
 }
 
-runCliMain(import.meta.url, {
-  subject: "review-handoff",
-  formatError: (error) => error.message,
-  run: async (signal) => {
+if (isMainModule(import.meta.url)) {
+  try {
     const args = process.argv.slice(2), flags = {};
     for (let i = 0; i < args.length; i += 2) {
       if (!["--capture", "--brief", "--brief-hash", "--review", "--output"].includes(args[i]) || flags[args[i]] || !args[i + 1]) fail("Usage: review-handoff.mjs --capture <artifacts>/capture.json --brief <artifacts>/brief.json --brief-hash <sha256> --review <artifacts>/review.json --output <artifacts>/handoff.json");
@@ -127,12 +132,17 @@ runCliMain(import.meta.url, {
     const review = readInput(flags["--review"]);
     fields(review, ["reviewers", "findings"]);
     const handoff = createHandoff({ capture: readInput(flags["--capture"]), brief: readBrief(flags["--brief"], flags["--brief-hash"]), ...review });
-    await verifyHandoffScope(handoff, handoff.payload.capture.repoRoot, { signal });
-    signal.throwIfAborted();
+    await withSignalCancellation(
+      "review-handoff",
+      (signal) => verifyHandoffScope(handoff, handoff.payload.capture.repoRoot, { signal }),
+    );
     const output = path.join(realpathSync(path.dirname(path.resolve(flags["--output"]))), path.basename(flags["--output"]));
     const root = realpathSync(handoff.payload.capture.repoRoot);
     if (isWithin(output, root)) fail("Write the handoff outside the reviewed checkout.");
     writeFileSync(output, serializeHandoff(handoff), { flag: "wx", mode: 0o600 });
-    return JSON.stringify({ handoff: output, hash: handoff.hash });
-  },
-});
+    process.stdout.write(`${JSON.stringify({ handoff: output, hash: handoff.hash })}\n`);
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = error?.timedOut ? 124 : 1;
+  }
+}
