@@ -194,9 +194,12 @@ class ReviewEvidence {
     this.renewal.unref();
     this.cleanup = () => {
       clearInterval(this.renewal);
-      rmSync(this.directory, { recursive: true, force: true });
-      process.removeListener("exit", this.cleanup);
-      signal?.removeEventListener("abort", this.discardSource);
+      try {
+        rmSync(this.directory, { recursive: true, force: true });
+      } finally {
+        process.removeListener("exit", this.cleanup);
+        signal?.removeEventListener("abort", this.discardSource);
+      }
     };
     // Cancellation removes the source before provider termination starts, so a
     // supervisor that kills this process during that wait leaves none behind.

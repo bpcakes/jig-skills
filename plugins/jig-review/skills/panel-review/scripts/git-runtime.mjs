@@ -127,7 +127,7 @@ function runCommand(command, args, options = {}) {
     const finish = (error = null) => {
       if (settled) return;
       settled = true;
-      if (error && child) signalProcessTree(child, "SIGKILL");
+      if (child) signalProcessTree(child, "SIGKILL");
       cleanup();
       if (error) {
         if (error !== options.signal?.reason) {
@@ -282,7 +282,7 @@ async function runGitCommand(cwd, args, options = {}) {
   const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const settings = {
     cwd,
-    env: localGitEnvironment(),
+    env: options.env ? { ...localGitEnvironment(), ...options.env } : localGitEnvironment(),
     inheritGitLease: true,
     maxBuffer,
     overflow: options.overflow ?? "error",
@@ -523,6 +523,22 @@ async function inspectScope(options, gitOptions = {}, { requireCleanBranch = fal
 const DEFAULT_ADAPTER_TIMEOUT_MS = 28 * 60 * 1000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+function normalizeTimeoutMs(value, defaultValue = DEFAULT_ADAPTER_TIMEOUT_MS) {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_MS) {
+    throw new Error(`--timeout-ms must be a positive integer of at most ${MAX_TIMEOUT_MS}.`);
+  }
+  return value;
+}
+
+function normalizeExpectedFingerprint(value, missingMessage = "Missing required --expected-fingerprint.") {
+  if (!value) throw new Error(missingMessage);
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value)) {
+    throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
+  }
+  return value.toLowerCase();
+}
+
 function parseScopedArgs(argv, {
   defaults = {},
   extraFlags = {},
@@ -571,10 +587,7 @@ function parseScopedArgs(argv, {
     index += 1;
     if (argument === "--exclude-path") options.excludePaths.push(value);
     else if (argument === "--timeout-ms") {
-      options.timeoutMs = Number(value);
-      if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_TIMEOUT_MS) {
-        throw new Error(`--timeout-ms must be a positive integer of at most ${MAX_TIMEOUT_MS}.`);
-      }
+      options.timeoutMs = normalizeTimeoutMs(Number(value));
     } else {
       options[valueFlags.get(argument)] = value;
     }
@@ -590,11 +603,7 @@ function parseScopedArgs(argv, {
     throw new Error("--include-working-tree requires branch scope.");
   }
   if (requireFingerprint) {
-    if (!options.expectedFingerprint) throw new Error("Missing required --expected-fingerprint.");
-    if (!/^[0-9a-f]{64}$/i.test(options.expectedFingerprint)) {
-      throw new Error("--expected-fingerprint must be a 64-character hexadecimal SHA-256 value.");
-    }
-    options.expectedFingerprint = options.expectedFingerprint.toLowerCase();
+    options.expectedFingerprint = normalizeExpectedFingerprint(options.expectedFingerprint);
   }
   options.excludePaths = normalizeExcludePaths(options.excludePaths);
   return finalize(options);
@@ -606,6 +615,8 @@ export {
   gitText,
   inspectScope,
   isWithin,
+  normalizeExpectedFingerprint,
+  normalizeTimeoutMs,
   parseGitlinks,
   parseScopedArgs,
   registeredSubmodulePaths,
