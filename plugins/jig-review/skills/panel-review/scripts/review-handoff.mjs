@@ -8,8 +8,9 @@ import { reviewApplicability } from "./review-applicability.mjs";
 import { captureFingerprint } from "./scope-fingerprint.mjs";
 import { isExcludedPath, normalizeExcludePaths } from "./review-exclusions.mjs";
 import { REVIEWER_LABELS as REVIEWER_NAMES } from "./review-options.mjs";
-import { isMainModule } from "./signal-cancellation.mjs";
+import { isMainModule, withSignalCancellation } from "./signal-cancellation.mjs";
 
+const MAX_HANDOFF_BYTES = 4 * 1024 * 1024;
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const text = value => typeof value === "string" && value.trim().length > 0;
 const hex = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -20,9 +21,9 @@ function fields(value, names) {
 }
 function readInput(file) {
   const stat = lstatSync(file);
-  if (!stat.isFile() || stat.size > 4 * 1024 * 1024) fail("Input must be a regular file of at most 4 MiB.");
+  if (!stat.isFile() || stat.size > MAX_HANDOFF_BYTES) fail("Input must be a regular file of at most 4 MiB.");
   const bytes = readFileSync(file);
-  if (bytes.length > 4 * 1024 * 1024) fail("Input exceeds 4 MiB.");
+  if (bytes.length > MAX_HANDOFF_BYTES) fail("Input exceeds 4 MiB.");
   return JSON.parse(bytes);
 }
 export function validateHandoff(handoff) {
@@ -74,8 +75,17 @@ export function validateHandoff(handoff) {
     keys.add(key);
   }
   if (handoff.version === 2 && digest(p.applicability) !== digest(applicability(p))) fail("Applicability identity mismatch.");
-  if (Buffer.byteLength(JSON.stringify(handoff)) > 4 * 1024 * 1024) fail("Handoff exceeds 4 MiB.");
+  if (Buffer.byteLength(JSON.stringify(handoff)) > MAX_HANDOFF_BYTES) fail("Handoff exceeds 4 MiB.");
   return handoff;
+}
+function serializeHandoff(handoff) {
+  const pretty = `${JSON.stringify(handoff, null, 2)}\n`;
+  if (Buffer.byteLength(pretty) <= MAX_HANDOFF_BYTES) return pretty;
+  const compact = `${JSON.stringify(handoff)}\n`;
+  if (Buffer.byteLength(compact) <= MAX_HANDOFF_BYTES) return compact;
+  const exact = JSON.stringify(handoff);
+  if (Buffer.byteLength(exact) <= MAX_HANDOFF_BYTES) return exact;
+  fail("Handoff exceeds 4 MiB.");
 }
 function applicability({ capture, brief, reviewers }) {
   if (!capture || !brief || !Array.isArray(reviewers) || reviewers.some(r => !r || typeof r !== "object")) fail("Capture, brief and reviewer outcomes are required.");
@@ -91,14 +101,19 @@ export const readHandoff = file => validateHandoff(readInput(file));
 
 // Recompute the original review mode, including committed-only branch scope.
 // The loop may then pin its own branch-including-worktree capture for repairs.
-export async function verifyHandoffScope(handoff, cwd) {
+export async function verifyHandoffScope(handoff, cwd, { signal } = {}) {
+  signal?.throwIfAborted();
   validateHandoff(handoff);
   const c = handoff.payload.capture;
   if (realpathSync(cwd) !== realpathSync(c.repoRoot)) throw new Error("REVIEW_HANDOFF_STALE: repository differs; no discovery review was started.");
   const current = await captureFingerprint({ cwd, scope: c.scope, base: c.baseOid,
-    includeWorkingTree: c.includeWorkingTree === true, excludePaths: c.explicitExcludePaths, timeoutMs: 300000 });
+    includeWorkingTree: c.includeWorkingTree === true, excludePaths: c.explicitExcludePaths, timeoutMs: 300000, signal });
+  signal?.throwIfAborted();
   if (!current.complete || current.fingerprint !== c.fingerprint
       || current.headOid !== c.headOid || current.baseOid !== c.baseOid
+      || current.mergeBaseOid !== c.mergeBaseOid
+      || (c.scope === "branch" && c.includeWorkingTree !== true && current.checkoutClean !== true)
+      || (handoff.version === 2 && JSON.stringify(current.reviewedContent ?? null) !== JSON.stringify(c.reviewedContent ?? null))
       || current.reviewIgnoreRevision !== c.reviewIgnoreRevision
       || JSON.stringify(current.excludePaths) !== JSON.stringify(c.excludePaths)) {
     throw new Error("REVIEW_HANDOFF_STALE: reviewed scope, source, or index changed; reconcile the findings and refresh the handoff explicitly. No discovery review was started.");
@@ -117,11 +132,17 @@ if (isMainModule(import.meta.url)) {
     const review = readInput(flags["--review"]);
     fields(review, ["reviewers", "findings"]);
     const handoff = createHandoff({ capture: readInput(flags["--capture"]), brief: readBrief(flags["--brief"], flags["--brief-hash"]), ...review });
-    await verifyHandoffScope(handoff, handoff.payload.capture.repoRoot);
+    await withSignalCancellation(
+      "review-handoff",
+      (signal) => verifyHandoffScope(handoff, handoff.payload.capture.repoRoot, { signal }),
+    );
     const output = path.join(realpathSync(path.dirname(path.resolve(flags["--output"]))), path.basename(flags["--output"]));
     const root = realpathSync(handoff.payload.capture.repoRoot);
     if (isWithin(output, root)) fail("Write the handoff outside the reviewed checkout.");
-    writeFileSync(output, JSON.stringify(handoff, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    process.stdout.write(JSON.stringify({ handoff: output, hash: handoff.hash }) + "\n");
-  } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
+    writeFileSync(output, serializeHandoff(handoff), { flag: "wx", mode: 0o600 });
+    process.stdout.write(`${JSON.stringify({ handoff: output, hash: handoff.hash })}\n`);
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = error?.timedOut ? 124 : 1;
+  }
 }

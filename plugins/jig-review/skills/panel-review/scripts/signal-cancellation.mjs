@@ -67,6 +67,30 @@ function isMainModule(metaUrl) {
   }
 }
 
+// Scope JS signal trapping strictly to an async, AbortSignal-cooperative step
+// inside hybrid sync/async CLIs. Once fn settles, default OS signal disposition
+// is restored immediately so subsequent synchronous work cannot swallow signals.
+async function withSignalCancellation(subject, fn) {
+  const cancellation = installSignalCancellation({ subject });
+  let parentSignal = null;
+  try {
+    const value = await fn(cancellation.signal);
+    parentSignal = cancellation.parentSignal;
+    if (!parentSignal) return value;
+  } catch (error) {
+    parentSignal = cancellation.parentSignal
+      ?? (error && typeof error === "object" ? error.parentSignal : null)
+      ?? null;
+    if (!parentSignal) throw error;
+  } finally {
+    cancellation.dispose();
+  }
+  return new Promise(() => {
+    setTimeout(() => {}, 60_000);
+    process.kill(process.pid, parentSignal);
+  });
+}
+
 function runCliMain(metaUrl, { subject, formatError, before, run }) {
   if (!isMainModule(metaUrl)) return;
   (async () => {
@@ -94,4 +118,4 @@ function runCliMain(metaUrl, { subject, formatError, before, run }) {
   })();
 }
 
-export { CANCELLATION_SIGNALS, installSignalCancellation, isMainModule, runCliMain };
+export { CANCELLATION_SIGNALS, installSignalCancellation, isMainModule, runCliMain, withSignalCancellation };

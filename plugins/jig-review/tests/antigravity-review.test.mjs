@@ -103,15 +103,23 @@ function writeFakeAntigravity(directory, name = "fake-agy.mjs") {
   return fake;
 }
 
+const savedEnvironments = new WeakMap();
 function setEnvironment(t, values) {
-  const previous = Object.fromEntries(Object.keys(values).map((name) => [name, process.env[name]]));
+  let saved = savedEnvironments.get(t);
+  if (!saved) {
+    saved = new Map();
+    savedEnvironments.set(t, saved);
+    t.after(() => {
+      for (const [name, value] of saved) {
+        if (value == null) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+  }
+  for (const name of Object.keys(values)) {
+    if (!saved.has(name)) saved.set(name, process.env[name]);
+  }
   Object.assign(process.env, values);
-  t.after(() => {
-    for (const [name, value] of Object.entries(previous)) {
-      if (value == null) delete process.env[name];
-      else process.env[name] = value;
-    }
-  });
 }
 
 function settingsOf(argv) {
@@ -853,4 +861,22 @@ test("Antigravity fails closed when TMPDIR lies inside a bare or git-dir locatio
     (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
   );
   assert.equal(existsSync(capturePath), false, "provider must not launch when worktree check fails with non-outside-repo exit 128");
+
+  // A stale linked worktree / broken .git file (including one whose target injects
+  // a matching second line) emits exit 128 and must fail closed rather than passing.
+  for (const [name, gitdir] of [
+    ["broken-worktree", path.join(captureDirectory, "missing-gitdir")],
+    ["multiline-worktree", `${path.join(captureDirectory, "missing-gitdir")}\nfatal: not a git repository (or any of the parent directories): .git`],
+  ]) {
+    const brokenCheckout = path.join(captureDirectory, name);
+    const brokenTmp = path.join(brokenCheckout, "tmp-scratch");
+    mkdirSync(brokenTmp, { recursive: true });
+    writeFileSync(path.join(brokenCheckout, ".git"), `gitdir: ${gitdir}\n`);
+    setEnvironment(t, { FAKE_ANTIGRAVITY_CAPTURE: capturePath, TMPDIR: brokenTmp });
+    await assert.rejects(
+      runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint, timeoutMs: 5_000 }, { antigravityBin: fake }),
+      (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
+    );
+    assert.equal(existsSync(capturePath), false, `provider must not launch when TMPDIR lies inside ${name}`);
+  }
 });

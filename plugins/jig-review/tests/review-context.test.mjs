@@ -10,6 +10,7 @@ import fs, {
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -797,30 +798,81 @@ test("submodule inspection propagates cancellation instead of returning partial 
 });
 
 test("runCommand terminates same-group descendants with closed stdio on ordinary settlement", async (t) => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-cmd-desc-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const marker = path.join(dir, "survived.txt");
+  const socketRoot = fs.existsSync("/tmp") ? "/tmp" : os.tmpdir();
+  const dir = mkdtempSync(path.join(socketRoot, "jig-d-"));
+  const sock = path.join(dir, "s");
+  const ready = path.join(dir, "r");
+  let descendantPid = null;
+  let helperClosed = false;
+  let resolveClosed;
+  const closed = new Promise((resolve) => {
+    resolveClosed = () => {
+      helperClosed = true;
+      resolve();
+    };
+  });
+  const server = net.createServer((socket) => {
+    socket.once("close", resolveClosed);
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline >= 0 && descendantPid == null) {
+        descendantPid = Number.parseInt(buffer.slice(0, newline), 10);
+        writeFileSync(ready, "ok");
+      }
+    });
+  });
+  t.after(() => {
+    server.close();
+    if (descendantPid && !helperClosed) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sock, resolve);
+  });
+
+  const helperSource = [
+    'const net = require("node:net");',
+    "const client = net.connect(process.argv[1], () => { client.write(`${process.pid}\\n`); });",
+    "setInterval(() => {}, 1000);",
+  ].join(" ");
+  const parentSource = [
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    "const child = spawn(process.execPath, ['-e', process.argv[1], process.argv[2]], { stdio: 'ignore' });",
+    "child.unref();",
+    "const wait = setInterval(() => {",
+    "  if (!fs.existsSync(process.argv[3])) return;",
+    "  clearInterval(wait);",
+    "  process.stdout.write('done');",
+    "  process.exit(0);",
+    "}, 10);",
+  ].join(" ");
+
   const result = await runCommand(
     process.execPath,
-    [
-      "-e",
-      [
-        'const { spawn } = require("node:child_process");',
-        "const child = spawn(process.execPath, [",
-        "  '-e',",
-        "  'setTimeout(() => require(\"node:fs\").writeFileSync(process.argv[1], \"alive\"), 250);',",
-        "  process.argv[1],",
-        "], { stdio: 'ignore' });",
-        "child.unref();",
-        "process.stdout.write('done');",
-      ].join(" "),
-      marker,
-    ],
-    { timeoutMs: 5_000 },
+    ["-e", parentSource, helperSource, sock, ready],
+    { timeoutMs: 10_000 },
   );
   assert.equal(result.stdout.toString("utf8"), "done");
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.equal(fs.existsSync(marker), false, "same-group helper must not outlive runCommand");
+  assert.ok(Number.isInteger(descendantPid) && descendantPid > 0, "helper must have started before settlement");
+  let timer;
+  try {
+    const outcome = await Promise.race([
+      closed.then(() => "closed"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), 2_000);
+        timer.unref?.();
+      }),
+    ]);
+    assert.equal(outcome, "closed", "same-group helper must not outlive runCommand");
+  } finally {
+    clearTimeout(timer);
+  }
 });
 
 test("exclusion paths reject and escape Unicode line separators", () => {

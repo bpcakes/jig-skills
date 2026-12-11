@@ -25,6 +25,8 @@ function repository(t) {
   git(directory, "init", "-q");
   git(directory, "config", "user.name", "Test");
   git(directory, "config", "user.email", "test@example.invalid");
+  git(directory, "config", "diff.noprefix", "false");
+  git(directory, "config", "diff.mnemonicPrefix", "false");
   return directory;
 }
 
@@ -71,7 +73,7 @@ test("a patch beyond 384 KiB retains deleted and prior code byte-for-byte", asyn
   assert.match(legacy.text, /full diff omitted/);
   const evidence = store(t);
   const context = await collectReviewContext(scope, { evidence });
-  const expected = git(repo, "diff", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames");
+  const expected = git(repo, "diff", "--no-color", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames");
   assert.ok(Buffer.byteLength(expected) > 384 * 1024);
   assert.equal(sectionText(evidence, "Working tree unstaged diff"), expected);
   assert.match(expected, /-DELETED_ONLY_EVIDENCE/);
@@ -82,8 +84,8 @@ test("a patch beyond 384 KiB retains deleted and prior code byte-for-byte", asyn
 test("aggregate overflow preserves distinct base/index/current versions and untracked files", async (t) => {
   const repo = aggregateFixture(t);
   const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
-  const staged = git(repo, "diff", "--cached", "--submodule=diff", "--no-ext-diff", "--no-textconv", "--find-renames");
-  const unstaged = git(repo, "diff", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames");
+  const staged = git(repo, "diff", "--no-color", "--cached", "--submodule=diff", "--no-ext-diff", "--no-textconv", "--find-renames");
+  const unstaged = git(repo, "diff", "--no-color", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames");
   assert.ok(Buffer.byteLength(staged) < 384 * 1024);
   assert.ok(Buffer.byteLength(unstaged) < 384 * 1024);
   const legacy = await collectReviewContext(scope);
@@ -166,7 +168,7 @@ test("untracked files that do not fit what the diff left are named, and the file
   assert.ok(context.evidence.pageCount > 1);
   assert.ok(evidence.bytes <= 512 * 1024);
   assert.equal(sectionText(evidence, "Working tree unstaged diff"),
-    git(repo, "diff", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames"));
+    git(repo, "diff", "--no-color", "--ignore-submodules=all", "--no-ext-diff", "--no-textconv", "--find-renames"));
   const name = `untracked-file-${evidence.boundary}`;
   assert.equal(sectionText(evidence, "Working tree untracked files"), [
     `<${name} path="a-large.txt" omitted="aggregate-byte-limit" />`,
@@ -219,7 +221,8 @@ for (const [provider, runner] of [["claude", runClaudeReview], ["codex", runCode
     writeFileSync(fake, `#!/usr/bin/env node\nimport {writeFileSync} from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'invoked');\n`);
     chmodSync(fake, 0o755);
     let parsed = false;
-    await assert.rejects(runner({ cwd: repo, scope: "working-tree", model: "test-model", effort: "high",
+    await assert.rejects(runner({ cwd: repo, scope: "working-tree", model: "test-model",
+      ...(provider === "cursor" ? {} : { effort: "high" }),
       launcher: "none", fileAccess: "restricted", timeoutMs: 10_000, expectedFingerprint: initial.fingerprint }, {
       [`${provider}Bin`]: fake,
       parseReport: () => { parsed = true; return {}; },
@@ -242,7 +245,7 @@ test("branch evidence uses the pinned merge-base and preserves deleted content",
   const context = await collectReviewContext(scope, { evidence });
   const range = `${scope.mergeBaseOid}..${scope.headOid}`;
   assert.equal(sectionText(evidence, `Branch diff ${range}`),
-    git(repo, "diff", "--no-ext-diff", "--no-textconv", "--submodule=diff", "--find-renames", range));
+    git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=diff", "--find-renames", range));
   assert.equal(context.incomplete, false);
 });
 
@@ -267,7 +270,7 @@ for (const scopeName of ["branch", "working-tree"]) {
     const context = await collectReviewContext(scope, { evidence });
     const section = scopeName === "branch"
       ? `Branch diff ${scope.mergeBaseOid}..${scope.headOid}` : "Working tree unstaged diff";
-    const expected = git(repo, "diff", ...(scopeName === "branch" ? [`${base}..HEAD`] : []),
+    const expected = git(repo, "diff", "--no-color", ...(scopeName === "branch" ? [`${base}..HEAD`] : []),
       "--", "removed.ts", "source.ts");
     assert.equal(sectionText(evidence, section), expected);
     assert.equal(context.incomplete, true);
@@ -311,6 +314,8 @@ test("paged submodule patches retain commit, staged, and unstaged distinctions",
   const submodule = path.join(repo, "vendor/lib");
   git(submodule, "config", "user.name", "Test");
   git(submodule, "config", "user.email", "test@example.invalid");
+  git(submodule, "config", "diff.noprefix", "false");
+  git(submodule, "config", "diff.mnemonicPrefix", "false");
   const base = git(submodule, "rev-parse", "HEAD").trim();
   writeFileSync(path.join(submodule, "file.txt"), "committed\n".repeat(80_000));
   git(submodule, "commit", "-qam", "advance");
@@ -322,7 +327,7 @@ test("paged submodule patches retain commit, staged, and unstaged distinctions",
   const evidence = store(t);
   const context = await collectReviewContext(scope, { evidence });
   assert.equal(context.incomplete, false);
-  const shared = ["--no-ext-diff", "--no-textconv", "--find-renames"];
+  const shared = ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames"];
   assert.equal(sectionText(evidence, `Submodule vendor/lib commit change ${base}..${head}`),
     git(submodule, "diff", ...shared, `${base}..${head}`));
   assert.equal(sectionText(evidence, "Submodule vendor/lib staged diff"),
@@ -403,7 +408,8 @@ process.stdout.write((${REPORT_FORMATS[provider]})(report));
 `);
     chmodSync(fake, 0o755);
     const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-    const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+    const options = { cwd: repo, scope: "working-tree", model: "opus",
+      ...(provider === "cursor" ? {} : { effort: "high" }),
       expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
     const report = await EVIDENCE_RUNNERS[provider](options, { [`${provider}Bin`]: fake });
     const captured = JSON.parse(readFileSync(capturePath));
@@ -443,7 +449,8 @@ ${failure === "provider error" ? "process.exit(1);" : failure === "scope mutatio
       chmodSync(fake, 0o755);
       const controller = new AbortController();
       const initial = await captureFingerprint({ cwd: repo, scope: "working-tree" });
-      const options = { cwd: repo, scope: "working-tree", model: "opus", effort: "high",
+      const options = { cwd: repo, scope: "working-tree", model: "opus",
+        ...(provider === "cursor" ? {} : { effort: "high" }),
         expectedFingerprint: initial.fingerprint, timeoutMs: 10_000 };
       const dependencies = {
         [`${provider}Bin`]: fake, signal: controller.signal,
@@ -812,4 +819,37 @@ test("forced Git color configuration does not break diff patch framing", async (
   assert.doesNotMatch(text, /\x1b\[/);
   assert.match(text, /diff --git a\/first\.txt b\/first\.txt/);
   assert.match(text, /diff --git a\/second\.txt b\/second\.txt/);
+});
+
+test("review evidence bounds omission limitation lists when many patches exceed the evidence budget", async (t) => {
+  const repo = repository(t);
+  writeFileSync(path.join(repo, "base.txt"), "base\n");
+  git(repo, "add", "base.txt");
+  git(repo, "commit", "-qm", "base");
+  for (let i = 0; i < 80; i += 1) {
+    writeFileSync(path.join(repo, `file-${String(i).padStart(3, "0")}.txt`), `${"x".repeat(200)}\n`);
+  }
+  git(repo, "add", ".");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t, { maxBytes: 1024 });
+  const context = await collectReviewContext(scope, { evidence });
+  assert.equal(context.incomplete, true);
+  assert.equal(context.limitations.length, 65);
+  assert.match(context.limitations.at(-1), /^[1-9]\d* additional capture limitation\(s\) omitted from list$/);
+  const manifest = JSON.parse(readFileSync(context.evidence.manifestPath, "utf8"));
+  assert.deepEqual(manifest.limitations, context.limitations);
+  assert.ok(Buffer.byteLength(buildReviewPrompt(scope, context)) < 64 * 1024);
+
+  // Merged context.limitations and byte-budget caps are enforced through the same bounded collector.
+  const mergedEvidence = store(t, { maxLimitationBytes: 200 });
+  mergedEvidence.required = true;
+  const finished = mergedEvidence.finish(scope, {
+    text: "",
+    incomplete: true,
+    truncated: true,
+    limitations: Array.from({ length: 10 }, (_, i) => `context-limitation-${i}-${"y".repeat(40)}`),
+  });
+  assert.equal(finished.incomplete, true);
+  assert.ok(finished.limitations.length < 10);
+  assert.match(finished.limitations.at(-1), /^[1-9]\d* additional capture limitation\(s\) omitted from list$/);
 });

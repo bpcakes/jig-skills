@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { assertScopeMatchesFingerprint, runAdapterSession } from "../skills/panel-review/scripts/adapter-runtime.mjs";
+import { gitText } from "../skills/panel-review/scripts/git-runtime.mjs";
 import { ReviewEvidence } from "../skills/panel-review/scripts/review-evidence.mjs";
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
@@ -132,12 +133,14 @@ test("runAdapterSession validates inputs, prevents duplicate transcripts, awaits
   // Uppercase fingerprint survives default/custom normalizeOptions, omitted timeoutMs gets a default, and async getReport runs before cleanup.
   let evidenceDir;
   let observedTimeout;
+  let observedFingerprint;
   const report = await runAdapterSession({
     label: "Test",
     options: { cwd: root, scope: "working-tree", expectedFingerprint: fingerprint.toUpperCase() },
     normalizeOptions: () => ({ expectedFingerprint: "" }),
     execute: async ({ options, evidence, startTranscript }) => {
       observedTimeout = options.timeoutMs;
+      observedFingerprint = options.expectedFingerprint;
       evidenceDir = evidence.directory;
       startTranscript("claude", "final-output");
       assert.throws(() => startTranscript("claude", "final-output"), /already been started/);
@@ -150,7 +153,29 @@ test("runAdapterSession validates inputs, prevents duplicate transcripts, awaits
   });
   assert.equal(report, "Async report");
   assert.equal(observedTimeout, 28 * 60 * 1000);
+  assert.equal(observedFingerprint, fingerprint);
   assert.equal(existsSync(evidenceDir), false);
+
+  // A custom normalizeOptions returning an empty fingerprint cannot bypass initial verification.
+  let executedMismatched = false;
+  const wrongFingerprint = (fingerprint.startsWith("0") ? "F" : "0").repeat(64);
+  await assert.rejects(
+    runAdapterSession({
+      label: "Test",
+      options: { cwd: root, scope: "working-tree", expectedFingerprint: wrongFingerprint },
+      normalizeOptions: () => ({ expectedFingerprint: "" }),
+      execute: async () => { executedMismatched = true; return "unexpected"; },
+    }),
+    /review scope fingerprint changed/,
+  );
+  assert.equal(executedMismatched, false);
+
+  // Caller env overrides passed to runGitCommand/gitText still pass through localGitEnvironment sanitization.
+  const other = repository(directory, "other");
+  const resolvedGitDir = await gitText(root, ["rev-parse", "--absolute-git-dir"], {
+    env: { GIT_DIR: path.join(other, ".git"), GIT_OPTIONAL_LOCKS: "1", LC_ALL: "C" },
+  });
+  assert.equal(realpathSync(resolvedGitDir), realpathSync(path.join(root, ".git")));
 
   // A cleanup failure attaches to a primary failure instead of replacing it, and still fails a succeeding session.
   const primary = Object.assign(new Error("provider crashed"), { providerError: "boom" });

@@ -304,3 +304,18 @@ test('Beads preserves IDs escaped by its CSV spreadsheet protection', { skip }, 
   assert.deepEqual(explicit.outcomes, again.outcomes);
   assert.equal(f.issues().length, 1);
 });
+
+test('Beads logFindings honors abort signals before preflight and during scope capture without mutating tracker', { skip }, async t => {
+  const f = fixture(t);
+  const result = await f.payload();
+  const reason = Object.assign(new Error('beads log aborted'), { cancelled: true });
+  await assert.rejects(
+    logFindings({ ...f.receipt, cwd: path.join(f.cwd, 'missing-dir') }, result, { signal: AbortSignal.abort(reason) }),
+    error => error === reason,
+  );
+  await assert.rejects(
+    logFindings(f.receipt, result, { signal: AbortSignal.abort(reason) }),
+    error => error === reason,
+  );
+  assert.equal(f.issues().length, 0);
+});
