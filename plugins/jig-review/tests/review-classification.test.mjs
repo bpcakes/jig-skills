@@ -41,6 +41,7 @@ function repoFixture(t) {
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.invalid");
   writeFileSync(path.join(root, "value.cjs"), "module.exports = 0;\n");
+  writeFileSync(path.join(root, "first.cjs"), "module.exports = items => items[0] || 'empty';\n");
   git("add", ".");
   git("commit", "-qm", "initial");
   writeFileSync(path.join(root, "value.cjs"), "module.exports = 1;\n");
@@ -298,15 +299,15 @@ test("triage assignment schema enforces required classification and non-required
       },
     ],
   }), /required acceptance or validation findings cannot be deferred/);
-  // Cannot defer without origin + riskProfile + non-blocking valueProfile.
+  // Cannot defer without origin, riskProfile and valueProfile.
   assert.throws(() => assertResult(assignment, {
     ...envelope,
     decisions: [
       { id: "f-code", status: "deferred", evidence: "Missing classification." },
       { id: "requirement-value", status: "actionable", evidence: "Unmet." },
     ],
-  }), /deferred findings require origin, riskProfile, and a non-blocking valueProfile/i);
-  // Cannot defer a must-fix / worth-fixing finding.
+  }), /deferred findings require origin, riskProfile, and valueProfile/i);
+  // A new regression cannot use the scope exception.
   assert.throws(() => assertResult(assignment, {
     ...envelope,
     decisions: [
@@ -320,7 +321,46 @@ test("triage assignment schema enforces required classification and non-required
       },
       { id: "requirement-value", status: "actionable", evidence: "Unmet." },
     ],
-  }), /non-blocking valueProfile/);
+  }), /only unrelated pre-existing defects/);
+});
+
+test("scope deferral preserves real defects without relaxing the value rules for new or required findings", () => {
+  const decide = (finding, fields) => assertResult({
+    id: "triage", role: "triage", fingerprint: "base",
+    contract: { acceptanceCriteria: [{ id: "export" }] }, findings: [finding],
+  }, {
+    assignmentId: "triage", fingerprint: "base",
+    decisions: [{ id: finding.id, evidence: "Compared the old and current callers.", ...fields }],
+  });
+  const code = { id: "f-code", severity: "critical" };
+  for (const valueProfile of ACTIONABLE_VALUE_PROFILES) {
+    const deferred = { status: "deferred", origin: "pre-existing", riskProfile: "happy-path", valueProfile };
+    assert.doesNotThrow(() => decide(code, deferred));
+    for (const field of ["origin", "riskProfile", "valueProfile"]) {
+      const missing = { ...deferred };
+      delete missing[field];
+      assert.throws(() => decide(code, missing), /deferred findings require origin, riskProfile, and valueProfile/);
+    }
+    assert.throws(() => decide(code, { ...deferred, origin: "newly-introduced" }), /only unrelated pre-existing defects/);
+    for (const id of ["requirement-export", "validation-suite"]) {
+      assert.throws(() => decide({ id, required: true }, deferred), /required acceptance or validation/);
+    }
+    const repair = { ...deferred, status: "actionable" };
+    assert.throws(() => decide(code, repair), /pre-existing/);
+    assert.throws(() => decide(code, { ...repair, criterionId: "unrelated" }), /Malformed triage/);
+    assert.doesNotThrow(() => decide(code, { ...repair, criterionId: "export" }));
+    const prior = { ...code, ...deferred };
+    assert.throws(() => decide(prior, { status: "actionable", valueProfile }), /pre-existing/);
+    const rediscovered = { ...prior, status: "unresolved", history: [deferred, { event: "reported" }] };
+    assert.throws(() => decide(rediscovered, { status: "actionable", origin: "newly-introduced" }), /reclassify/);
+    assert.doesNotThrow(() => decide(prior, { ...repair, origin: "newly-introduced",
+      evidence: "The changed export now passes null to this previously unreachable branch." }));
+    const selected = { ...code, promotionReason: "User selected this exact finding." };
+    assert.throws(() => decide(selected, deferred), /only unrelated pre-existing defects/);
+    assert.doesNotThrow(() => decide(selected, repair));
+    assert.doesNotThrow(() => decide({ id: "requirement-export", required: true }, repair));
+    assert.throws(() => decide({ id: "validation-suite", required: true }, repair), /pre-existing/);
+  }
 });
 
 test("reopening a deferred claim requires an explicit reassessment of its value", () => {
@@ -332,6 +372,47 @@ test("reopening a deferred claim requires an explicit reassessment of its value"
   });
   assert.throws(() => decide({}), /reclassify the deferred finding/);
   for (const valueProfile of ACTIONABLE_VALUE_PROFILES) assert.doesNotThrow(() => decide({ valueProfile }));
+});
+
+test("a real pre-existing defect stays in the handoff and out of repair even when fresh reviewers repeat it", async t => {
+  const f = repoFixture(t);
+  const old = { key: "zero-discarded", path: "first.cjs", severity: "critical", title: "Zero is lost",
+    evidence: "first([0]) returns 'empty' at the pinned base and at the tip. The changed export has no caller here." };
+  f.reviewers[1].report = old.evidence;
+  const classification = { origin: "pre-existing", riskProfile: "happy-path", valueProfile: "must-fix", rootCauseScope: "local" };
+  const handoff = createHandoff({
+    capture: await f.capture(), brief: readBrief(f.briefFile), reviewers: f.reviewers,
+    findings: [
+      { key: "wrong-export", path: "value.cjs", severity: "low", title: "Wrong export", evidence: "Exports 1.", sources: ["Claude"] },
+      { ...old, ...classification, sources: ["Codex"] },
+    ],
+  });
+  let run = await runUntilBoundary((await f.start(handoff)).directory);
+  const [target, legacy] = run.pending.assignment.findings;
+  assert.match(run.pending.assignment.instructions, /Defer verified pre-existing defects by default/);
+  const repair = { id: target.id, status: "actionable", origin: "pre-existing", criterionId: "value",
+    valueProfile: "must-fix", evidence: "Neither the base nor the tip exports 2, which the user explicitly requires." };
+  const defer = { id: legacy.id, status: "deferred", ...classification, evidence: old.evidence };
+  await assert.rejects(respond(run, { decisions: [repair, { id: legacy.id, status: "actionable", evidence: "Critical." }] }),
+    /pre-existing/, "Omitting a known origin must not expand the repair");
+  run = await respond(run, { decisions: [repair, defer] });
+  assert.equal(run.pending.role, "repair");
+  assert.deepEqual(run.pending.assignment.findings.map(f => f.id), [target.id]);
+  assert.equal(run.pending.assignment.findings[0].history.at(-1).criterionId, "value");
+  writeFileSync(path.join(f.root, "value.cjs"), "module.exports = 2;\n");
+  run = await respond(run, { workspaceEdits: [{ path: "value.cjs", reason: "Export 2", findingIds: [target.id] }] });
+  for (let pass = 0; pass < 2; pass++) {
+    assert.equal(run.pending.role, "review");
+    run = await respond(run, { complete: true, findings: [{ ...old, severity: "high" }],
+      acceptance: [{ criterionId: "value", status: "satisfied", evidence: "Export and receipt agree.", validationIds: ["unit"] }] });
+    assert.equal(run.pending.role, "triage");
+    run = await respond(run, { decisions: [{ id: target.id, status: "fixed", evidence: "Export 2 passed." }, defer] });
+  }
+  assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
+  assert.equal(run.round, 1);
+  assert.equal(run.validation.length, 1);
+  assert.deepEqual(status(run).filesChanged, ["value.cjs"]);
+  assert.deepEqual(status(run).deferredFindings, [{ id: legacy.id, ...old, ...classification }]);
 });
 
 for (const [priorPath, priorKey, rediscovered] of [

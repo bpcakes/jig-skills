@@ -43,13 +43,21 @@ test("review wire schema carries the exact envelope, severity vocabulary and req
 
 test("triage schema binds decisions to the complete ledger and supports one structured question", () => {
   const [decisions, question] = resultSchema({ ...base, role: "triage" }).oneOf[0].oneOf;
-  const [actionable, deferred, other] = decisions.properties.decisions.items.oneOf;
-  for (const variant of [actionable, deferred, other]) assert.deepEqual(variant.properties.id.enum, ["f-1"]);
+  const [actionable, selected, requiredByContract, deferred, existing, other] = decisions.properties.decisions.items.oneOf;
+  for (const variant of [actionable, deferred, other, existing, requiredByContract]) assert.deepEqual(variant.properties.id.enum, ["f-1"]);
   assert.deepEqual(actionable.properties.status.enum, ["actionable"]);
   assert.deepEqual(actionable.properties.valueProfile.enum, ["must-fix", "worth-fixing"]);
+  assert.deepEqual(actionable.properties.origin.enum, ["newly-introduced"]);
   assert.deepEqual(deferred.properties.status.enum, ["deferred"]);
   assert.deepEqual(deferred.properties.valueProfile.enum, ["questionable", "diminishing-returns", "negative-value"]);
   assert.deepEqual(deferred.required, ["id", "status", "evidence", "origin", "riskProfile", "valueProfile"]);
+  assert.deepEqual(existing.properties.status.enum, ["deferred"]);
+  assert.deepEqual(existing.properties.origin.enum, ["pre-existing"]);
+  assert.deepEqual(existing.properties.valueProfile.enum, ["must-fix", "worth-fixing"]);
+  assert.deepEqual(existing.required, deferred.required);
+  assert.equal(selected.properties.id, false);
+  assert.deepEqual(requiredByContract.properties.criterionId.enum, ["behavior", "compatibility"]);
+  assert.ok(requiredByContract.required.includes("criterionId"));
   assert.deepEqual(other.properties.status.enum, ["rejected", "fixed", "blocked", "awaiting-validation"]);
   assert.equal(decisions.properties.decisions.minItems, 1);
   assert.equal(decisions.properties.decisions.maxItems, 1);

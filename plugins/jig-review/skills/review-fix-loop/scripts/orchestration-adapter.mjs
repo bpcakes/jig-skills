@@ -155,7 +155,8 @@ try {
         }
         return { directory: run.directory, id: run.id, phase: result.phase, outcome: result.outcome,
         waiting: result.waiting, question: result.question, providerCoverage: result.providerCoverage,
-        commitRange: result.commitRange, findings: result.findings, cleanupBlocked: result.cleanupBlocked,
+        commitRange: result.commitRange, findings: result.findings, deferredFindings: result.deferredFindings,
+        cleanupBlocked: result.cleanupBlocked,
         applicationRecovery: result.applicationRecovery, fingerprint: run.fingerprint.fingerprint,
         head: run.fingerprint.headOid, contractHash: run.contractHash, candidate };
       }, () => ({ directory: run.directory, id: run.id, phase: run.phase, waiting: true, candidate: null }));

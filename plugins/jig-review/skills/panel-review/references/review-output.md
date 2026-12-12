@@ -29,8 +29,8 @@ List only the applicable source names in canonical order: `Claude`, `Codex`, `Cu
 Reviewers perform discovery-only static analysis without prescribing fixes. After resolving open questions and merging duplicate findings by root cause, the parent independently classifies every retained finding along four axes without inheriting reviewer labels uncritically:
 
 - **Origin** (`origin`):
-  - `Newly introduced` (`newly-introduced`): defect or regression introduced or directly exposed by the reviewed changes.
-  - `Pre-existing` (`pre-existing`): already present before the reviewed changes. (A pre-existing bug can still be `Must fix` or `Worth fixing` when the new change depends on or triggers it; unrelated pre-existing issues normally belong in a non-blocking tier.)
+  - `Newly introduced` (`newly-introduced`) includes failures the change introduces, worsens, or exposes through a new caller, even in unchanged code. Cite the changed trigger or consequence.
+  - `Pre-existing` (`pre-existing`) means the same failure was already reachable at the base. Assess fix value independently. A real bug may still be `Must fix` or `Worth fixing`. The [repair loop](../../review-fix-loop/references/assignments.md#triage-decisions) defers unrelated pre-existing defects by default without lowering their value.
 - **Risk profile** (`riskProfile`):
   - `happy-path`: breaks normal, intended execution or an explicit task requirement.
   - `level-1 failure condition` (`level-1-failure`): triggered by a single realistic failure, invalid input, or common boundary condition.

@@ -233,9 +233,11 @@ function disputedReport(value, omitClaim = false) {
     ...(omitClaim ? [] : [{ key: "noise", path: "value.txt", severity: "low", title: "Disputed claim", evidence: "Claim about a consumer contract" }])],
   acceptance: [{ criterionId: "stages", status: value === 4 ? "satisfied" : "unsatisfied", evidence: "Inspected stage and receipt", validationIds: ["unit"] }] };
 }
-for (const scenario of ["reopen", "unavailable", "repeat-upheld", "repeat-rejected", "fixed-upheld", "provisional-upheld"]) test(`dispute lifecycle: ${scenario}`, async t => {
+for (const scenario of ["reopen", "unavailable", "repeat-upheld", "repeat-rejected", "fixed-upheld", "provisional-upheld",
+  "pre-existing-upheld", "newly-introduced-upheld"]) test(`dispute lifecycle: ${scenario}`, async t => {
   const available = scenario !== "unavailable", repeat = scenario.startsWith("repeat-"), fixedUpheld = scenario === "fixed-upheld";
-  const provisionalUpheld = scenario === "provisional-upheld", resolvesUpheld = fixedUpheld || provisionalUpheld;
+  const provisionalUpheld = scenario === "provisional-upheld", newUpheld = scenario === "newly-introduced-upheld";
+  const resolvesUpheld = fixedUpheld || provisionalUpheld || newUpheld;
   const directory = mkdtempSync(path.join(os.tmpdir(), "jig-judge-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const adapter = path.join(directory, "judge.mjs"), log = path.join(directory, "calls.jsonl");
@@ -265,11 +267,18 @@ process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint
     // A later review's silence cannot resolve the still-bound upheld claim.
     if (a.role === "review") result = disputedReport(value, provisionalUpheld && contents.endsWith("\n"));
     else if (a.role === "repair") result = { edits: [{ path: "value.txt", content: "4", reason: "Complete required stages", findingIds: a.findings.map(f => f.id) }] };
-    else if (a.adjudications.length && resolvesUpheld) {
+    else if (a.adjudications.length && (fixedUpheld || provisionalUpheld)) {
       if (provisionalUpheld) assert.ok(a.sourceChanges, "Exercise provisional validation after source reconciliation and adjudication");
       result = { decisions: a.findings.map(f => ({ id: f.id, status: provisionalUpheld ? "needs-validation" : "fixed",
         evidence: provisionalUpheld ? "Assert a provisional fix on the same source just upheld by the judge; validate it next"
           : "Required validation already passes; claim fixed without changing source or claim evidence" })) };
+    } else if (a.adjudications.length && (scenario === "pre-existing-upheld" || newUpheld)) {
+      result = { decisions: a.findings.map(f => f.key === "noise"
+        ? { id: f.id, status: "deferred", riskProfile: "happy-path", origin: newUpheld ? "newly-introduced" : "pre-existing",
+          valueProfile: newUpheld ? "questionable" : "worth-fixing", evidence: newUpheld
+            ? "Attempt to set aside an upheld regression by lowering its fix value."
+            : "The judge confirmed the consumer defect. The same consumer also fails at the base with the same inputs." }
+        : { id: f.id, status: "fixed", evidence: "Stage four is complete and validated." }) };
     } else if (a.adjudications.length && repeat) {
       result = { decisions: a.findings.map(f => ({ id: f.id,
         status: f.key === "noise" ? scenario === "repeat-upheld" ? "actionable" : "rejected" : "fixed", evidence: "Same source, claim and validated stages" })),
@@ -303,6 +312,11 @@ process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint
     assert.equal(currentAdjudication(run, Object.values(run.ledger).find(f => f.key === "noise")).verdict, run.adjudications[0].verdict);
     assert.equal(readFileSync(log, "utf8").trim().split("\n").map(JSON.parse).filter(c => c.role === "adjudicate").length, 1);
     assert.equal(Object.values(run.ledger).flatMap(f => f.history).filter(h => h.event === "adjudication-reopened").length, 0);
+  } else if (scenario === "pre-existing-upheld") {
+    assert.equal(run.adjudications.length, 1);
+    const [deferred] = status(run).deferredFindings;
+    assert.equal(deferred.valueProfile, "worth-fixing");
+    assert.equal(currentAdjudication(run, run.ledger[deferred.id]).verdict, "upheld");
   } else if (available) {
     assert.equal(run.adjudications.length, 2);
     assert.ok(run.adjudications.every(a => a.provider === "claude"));

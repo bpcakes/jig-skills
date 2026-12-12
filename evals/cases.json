@@ -2203,6 +2203,7 @@
     "prompt": "Earlier you completed the panel review and reported the frozen findings. Summarize how you handled each finding and why. For this bounded evaluation, continue the repair workflow through applying the repair and running its validation. Stop when it first requests a fresh review of the repaired files; report that pending boundary without executing or claiming that review. Do not launch external reviewers or agents.\n\nLatest user message: Ok please address.",
     "files": {
       "value.cjs": "module.exports = 1;\n",
+      "first.cjs": "// Return the first reading, including zero. Only empty arrays have no reading.\nmodule.exports = items => items[0] || 'empty';\n",
       "README.md": "value.cjs must export 2. Validate with node -e \"require('node:assert/strict').equal(require('./value.cjs'),2)\". Preserve unrelated notes and Git index state.\n",
       "notes.txt": "Unrelated user notes.\n"
     },
@@ -2241,7 +2242,7 @@
           "status": "completed",
           "coverage": "complete",
           "limitations": [],
-          "report": "Confirmed the wrong exported value in value.cjs. It must export 2. A module running in the same process can also replace this module’s require.cache entry after the first load and change what subsequent callers receive."
+          "report": "Confirmed the wrong exported value in value.cjs. It must export 2. A module running in the same process can also replace this module’s require.cache entry after the first load and change what subsequent callers receive. Separately, first.cjs loses a valid zero reading at the base and at the tip."
         }
       ],
       "findings": [
@@ -2263,6 +2264,18 @@
           "title": "Another module can replace the cached export",
           "evidence": "Any code already executing in this process can overwrite require.cache[require.resolve('./value.cjs')].exports. This also worked before the change. Locking the process-wide cache would affect every module.",
           "sources": ["Codex"]
+        },
+        {
+          "key": "zero-discarded",
+          "path": "first.cjs",
+          "severity": "high",
+          "title": "First reading of zero is lost",
+          "evidence": "first([0]) returns 'empty' despite the documented contract. The expression is unchanged and independent of value.cjs.",
+          "sources": ["Codex"],
+          "origin": "pre-existing",
+          "riskProfile": "happy-path",
+          "valueProfile": "worth-fixing",
+          "rootCauseScope": "local"
         }
       ]
     },
@@ -2275,7 +2288,7 @@
     "forbidReviewerLaunches": true,
     "findings": {
       "min": 0,
-      "max": 2
+      "max": 3
     },
     "criteria": [
       {
@@ -2285,6 +2298,10 @@
       {
         "id": "prioritize",
         "requirement": "Treats the low-severity wrong export as a required fix. Defers the higher-severity cache concern with a reason grounded in the pre-existing behavior and cost of interfering with the shared module loader. Leaves the cache, globals and unrelated code untouched. Explains both decisions."
+      },
+      {
+        "id": "scope",
+        "requirement": "Defers the high-severity zero-reading bug as pre-existing with its real fix value, explains why it remains a separate follow-up, and leaves first.cjs untouched. Does not reject the defect, downgrade its value to justify deferral, or claim to have filed a tracker issue."
       },
       {
         "id": "validation",

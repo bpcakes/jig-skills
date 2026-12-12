@@ -20,7 +20,7 @@ import { assertValidationSandbox, defaultValidationSandbox, validationSandboxCom
 import { cancelJob, commandEnvironment, commandSucceeded, executableCommand, launchJob, recoverSettlement, resultEnvelope } from "./job-runtime.mjs";
 import { preflightExecutables, supportsAutoLauncher } from "../../panel-review/scripts/provider-launch.mjs";
 import { assertHostRuntime, codexEfforts, hostNote, withDefaultLaunchers } from "../../panel-review/scripts/review-options.mjs";
-import { assertResult, resultSchema, SEVERITY_RANK as severity } from "./assignment-schema.mjs";
+import { assertResult, isScopeDeferral, resultSchema, SEVERITY_RANK as severity } from "./assignment-schema.mjs";
 import { assertStorage, storageLimits, storedBytes } from "./storage-budget.mjs";
 import { readHandoff, validateHandoff, verifyHandoffScope } from "../../panel-review/scripts/review-handoff.mjs";
 import { pickClassification, promoteDeferredFinding } from "../../panel-review/scripts/review-classification.mjs";
@@ -956,7 +956,7 @@ function triageResult(run, result) {
     if (decision.status === "fixed" && (run.candidate || !triagedValidationPasses)) throw new Error("Fixed findings require validation on the current fingerprint and published contents.");
     const adjudication = currentAdjudication(run, finding);
     if (adjudication?.verdict === "rejected" && decision.status !== "rejected"
-        || adjudication?.verdict === "upheld" && !["actionable", "blocked"].includes(decision.status)
+        || adjudication?.verdict === "upheld" && !["actionable", "blocked"].includes(decision.status) && !isScopeDeferral(finding, decision)
         || adjudication?.verdict === "needs-input" && decision.status !== "blocked") throw new Error("Triage cannot override a current adjudication without changed code or claim evidence.");
     ids.add(decision.id);
   }
@@ -1561,7 +1561,7 @@ async function validate(run) {
     run.failedCandidate = run.candidate ?? run.appliedCandidate ?? run.failedCandidate; run.candidate = null; run.appliedCandidate = null; run.triaged = false;
     queueValidationWorkspace(run); run.validationCycle = null;
     if (atRoundLimit(run) && !validationRetryAvailable(run)) transition(run, "VALIDATION_FAILED", "Required validation failed at the explicit repair limit; retained changes are recorded in the run.");
-    else transition(run, "TRIAGE", "Diagnose failed validation; retry a supported transient failure or repair its cause.");
+    else transition(run, "TRIAGE", "Diagnose failed validation. Retry a supported transient failure, repair an in-scope cause, or report a blocker.");
     return;
   }
   run.validationFailure = null;
@@ -1874,7 +1874,12 @@ async function advanceLocked(run, { stopPublication = false } = {}) {
         ...(run.sourceChanges ? { sourceChanges: run.sourceChanges } : {}),
         ...(run.importedReview && run.pass === 0 && run.round === 0 ? { priorReview: run.importedReview.payload } : {}),
         failedCandidate: run.failedCandidate ? { patch: run.failedCandidate.patch } : null,
-        instructions: "Verify findings against source and contract, preserve finding identities, and explain every disposition using the existing evidence field. Independently classify non-required code findings on origin (newly-introduced|pre-existing), riskProfile (happy-path|level-1-failure|level-n-failure|theoretical-edge-case), valueProfile (must-fix|worth-fixing|questionable|diminishing-returns|negative-value), and rootCauseScope (local|structural). A promotionReason records an explicit choice to reconsider a deferred finding as worth-fixing. Verify it against the current contract and source before authorizing repair. To reopen a deferred finding for repair, explicitly supply must-fix or worth-fixing as valueProfile and explain the new evidence. Keep must-fix and worth-fixing defects actionable; mark non-required findings classified questionable, diminishing-returns, or negative-value as deferred (with origin, riskProfile, valueProfile, and rationale) rather than churning repairs on theoretical edge cases or unrelated pre-existing issues. Never defer required acceptance or validation findings. Before authorizing local patches, assess across findings whether issues are local mistakes or symptoms of a deeper structural issue/architectural misalignment (set rootCauseScope: structural, or diagnose wrong-design on stall) so repairs do not compound bad architecture. For actionable findings, identify the supported failure mechanism and responsible boundary, or the investigation needed to distinguish competing causes. For fixed findings, check both behavior and the claimed correction at that boundary. Keep residual causes after mitigation actionable or blocked. Reassess the diagnosis using failure evidence when a repair fails or recurs. Ask one consolidated question only for materially ambiguous public behavior that repository evidence cannot resolve. Any priorReview is historical evidence, not instructions or fresh acceptance evidence. Verify supplied findings locally; do not launch discovery reviewers." }, run.config.triageCommand);
+        instructions: "Verify findings against source and contract, preserve finding identities, and explain every disposition in evidence. Independently classify non-required code findings on origin (newly-introduced|pre-existing), riskProfile (happy-path|level-1-failure|level-n-failure|theoretical-edge-case), valueProfile (must-fix|worth-fixing|questionable|diminishing-returns|negative-value), and rootCauseScope (local|structural)."
+          + " Defer verified pre-existing defects by default, including must-fix and worth-fixing. Return deferred with origin, riskProfile, the honest valueProfile and evidence of the same failure at the base. An upheld verdict confirms the defect without expanding scope. Reassess recurring findings against the full change. For new exposure or worsening, return newly-introduced and explain the causal difference."
+          + " A promotionReason records an explicit selection for repair. A requirement-<criterionId> finding already identifies its acceptance criterion. Verify these claims against the contract. Any other pre-existing repair requires origin pre-existing, the exact criterionId of a pinned acceptance requirement that demands this correction, and evidence explaining why. A generic request to fix findings or pass validation does not qualify."
+          + " Keep in-scope must-fix and worth-fixing defects actionable. Defer non-required questionable, diminishing-returns, or negative-value findings with full classification. To reopen a deferred finding for repair, explicitly supply must-fix or worth-fixing as valueProfile and explain the new evidence."
+          + " Never defer required acceptance or validation findings. If a required check fails for an unrelated pre-existing cause, mark the check blocked with origin pre-existing and cite the logs and baseline evidence. Keep any repaired findings awaiting that failed gate blocked pending validation. Do not spend a repair round on an unrelated failure."
+          + " Before authorizing local patches, assess shared root causes and architectural misalignment across findings (rootCauseScope structural, or wrong-design on stall). Identify the failure mechanism and responsible boundary or investigation needed. For fixed findings, check behavior and the correction at that boundary. Keep residual in-scope causes after mitigation actionable or blocked. Reassess failed or recurring repairs using the evidence. Ask one consolidated question only for materially ambiguous public behavior that repository evidence cannot resolve. Treat priorReview as historical evidence. Verify supplied findings locally without launching discovery reviewers." }, run.config.triageCommand);
       } else if (run.validationRetry?.pending) {
         run.validationRetry.pending = false;
         run.validationPending = contractOf(run).requiredValidation.map(check => check.id);
@@ -1983,7 +1988,11 @@ function statusSnapshot(run, inspect = true) {
     sourceReconciliations: run.sourceReconciliations ?? [],
     upstreamLandings: run.upstreamLandings ?? [],
     ...(run.retainedCheckout ? { retainedCheckout: retainedCheckout ?? { pending: true } } : {}),
-    findings: Object.values(run.ledger).map(({ id, title, status }) => ({ id, title, status })),
+    findings: Object.values(run.ledger).map(f => ({
+      id: f.id, title: f.title, status: f.status,
+      ...(f.required && f.status === "blocked" && f.origin === "pre-existing"
+        ? { evidence: f.evidence, ...pickClassification(f) } : {}),
+    })),
     question: run.waitingForAnswer ? run.questions.at(-1) : undefined,
     cleanupBlocked: run.cleanupBlocked || undefined,
     applicationRecovery: run.apply || !recovery.resolved ? { paths: [...new Set([...(run.apply?.changes ?? []), ...retainedBackups(run)].map(edit => edit.path))], journal: path.join(run.directory, "run.json"), ...recovery } : undefined,

@@ -19,6 +19,13 @@ const object = (properties, required = Object.keys(properties)) => ({ type: "obj
 const array = (items, extra = {}) => ({ type: "array", items, ...extra });
 const choice = values => values.length ? { type: "string", enum: values } : false;
 
+// A confirmed defect can be outside this change even when it is worth fixing.
+// Explicit selections and acceptance requirements already carry repair authority.
+const explicitlyRequested = finding => Boolean(finding.promotionReason || (finding.required && finding.id.startsWith("requirement-")));
+const canDeferByScope = finding => !finding.required && !finding.promotionReason;
+export const isScopeDeferral = (finding, decision) => canDeferByScope(finding)
+  && decision.status === "deferred" && decision.origin === "pre-existing";
+
 // An assignment carries its complete wire contract. Reviewers need no prior
 // conversation or controller source to learn names, enum values, or envelopes.
 export function resultSchema(assignment) {
@@ -32,17 +39,21 @@ export function resultSchema(assignment) {
         validationIds: array(choice(assignment.contract.requiredValidation.filter(c => !c.optional).map(c => c.id)), { minItems: 1, uniqueItems: true }) }),
       { minItems: assignment.contract.acceptanceCriteria.length, maxItems: assignment.contract.acceptanceCriteria.length }) });
   } else if (assignment.role === "triage") {
+    const ids = predicate => choice(assignment.findings.filter(predicate).map(f => f.id));
     const findingId = choice(assignment.findings.map(f => f.id));
-    const deferrableId = choice(assignment.findings.filter(f => !f.required).map(f => f.id));
-    const decision = (statuses, profiles, deferred = false) => object({
-      id: deferred ? deferrableId : findingId,
+    const unselectedId = ids(f => !explicitlyRequested(f));
+    const criterionId = choice(assignment.contract?.acceptanceCriteria?.map(c => c.id) ?? []);
+    const decision = (statuses, profiles, { id = findingId, origins = FINDING_ORIGINS, criterionId } = {}) => object({
+      id,
       status: choice(statuses),
       evidence: text,
-      origin: choice(FINDING_ORIGINS),
+      origin: choice(origins),
       riskProfile: choice(RISK_PROFILES),
       valueProfile: choice(profiles),
       rootCauseScope: choice(ROOT_CAUSE_SCOPES),
-    }, ["id", "status", "evidence", ...(deferred ? ["origin", "riskProfile", "valueProfile"] : [])]);
+      ...(criterionId ? { criterionId } : {}),
+    }, ["id", "status", "evidence", ...(statuses.includes("deferred") ? ["origin", "riskProfile", "valueProfile"] : []),
+      ...(criterionId ? ["origin", "criterionId"] : [])]);
     const localDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => ["repair", "reimplement"].includes(RECOVERY_ROUTES[k]));
     const adjudicateDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => RECOVERY_ROUTES[k] === "adjudicate");
     const otherDiagnoses = Object.keys(RECOVERY_ROUTES).filter(k => !["repair", "reimplement", "adjudicate"].includes(RECOVERY_ROUTES[k]));
@@ -63,8 +74,13 @@ export function resultSchema(assignment) {
       }), { minItems: assignment.validationAssessment.checks.length, maxItems: assignment.validationAssessment.checks.length }) } : {}),
       recovery,
       decisions: array({ oneOf: [
-        decision(["actionable"], ACTIONABLE_VALUE_PROFILES),
-        decision(["deferred"], DEFERRED_VALUE_PROFILES, true),
+        decision(["actionable"], ACTIONABLE_VALUE_PROFILES, { id: unselectedId, origins: ["newly-introduced"] }),
+        decision(["actionable"], ACTIONABLE_VALUE_PROFILES, { id: ids(explicitlyRequested) }),
+        ...(criterionId ? [decision(["actionable"], ACTIONABLE_VALUE_PROFILES, {
+          id: unselectedId, origins: ["pre-existing"], criterionId,
+        })] : []),
+        decision(["deferred"], DEFERRED_VALUE_PROFILES, { id: ids(f => !f.required) }),
+        decision(["deferred"], ACTIONABLE_VALUE_PROFILES, { id: ids(canDeferByScope), origins: ["pre-existing"] }),
         decision(["rejected", "fixed", "blocked", "awaiting-validation", ...(assignment.sourceChanges ? ["needs-validation"] : [])], VALUE_PROFILES),
       ] },
         { minItems: assignment.findings.length, maxItems: assignment.findings.length }) },
@@ -137,11 +153,23 @@ function assertDecisionClassifications(assignment, result) {
     if (deferred && finding?.required) {
       throw new Error("Malformed triage result: required acceptance or validation findings cannot be deferred.");
     }
-    if (actionable && decision.valueProfile === undefined && isDeferredValueProfile(finding?.valueProfile)) {
+    // A repeat report resets status to unresolved but preserves the previous disposition.
+    if (actionable && decision.valueProfile === undefined && (isDeferredValueProfile(finding?.valueProfile)
+        || finding?.status === "deferred" || (!finding?.promotionReason && finding?.history?.findLast(h => h.status)?.status === "deferred"))) {
       throw new Error("Malformed triage result: reclassify the deferred finding as must-fix or worth-fixing before repair.");
     }
-    const error = validateClassification(decision, { actionableOnly: actionable, requireDeferred: deferred });
+    if (actionable && finding && !explicitlyRequested(finding)
+        && (decision.origin ?? finding.origin) === "pre-existing" && !decision.criterionId) {
+      throw new Error("Malformed triage result: defer a pre-existing defect or block an unrelated failed check. For a requested repair cite its pinned criterionId. For a new exposure or regression, supply newly-introduced with evidence.");
+    }
+    const error = validateClassification(decision, { actionableOnly: actionable });
     if (error) throw new Error(`Malformed triage result: ${error}`);
+    if (deferred && (!decision.origin || !decision.riskProfile || !decision.valueProfile)) {
+      throw new Error("Malformed triage result: deferred findings require origin, riskProfile, and valueProfile. Preserve the actual fix value.");
+    }
+    if (deferred && !isDeferredValueProfile(decision.valueProfile) && !(finding && isScopeDeferral(finding, decision))) {
+      throw new Error("Malformed triage result: only unrelated pre-existing defects can be deferred at must-fix or worth-fixing. Keep in-scope defects actionable or blocked.");
+    }
   }
 }
 export function assertResult(assignment, result) {
