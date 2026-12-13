@@ -9,11 +9,12 @@ const LAUNCHER_KINDS = new Set(["none", "auto"]);
 const LAUNCHER_COMMANDS = Object.freeze({ claude: "claude", codex: "codex" });
 const DEFAULT_LAUNCHER_BIN = "jig";
 
-// Session markers that a Claude Code or Codex parent sets for its own child
-// processes. A reviewer is an independent CLI session: inheriting these would
-// attach it to the parent's messaging socket, session identity, effort, or
-// sandbox state. Provider configuration such as CLAUDE_CONFIG_DIR, CODEX_HOME,
-// and credential variables is deliberately retained.
+// Session markers that a Claude Code, Codex, or Antigravity parent sets for its
+// own child processes. A reviewer is an independent CLI session: inheriting
+// these would attach it to the parent's messaging socket, language server,
+// CSRF token, session identity, effort, or sandbox state. Provider
+// configuration such as CLAUDE_CONFIG_DIR, CODEX_HOME, AGY_ACCOUNT, and
+// credential variables is deliberately retained.
 const PARENT_SESSION_VARIABLES = Object.freeze([
   "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
@@ -29,6 +30,17 @@ const PARENT_SESSION_VARIABLES = Object.freeze([
   "CLAUDE_EFFORT",
   "CODEX_SANDBOX",
   "CODEX_SANDBOX_NETWORK_DISABLED",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_AGENTAPI_EXE",
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "ANTIGRAVITY_CSRF_TOKEN",
+  "ANTIGRAVITY_LS_ADDRESS",
+  "ANTIGRAVITY_LS_VERSION",
+  "ANTIGRAVITY_PROJECT_ID",
+  "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+  "ANTIGRAVITY_SOURCE_METADATA",
+  "ANTIGRAVITY_TRAJECTORY_ID",
 ]);
 
 // Names the file where an adapter records its provider session. It addresses
@@ -113,6 +125,12 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 function childEnvironment(inherited = process.env, overrides = {}) {
   const environment = { ...inherited };
   for (const name of [...PARENT_SESSION_VARIABLES, ...ADAPTER_VARIABLES]) delete environment[name];
+  // Antigravity scopes all parent-session and language-server variables under
+  // ANTIGRAVITY_*; user credential/profile settings use AGY_*, GEMINI_*, and
+  // GOOGLE_*. Stripping the prefix keeps future session tokens out of children.
+  for (const name of Object.keys(environment)) {
+    if (name.startsWith("ANTIGRAVITY_")) delete environment[name];
+  }
   for (const [name, value] of Object.entries(overrides)) {
     if (value == null) delete environment[name];
     else environment[name] = value;

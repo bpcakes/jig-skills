@@ -141,7 +141,7 @@ Plugin: `jig-review` · [Browse files](plugins/jig-review)
 | [panel-review](plugins/jig-review/skills/panel-review/SKILL.md) | Runs independent reviews over the same Git changes and merges their findings. Claude plus Codex is the default; Cursor and Antigravity are opt-in. | Combined findings |
 | [review-fix-loop](plugins/jig-review/skills/review-fix-loop/SKILL.md) | Runs a persisted controller for ordinary review-and-fix requests, with a pinned task contract, one commit per repair round by default, local validation, and independent terminal reviews of the full fixed-base range. | Code changes and run record |
 
-Both skills run in Codex and Claude Code. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor workspace trust does not isolate project hooks, and Antigravity still loads the user's own global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
+Both skills run in Codex, Claude Code, and Antigravity. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code and Antigravity, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor workspace trust does not isolate project hooks, and Antigravity still loads the user's own global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
 
 ## Installation
 
@@ -186,9 +186,20 @@ Start a new session, then invoke a skill as `/plugin:skill` followed by your req
 
 The Claude marketplace lists the same seven plugins as the Codex marketplace. Explicit-only skills appear in the `/` menu but do not trigger automatically. These commands were checked with Claude Code 2.1.296.
 
+### Install With Antigravity
+
+Install `jig-review` natively into Antigravity from a local clone or GitHub URL:
+
+```sh
+git clone https://github.com/bpcakes/jig-skills.git
+agy plugin install ./jig-skills/plugins/jig-review
+```
+
+Start a new Antigravity session in the project you want to review, then invoke `/panel-review` (explicit-only) or `/review-fix-loop` (or ask to review and fix). Antigravity's terminal sandbox blocks network access, provider credential homes, nested sandboxes, and `.git/` writes, so external reviewer adapters and mutating controller commands request unsandboxed execution approval. Even when invoked from Antigravity App 2.0 or Antigravity IDE, running Antigravity as a reviewer (including the balanced `review-fix-loop` default) requires an installed, authenticated `agy` CLI on `PATH`.
+
 ### Direct Skill Copy
 
-For direct installation into Codex or Claude Code, clone this repository and run the installer from its root:
+For direct installation into Codex, Claude Code, or Antigravity, clone this repository and run the installer from its root:
 
 ```sh
 git clone https://github.com/bpcakes/jig-skills.git
@@ -205,14 +216,19 @@ scripts/install.sh codex rust-error-handling-review
 scripts/install.sh claude rust-error-handling-review
 ```
 
+```sh
+scripts/install.sh antigravity panel-review
+```
+
 Omit the skill name to install every compatible skill, or pass multiple names to select several. The installer copies each complete skill directory and skips existing destinations unless `--force` is provided.
 
 | Host | Default destination | Invocation in the agent's composer |
 |---|---|---|
 | Codex | `${CODEX_HOME:-$HOME/.codex}/skills` | `$rust-error-handling-review Review my current working changes; do not edit code.` |
 | Claude Code | `${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/skills` | `/rust-error-handling-review Review my current working changes; do not edit code.` |
+| Antigravity | `${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}/skills` | `/panel-review --reviewers claude,codex` |
 
-The Claude Code default follows the profile Claude Code itself selects with `CLAUDE_CONFIG_DIR`; a legacy `CLAUDE_HOME` applies only when that is unset. Start a new agent session in the project you want to review after copying. Direct copies use the skill name without the plugin prefix. Claude's `/skill-name` syntax is documented in its [skills guide](https://code.claude.com/docs/en/skills).
+The Claude Code default follows the profile Claude Code itself selects with `CLAUDE_CONFIG_DIR`; a legacy `CLAUDE_HOME` applies only when that is unset. Antigravity installs into `~/.gemini/config/skills` rather than `~/.agents/skills` because Antigravity's terminal sandbox permits executing helper scripts from `~/.gemini/config/skills` while denying `~/.agents/skills`. Antigravity direct installation excludes `herdr-orchestrate`, which currently supports Codex and Claude Code. Start a new agent session in the project you want to review after copying. Direct copies use the skill name without the plugin prefix. Claude's `/skill-name` syntax is documented in its [skills guide](https://code.claude.com/docs/en/skills).
 
 Selecting either review skill installs both matching skills so review-and-fix routing works; selecting `herdr-orchestrate` includes that pair and the Herdr skill exported by the local `herdr --skill` command. Existing dependencies must match their source: this checkout for bundled skills, or the installed Herdr release for `herdr`. Installing all skills without `--force` skips dependents of an incompatible existing copy, warns, and continues with unrelated skills. An explicit dependent selection fails before any copies change unless replacement of its dependency is also selected with `--force`. Each host can run the other as an external reviewer.
 
@@ -261,7 +277,7 @@ Before admission, the skill checks the selected skill paths and versions, manage
 
 ### Requirements
 
-Start with an authenticated Codex or Claude Code installation. Marketplace installation requires the `plugin` commands of Codex or Claude Code; direct copying requires Git and a POSIX shell. The extra runtimes below are needed only for the corresponding helpers or external reviewers, not for every skill.
+Start with an authenticated Codex, Claude Code, or Antigravity installation. Marketplace/plugin installation requires the `plugin` commands of Codex, Claude Code, or Antigravity (`agy`); direct copying requires Git and a POSIX shell. The extra runtimes below are needed only for the corresponding helpers or external reviewers, not for every skill.
 
 | Feature | Additional requirements |
 |---|---|
@@ -272,13 +288,13 @@ Start with an authenticated Codex or Claude Code installation. Marketplace insta
 | Rust Fowler and duplication scanners | Python ≥ 3.10 |
 | Ruby/Rails scanner | Ruby; Minitest for its smoke tests |
 | TypeScript/React scanners | Node.js; use Node 22 or newer. The duplication scanner also needs an existing `typescript` package in the target repository or a global installation. |
-| Panel review and review-fix loop | Node.js ≥ 22, in Codex or Claude Code. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
+| Panel review and review-fix loop | Node.js ≥ 22, in Codex, Claude Code, or Antigravity. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
 | Review-fix controller | Git ≥ 2.42; Linux `flock` or macOS Python 3. Uses the existing project's validation environment; isolated validation is opt-in. |
 | Claude pass in panel review | Installed, authenticated [Claude Code](https://claude.ai/code) CLI |
-| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
+| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code or Antigravity) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
 | Account selection per launch (`--claude-launcher`, `--codex-launcher`) | [Jig](https://github.com/bpcakes/jig-sh) `jig` CLI from a release that includes `launch --auto` (newer than 0.8.0) |
 | Cursor pass in panel review | Installed, authenticated [Cursor Agent](https://cursor.com/) CLI |
-| Antigravity pass in panel review | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`). The optional sandboxed shell needs unprivileged user namespaces on Linux. |
+| Antigravity pass in panel review (and default balanced review-fix loop on Antigravity) | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`) on `PATH`, including when invoked from Antigravity App 2.0 or IDE. The optional sandboxed shell needs unprivileged user namespaces on Linux. |
 
 Scanners generate investigation leads; the agent validates them against source and consumers. Project builds and tests require that project's own toolchain and dependencies. See individual skill documentation for scanner commands and constraints.
 
@@ -394,7 +410,7 @@ git pull --ff-only
 scripts/install.sh codex --force rust-error-handling-review
 ```
 
-Use `claude` instead of `codex` for Claude Code. Omit the skill name to replace all compatible copies. `--force` replaces the entire destination skill directory, including local edits; preserve any customizations first. Restart the agent after updating.
+Use `claude` for Claude Code or `antigravity` for Antigravity instead of `codex`. Omit the skill name to replace all compatible copies. `--force` replaces the entire destination skill directory, including local edits; preserve any customizations first. Restart the agent after updating.
 
 ### An old or duplicate skill still appears
 

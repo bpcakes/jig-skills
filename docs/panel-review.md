@@ -2,9 +2,9 @@
 
 [Back to the skill catalog](../README.md#jig-review)
 
-`jig-review:panel-review` runs independent reviews of the same Git changes and merges their findings. It runs inside Codex or Claude Code. In Codex, a native subagent performs the Codex review and forwarders run the selected external CLIs. In Claude Code, every reviewer, including Codex, runs as an independent CLI process.
+`jig-review:panel-review` runs independent reviews of the same Git changes and merges their findings. It runs inside Codex, Claude Code, or Antigravity. In Codex, a native subagent performs the Codex review and forwarders run the selected external CLIs. In Claude Code and Antigravity, every reviewer, including Codex, runs as an independent CLI process.
 
-Invoke this skill explicitly by name. Both hosts disable automatic invocation; a request for an adversarial review, first-principles analysis, or ablation tests does not select this workflow.
+Invoke this skill explicitly by name. All supported hosts disable automatic invocation; a request for an adversarial review, first-principles analysis, or ablation tests does not select this workflow.
 
 The default reviewers are Claude Code and Codex. Cursor and Antigravity are optional. Review-only requests stop at the report. Ordinary review-and-fix requests route to [review-fix-loop](review-fix-loop.md) without another authorization question. Explicit “once” or “do not re-review” requests permit one repair phase after all reviewer reports are frozen.
 
@@ -12,11 +12,11 @@ Researching material open questions is part of every review. Reviewers and the p
 
 ## Setup and Invocation
 
-Install `jig-review` using the marketplace instructions for [Codex](../README.md#install-with-codex) or [Claude Code](../README.md#install-with-claude-code). You need Node.js 22 or newer. External adapters support Linux, macOS, and Windows through WSL.
+Install `jig-review` using the setup instructions for [Codex](../README.md#install-with-codex), [Claude Code](../README.md#install-with-claude-code), or [Antigravity](../README.md#install-with-antigravity). You need Node.js 22 or newer. External adapters support Linux, macOS, and Windows through WSL.
 
-Each selected external reviewer needs its installed, authenticated CLI: `claude` for Claude Code, `cursor-agent` for Cursor, `agy` for Antigravity, and `codex` when Codex runs with `--codex-runtime cli`, which reviews from a private home that carries the selected account's `auth.json` and the model settings in its `config.toml`, with its instructions, skills, and MCP servers left out. These passes consume provider usage. A native Codex-only review in Codex does not need any external CLI; in Claude Code, every Codex pass needs the `codex` CLI. When compatible Jig is available, omitted Claude and Codex launchers default to `auto` (Codex uses the CLI runtime). Explicit `none` disables detection; a Claude config directory or explicit native Codex runtime preserves that choice. Native-only Codex effort also preserves native execution. With automatic launchers, [Jig](https://github.com/bpcakes/jig-sh) selects the home with the most remaining subscription headroom for each launch; it needs the `jig` executable from a release that includes `launch --auto`.
+Each selected external reviewer needs its installed, authenticated CLI: `claude` for Claude Code, `cursor-agent` for Cursor, `agy` for Antigravity, and `codex` when Codex runs with `--codex-runtime cli`, which reviews from a private home that carries the selected account's `auth.json` and the model settings in its `config.toml`, with its instructions, skills, and MCP servers left out. These passes consume provider usage. A native Codex-only review in Codex does not need any external CLI; in Claude Code and Antigravity, every Codex pass needs the `codex` CLI. When compatible Jig is available, omitted Claude and Codex launchers default to `auto` (Codex uses the CLI runtime). Explicit `none` disables detection; a Claude config directory or explicit native Codex runtime preserves that choice. Native-only Codex effort also preserves native execution. With automatic launchers, [Jig](https://github.com/bpcakes/jig-sh) selects the home with the most remaining subscription headroom for each launch; it needs the `jig` executable from a release that includes `launch --auto`.
 
-Enter these prompts in Codex from the repository being reviewed. In Claude Code, use `/jig-review:panel-review` with the same options:
+Enter these prompts in Codex from the repository being reviewed. In Claude Code, use `/jig-review:panel-review` with the same options; in Antigravity, use `/panel-review` (or `/jig-review:panel-review`):
 
 | Task | Prompt |
 |---|---|
@@ -42,7 +42,7 @@ Enter these prompts in Codex from the repository being reviewed. In Claude Code,
 | Exclude one path for this run | `$jig-review:panel-review --scope branch --exclude-path .agent/` |
 | Exclude several paths | `$jig-review:panel-review --exclude-path .agent/ --exclude-path generated/reports/` |
 
-For a direct-copy install, replace `$jig-review:panel-review` with `$panel-review` in Codex or `/panel-review` in Claude Code. In Claude Code, the skill runs Codex only through its CLI adapter: `--codex-runtime native` is rejected, and `--codex-effort` uses the CLI range `minimal|low|medium|high|xhigh`.
+For a direct-copy install, replace `$jig-review:panel-review` with `$panel-review` in Codex or `/panel-review` in Claude Code and Antigravity. In Claude Code and Antigravity, the skill runs Codex only through its CLI adapter: `--codex-runtime native` is rejected, and `--codex-effort` uses the CLI range `minimal|low|medium|high|xhigh`.
 
 Native Codex model and effort inherit the host when omitted. Explicit overrides require host/account support; the parser accepting a value does not prove provider availability. Preserve Claude, Cursor, and Antigravity selections independently. See the [evaluation guide](skill-evaluations.md) for controlled Astra trials and the distinction between requested and reported configuration.
 

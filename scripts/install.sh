@@ -3,7 +3,7 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: scripts/install.sh codex|claude [--force] [--dest directory] [skill-name...]
+Usage: scripts/install.sh codex|claude|antigravity [--force] [--dest directory] [skill-name...]
 
 Installs skills from this repository's plugins into the selected agent's skill directory.
 If no skill names are provided, all compatible skills are installed.
@@ -14,6 +14,17 @@ name the dependency explicitly with --force to replace a differing copy.
 herdr-orchestrate also installs Herdr's skill from the local `herdr --skill`.
 The Herdr binary must already be installed. Select `herdr` to install only that skill.
 EOF
+}
+
+is_unsupported_for_antigravity() {
+    case "$1" in
+        herdr-orchestrate)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 find_skill_source() {
@@ -56,6 +67,12 @@ case "$target_agent" in
         # Claude Code selects its profile with CLAUDE_CONFIG_DIR; CLAUDE_HOME is a legacy override.
         dest="${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/skills"
         restart_message="Restart Claude to pick up new skills."
+        ;;
+    antigravity)
+        # Antigravity discovers global skills under ~/.gemini/config/skills,
+        # which (unlike ~/.agents/skills) is readable inside its terminal sandbox.
+        dest="${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}/skills"
+        restart_message="Start a new Antigravity session to pick up new skills."
         ;;
     -h|--help)
         usage
@@ -105,6 +122,17 @@ if [ "$#" -eq 0 ]; then
     install_all=1
     set -- $(find "$plugins_dir" -path '*/skills/*/SKILL.md' -type f \
         -exec sh -c 'for file do basename "$(dirname "$file")"; done' sh {} + | sort)
+    if [ "$target_agent" = "antigravity" ]; then
+        filtered=
+        for skill in "$@"; do
+            if is_unsupported_for_antigravity "$skill"; then
+                continue
+            fi
+            filtered="$filtered $skill"
+        done
+        # shellcheck disable=SC2086
+        set -- $filtered
+    fi
 fi
 
 # Validate all requested targets before copying or replacing anything.
@@ -116,6 +144,10 @@ for skill in "$@"; do
             ;;
     esac
     if [ "$skill" != "herdr" ]; then find_skill_source "$skill" >/dev/null; fi
+    if [ "$target_agent" = "antigravity" ] && is_unsupported_for_antigravity "$skill"; then
+        printf 'Unsupported for Antigravity direct install: %s\n' "$skill" >&2
+        exit 1
+    fi
 done
 
 automatic_dependencies=

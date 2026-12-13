@@ -503,3 +503,33 @@ test("invalid or unknown selected targets fail before any copying", t => {
     assert.equal(existsSync(destination), false);
   }
 });
+
+test("Antigravity installation defaults to ~/.gemini/config/skills, installs the review pair, and excludes orchestration", t => {
+  const { destination, herdrLog, env } = fixture(t);
+  const fakeHome = path.join(path.dirname(destination), "antigravity-home");
+  mkdirSync(fakeHome);
+  const baseEnv = { ...env, HOME: fakeHome };
+  delete baseEnv.ANTIGRAVITY_CONFIG_DIR;
+
+  const pair = spawnSync("sh", [installer, "antigravity", "panel-review"], { encoding: "utf8", env: baseEnv });
+  assert.equal(pair.status, 0, pair.stderr);
+  const defaultDest = path.join(fakeHome, ".gemini/config/skills");
+  assert.equal(existsSync(path.join(defaultDest, "panel-review/references/antigravity-host.md")), true);
+  assert.equal(existsSync(path.join(defaultDest, "review-fix-loop/SKILL.md")), true);
+  assertInstalledParser(defaultDest);
+
+  const customConfig = path.join(path.dirname(destination), "custom-antigravity-config");
+  const all = spawnSync("sh", [installer, "antigravity"], { encoding: "utf8", env: { ...baseEnv, ANTIGRAVITY_CONFIG_DIR: customConfig } });
+  assert.equal(all.status, 0, all.stderr);
+  const customDest = path.join(customConfig, "skills");
+  assertInstalledParser(customDest);
+  assert.equal(existsSync(path.join(customDest, "rust-error-handling-review/SKILL.md")), true);
+  assert.equal(existsSync(path.join(customDest, "herdr-orchestrate")), false);
+  assert.equal(existsSync(herdrLog), false, "Antigravity bulk install does not invoke herdr --skill");
+
+  const rejectedDest = path.join(path.dirname(destination), "rejected-antigravity");
+  const rejected = spawnSync("sh", [installer, "antigravity", "--dest", rejectedDest, "rust-simplify", "herdr-orchestrate"], { encoding: "utf8", env: baseEnv });
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /Unsupported for Antigravity direct install: herdr-orchestrate/);
+  assert.equal(existsSync(rejectedDest), false);
+});

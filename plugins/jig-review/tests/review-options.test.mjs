@@ -337,9 +337,21 @@ test("a Claude Code host reviews with Codex only through its CLI adapter", () =>
   assert.equal(parseArgs(["--host", "claude", "--codex-launcher", "auto"]).codex.runtime, "cli");
   assert.equal(parseArgs(["--host", "claude", "--reviewers", "claude"]).codex, null);
   assert.equal(parseArgs(["--host", "codex"]).codex.runtime, "native");
-  assert.throws(() => parseArgs(["--host", "cursor"]), /Unsupported --host value "cursor"\. Use codex, claude/);
+  assert.throws(() => parseArgs(["--host", "cursor"]), /Unsupported --host value "cursor"\. Use codex, claude, antigravity/);
   assert.throws(() => parseArgs(["--host", "claude", "--host", "codex"]), /Duplicate argument: --host/);
   assert.throws(() => parseArgs(["--host"]), /Missing value for --host/);
+});
+
+test("an Antigravity host keeps default reviewers and runs Codex only through its CLI adapter", () => {
+  const antigravityHost = parseArgs(["--host", "antigravity"]);
+  assert.equal(antigravityHost.host, "antigravity");
+  assert.deepEqual(antigravityHost.reviewers, ["claude", "codex"]);
+  assert.deepEqual(antigravityHost.codex, { model: null, effort: null, runtime: "cli", launcher: "none" });
+  assert.equal(parseArgs(["--host", "Antigravity", "--codex-effort", "minimal"]).codex.effort, "minimal", "the CLI effort range applies");
+  assert.throws(() => parseArgs(["--host", "antigravity", "--codex-effort", "ultra"]), /Use minimal, low, medium, high, xhigh/);
+  assert.throws(() => parseArgs(["--host", "antigravity", "--codex-runtime", "native"]), /Antigravity has no native Codex subagent/);
+  assert.equal(parseArgs(["--host", "antigravity", "--codex-launcher", "auto"]).codex.runtime, "cli");
+  assert.equal(parseArgs(["--host", "antigravity", "--reviewers", "antigravity"]).codex, null);
 });
 
 test("an omitted host inside a Claude Code session earns a note beside the unchanged result", () => {
@@ -354,13 +366,25 @@ test("an omitted host inside a Claude Code session earns a note beside the uncha
   // The marker never chooses the host: a Codex session started from a Claude Code shell inherits it.
   assert.deepEqual(JSON.parse(unnamed.stdout), JSON.parse(run([], process.env).stdout));
   assert.equal(JSON.parse(unnamed.stdout).host, "codex");
-  for (const host of ["claude", "codex"]) assert.equal(run(["--host", host], session).stderr, "", host);
+  for (const host of ["claude", "codex", "antigravity"]) assert.equal(run(["--host", host], session).stderr, "", host);
   assert.equal(run([], process.env).stderr, "");
   // A rejected command reports only its error.
   assert.equal(run(["--reviewers", "nobody"], session).stderr, 'review-options: Unknown reviewer "nobody". Use claude, codex, cursor, or antigravity.\n');
 
+  const antigravitySession = { ...process.env, ANTIGRAVITY_AGENT: "1" };
+  const unnamedAntigravity = run([], antigravitySession);
+  assert.equal(unnamedAntigravity.status, 0);
+  assert.equal(unnamedAntigravity.stderr, "review-options: note: ANTIGRAVITY_AGENT is set and --host was not given, so the Codex host is assumed. Pass --host antigravity if Antigravity is running this skill.\n");
+  assert.deepEqual(JSON.parse(unnamedAntigravity.stdout), JSON.parse(run([], process.env).stdout));
+  for (const host of ["claude", "codex", "antigravity"]) assert.equal(run(["--host", host], antigravitySession).stderr, "", host);
+
   assert.match(hostNote(["--reviewers", "claude"], { CLAUDECODE: "1" }), /--host was not given/);
   assert.equal(hostNote(["--host", "claude"], { CLAUDECODE: "1" }), null);
+  assert.equal(hostNote(["--reviewers", "antigravity"], { ANTIGRAVITY_CONVERSATION_ID: "conv-1" }),
+    "note: ANTIGRAVITY_CONVERSATION_ID is set and --host was not given, so the Codex host is assumed. Pass --host antigravity if Antigravity is running this skill.");
+  assert.equal(hostNote([], { CLAUDECODE: "1", ANTIGRAVITY_AGENT: "1" }),
+    "note: CLAUDECODE and ANTIGRAVITY_AGENT are set and --host was not given, so the Codex host is assumed. Pass --host claude or --host antigravity if that host is running this skill.");
+  assert.equal(hostNote(["--host", "antigravity"], { ANTIGRAVITY_AGENT: "1" }), null);
   assert.equal(hostNote([], {}), null);
 });
 

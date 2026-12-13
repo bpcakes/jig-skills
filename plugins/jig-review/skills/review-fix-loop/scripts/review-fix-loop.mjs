@@ -212,8 +212,8 @@ function assertLegacyAdmission(root, runsRoot) {
 // or --codex-runtime selects the bundled CLI bridge. The effective runtime is
 // resolved once, so dispatch, preflight, launcher and effort validation agree:
 // a configured native entry cannot silently drop a requested launcher, and a
-// configured CLI entry cannot admit a native-only effort. A Claude Code host has
-// no Codex subagent, so a native entry there would be a mislabeled Claude review.
+// configured CLI entry cannot admit a native-only effort. A non-Codex host has
+// no Codex subagent, so a native entry there would mislabel another host's review.
 const BUNDLED_EXECUTABLES = Object.freeze({ claude: "claude", codex: "codex", cursor: "cursor-agent", antigravity: "agy" });
 function codexRuntime(provider, options) {
   const selected = options.review.codex ?? {};
@@ -1861,7 +1861,7 @@ async function advanceLocked(run, { stopPublication = false } = {}) {
     } else if (run.phase === "REVIEW") await review(run);
     else if (run.phase === "TRIAGE") {
       if (run.adjudicationPending) {
-        const provider = run.capabilities.find(p => p.available && p.id !== run.options.review.host && ["claude", "codex"].includes(p.id));
+        const provider = run.capabilities.find(p => p.available && p.id !== run.options.review.host && ["claude", "codex", "antigravity"].includes(p.id));
         if (!provider) {
           transition(run, "RECOVERY_REQUIRED", "Adjudication needs an available selected provider other than the triage host.", { recoveryId: run.adjudicationPending.id });
         } else issue(run, "adjudicate", { provider: provider.id, providerOptions: { ...run.options.review[provider.id], ...(provider.runtime ? { runtime: provider.runtime } : {}) },

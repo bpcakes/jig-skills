@@ -1,0 +1,19 @@
+{
+  "name": "jig-review",
+  "version": "0.26.0",
+  "description": "Configurable parallel reviews and review-fix loops that diagnose stalls and route recovery using Claude Code, Codex, Cursor Agent, and Antigravity.",
+  "author": {
+    "name": "Jig"
+  },
+  "homepage": "https://github.com/bpcakes/jig-skills",
+  "repository": "https://github.com/bpcakes/jig-skills",
+  "license": "MIT",
+  "keywords": [
+    "review",
+    "claude-code",
+    "codex",
+    "cursor-agent",
+    "antigravity",
+    "grok"
+  ]
+}
