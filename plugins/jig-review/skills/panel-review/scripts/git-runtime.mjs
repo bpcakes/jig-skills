@@ -542,17 +542,17 @@ function normalizeExpectedFingerprint(value, missingMessage = "Missing required 
 function normalizePidFile(value) {
   if (value == null) return null;
   if (typeof value !== "string") throw new Error("--pid-file must be an absolute file path.");
-  const pidFile = value.trim();
-  if (!pidFile) throw new Error("--pid-file must not be blank.");
-  if (/[\0\r\n]/.test(pidFile)) throw new Error("--pid-file must be a single filesystem path.");
-  if (!path.isAbsolute(pidFile)) throw new Error("--pid-file must be an absolute file path.");
-  if (/[\\/]$/.test(pidFile)) throw new Error("--pid-file must name a file path, not a directory.");
-  const normalized = path.normalize(pidFile);
-  const base = path.basename(normalized);
+  if (!value.trim()) throw new Error("--pid-file must not be blank.");
+  if (/[\0\r\n]/.test(value)) throw new Error("--pid-file must be a single filesystem path.");
+  if (!path.isAbsolute(value)) throw new Error("--pid-file must be an absolute file path.");
+  if (/[\\/]$/.test(value)) throw new Error("--pid-file must name a file path, not a directory.");
+  const base = path.basename(value);
   if (!base || base === "." || base === "..") {
     throw new Error("--pid-file must name a file path, not a directory.");
   }
-  return normalized;
+  // Preserve the path without lexical normalization so symlink/.. resolution
+  // matches the OS path the caller reads when signalling the adapter.
+  return value;
 }
 
 function parseScopedArgs(argv, {

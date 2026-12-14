@@ -1,9 +1,10 @@
 import {
   closeSync,
   constants as fsConstants,
+  fstatSync,
+  lstatSync,
   openSync,
   realpathSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -123,13 +124,15 @@ function filePromptInstruction(promptPath) {
   ].join(" ");
 }
 
-function writePidFile(pidFile, repoRoot) {
+function writePidFile(pidFile, forbiddenRoots) {
   const parentDirectory = realpathSync(path.dirname(pidFile));
-  if (!statSync(parentDirectory).isDirectory()) {
+  const parentStat = lstatSync(parentDirectory, { bigint: true });
+  if (!parentStat.isDirectory()) {
     throw new Error(`--pid-file parent is not a directory: ${path.dirname(pidFile)}`);
   }
-  if (isWithin(parentDirectory, realpathSync(repoRoot))) {
-    throw new Error("--pid-file must be outside the reviewed repository.");
+  const resolvedRoots = [...new Set(forbiddenRoots.map((root) => realpathSync(root)))];
+  if (resolvedRoots.some((root) => isWithin(parentDirectory, root))) {
+    throw new Error("--pid-file must be outside the reviewed repository and its Git metadata.");
   }
   const target = path.join(parentDirectory, path.basename(pidFile));
   const fd = openSync(
@@ -137,26 +140,48 @@ function writePidFile(pidFile, repoRoot) {
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
     0o600,
   );
+  let record;
   try {
+    const fileStat = fstatSync(fd, { bigint: true });
+    record = {
+      path: target,
+      parentDirectory,
+      parentDev: parentStat.dev,
+      parentIno: parentStat.ino,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+    };
     writeSync(fd, `${process.pid}\n`);
   } catch (error) {
-    try {
-      unlinkSync(target);
-    } catch {
-      // Preserve the write failure.
+    if (record) {
+      try {
+        removePidFile(record);
+      } catch {
+        // Preserve the write failure.
+      }
     }
     throw error;
   } finally {
     closeSync(fd);
   }
-  return target;
+  return record;
 }
 
-function removePidFile(pidFile) {
+function removePidFile(record) {
   try {
-    unlinkSync(pidFile);
+    const currentParent = realpathSync(record.parentDirectory);
+    if (currentParent !== record.parentDirectory) return;
+    const parentStat = lstatSync(record.parentDirectory, { bigint: true });
+    if (!parentStat.isDirectory() || parentStat.dev !== record.parentDev || parentStat.ino !== record.parentIno) {
+      return;
+    }
+    const current = lstatSync(record.path, { bigint: true });
+    if (!current.isFile() || current.dev !== record.dev || current.ino !== record.ino) {
+      return;
+    }
+    unlinkSync(record.path);
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
   }
 }
 
@@ -191,7 +216,7 @@ async function runAdapterSession({
   const deadlineAt = Date.now() + options.timeoutMs;
   const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const signal = dependencies.signal ?? null;
-  let pidFilePath = null;
+  let pidFileRecord = null;
   let evidence = null;
   let transcript = null;
   let transcriptStarted = false;
@@ -209,9 +234,13 @@ async function runAdapterSession({
   try {
     if (options.pidFile) {
       signal?.throwIfAborted();
-      const topLevel = await gitText(options.cwd, ["rev-parse", "--show-toplevel"], { deadlineAt, signal });
+      const repositoryBoundaries = (await gitText(
+        options.cwd,
+        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+        { deadlineAt, signal },
+      )).split(/\r?\n/).filter(Boolean);
       signal?.throwIfAborted();
-      pidFilePath = writePidFile(options.pidFile, topLevel);
+      pidFileRecord = writePidFile(options.pidFile, repositoryBoundaries);
     }
     const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
     const scope = await resolveScope(options, { deadlineAt, signal });
@@ -267,7 +296,7 @@ async function runAdapterSession({
       cleanupError ??= error;
     }
     try {
-      if (pidFilePath) removePidFile(pidFilePath);
+      if (pidFileRecord) removePidFile(pidFileRecord);
     } catch (error) {
       cleanupError ??= error;
     }
