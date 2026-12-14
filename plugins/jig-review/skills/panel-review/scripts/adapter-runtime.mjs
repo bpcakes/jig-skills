@@ -161,10 +161,11 @@ function writePidFile(pidFile, forbiddenRoots) {
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
     0o600,
   );
-  let record;
+  let record = null;
   try {
     const fileStat = fstatSync(fd, { bigint: true });
     record = {
+      fd,
       path: target,
       parentDirectory,
       parentDev: parentStat.dev,
@@ -173,6 +174,7 @@ function writePidFile(pidFile, forbiddenRoots) {
       ino: fileStat.ino,
     };
     writeSync(fd, `${process.pid}\n`);
+    return record;
   } catch (error) {
     if (record) {
       try {
@@ -180,16 +182,25 @@ function writePidFile(pidFile, forbiddenRoots) {
       } catch {
         // Preserve the write failure.
       }
+    } else {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve the stat failure.
+      }
     }
     throw error;
-  } finally {
-    closeSync(fd);
   }
-  return record;
 }
 
 function removePidFile(record) {
+  const fd = record.fd;
+  record.fd = null;
   try {
+    if (fd == null) return;
+    // Keeping the descriptor open pins the inode against POSIX reuse while the
+    // adapter runs; nlink === 0n means our PID file was already unlinked.
+    if (fstatSync(fd, { bigint: true }).nlink === 0n) return;
     const currentParent = canonicalPath(record.parentDirectory);
     if (currentParent !== record.parentDirectory) return;
     const parentStat = lstatSync(record.parentDirectory, { bigint: true });
@@ -203,6 +214,14 @@ function removePidFile(record) {
     unlinkSync(record.path);
   } catch (error) {
     if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+  } finally {
+    if (fd != null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors after cleanup.
+      }
+    }
   }
 }
 

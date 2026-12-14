@@ -1136,14 +1136,19 @@ test("PID path handling respects linked-worktree Git metadata, OS symlink traver
     spacedPid,
   );
 
-  // 3. Cleanup preserves a replacement file at the PID path and never deletes through a swapped parent directory.
+  // 3. Cleanup pins the PID inode while running so replacements (even under immediate unlink+recreate
+  // or hard-link+replace) are preserved, and never deletes through a swapped parent directory.
   const replacePid = path.join(scratch, "replace.pid");
+  const replaceCapture = path.join(scratch, "replace-ino.json");
   const replacer = path.join(scratch, "replacer-agy.mjs");
   writeFileSync(replacer, [
     "#!/usr/bin/env node",
-    'import { unlinkSync, writeFileSync } from "node:fs";',
+    'import { lstatSync, unlinkSync, writeFileSync } from "node:fs";',
+    `const before = lstatSync(${JSON.stringify(replacePid)}, { bigint: true }).ino;`,
     `unlinkSync(${JSON.stringify(replacePid)});`,
     `writeFileSync(${JSON.stringify(replacePid)}, "newer-owner\\n");`,
+    `const after = lstatSync(${JSON.stringify(replacePid)}, { bigint: true }).ino;`,
+    `writeFileSync(${JSON.stringify(replaceCapture)}, JSON.stringify({ distinctIno: before !== after }));`,
     "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
     "",
   ].join("\n"));
@@ -1152,7 +1157,27 @@ test("PID path handling respects linked-worktree Git metadata, OS symlink traver
     await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: replacePid, timeoutMs: 5_000 }, { antigravityBin: replacer }),
     "No findings.",
   );
+  assert.deepEqual(JSON.parse(readFileSync(replaceCapture, "utf8")), { distinctIno: true }, "open PID descriptor must prevent inode recycling");
   assert.equal(readFileSync(replacePid, "utf8"), "newer-owner\n", "cleanup must not delete a replacement inode");
+
+  const linkedPid = path.join(scratch, "linked.pid");
+  const extraHardLink = path.join(scratch, "linked-copy.pid");
+  const hardLinker = path.join(scratch, "hardlinker-agy.mjs");
+  writeFileSync(hardLinker, [
+    "#!/usr/bin/env node",
+    'import { linkSync, unlinkSync, writeFileSync } from "node:fs";',
+    `linkSync(${JSON.stringify(linkedPid)}, ${JSON.stringify(extraHardLink)});`,
+    `unlinkSync(${JSON.stringify(linkedPid)});`,
+    `writeFileSync(${JSON.stringify(linkedPid)}, "hardlinked-owner\\n");`,
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(hardLinker, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: linkedPid, timeoutMs: 5_000 }, { antigravityBin: hardLinker }),
+    "No findings.",
+  );
+  assert.equal(readFileSync(linkedPid, "utf8"), "hardlinked-owner\n", "cleanup must not delete replacement when original inode remains hard-linked");
 
   const swapDir = path.join(scratch, "swap-dir");
   const movedDir = path.join(scratch, "moved-dir");
