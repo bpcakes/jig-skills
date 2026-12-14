@@ -38,6 +38,20 @@ test('Claude plugin manifests carry the Codex metadata', () => {
   }
 });
 
+const antigravityPlugins = ['jig-review'];
+
+test('Antigravity plugin manifests carry the Codex metadata', () => {
+  for (const plugin of antigravityPlugins) {
+    const codex = codexManifest(plugin), antigravity = json(`plugins/${plugin}/.antigravity-plugin/plugin.json`);
+    assert.equal(antigravity.name, plugin);
+    for (const field of ['name', 'version', 'description', 'author', 'homepage', 'repository', 'license']) {
+      assert.deepEqual(antigravity[field], codex[field], `${plugin} ${field}`);
+    }
+    assert.deepEqual(antigravity.keywords, codex.keywords.filter(keyword => keyword !== 'codex-skills'), `${plugin} keywords`);
+    assert.equal(antigravity.skills, undefined, `${plugin}: skills/ is discovered by default`);
+  }
+});
+
 const claudeCli = spawnSync('claude', ['--version'], { encoding: 'utf8' }).status === 0;
 
 test('the Claude Code CLI validates the marketplace and every listed plugin', {
@@ -49,10 +63,22 @@ test('the Claude Code CLI validates the marketplace and every listed plugin', {
   }
 });
 
+const agyCli = spawnSync('agy', ['--version'], { encoding: 'utf8' }).status === 0;
+
+test('the Antigravity CLI validates every Antigravity plugin manifest', {
+  skip: agyCli ? false : 'agy unavailable: install the Antigravity CLI to validate Antigravity manifests.',
+}, () => {
+  for (const plugin of antigravityPlugins) {
+    const target = `plugins/${plugin}`;
+    const result = spawnSync('agy', ['plugin', 'validate', target, '--strict', '--json'], { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.status, 0, `${target}\n${result.stdout}${result.stderr}`);
+  }
+});
+
 const skills = plugins.flatMap(plugin => readdirSync(path.join(repo, 'plugins', plugin, 'skills'))
   .map(skill => `plugins/${plugin}/skills/${skill}`)).sort();
 
-// Codex reads agents/openai.yaml; Claude Code reads the SKILL.md frontmatter. Both default to implicit invocation.
+// Codex reads agents/openai.yaml; Claude Code and Antigravity read the SKILL.md frontmatter. All default to implicit invocation.
 function codexAllowsImplicitInvocation(skill) {
   const file = path.join(repo, skill, 'agents/openai.yaml');
   const match = existsSync(file) && readFileSync(file, 'utf8').match(/^\s+allow_implicit_invocation:\s*(true|false)\s*$/m);

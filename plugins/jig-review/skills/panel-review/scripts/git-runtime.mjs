@@ -539,12 +539,29 @@ function normalizeExpectedFingerprint(value, missingMessage = "Missing required 
   return value.toLowerCase();
 }
 
+function normalizePidFile(value) {
+  if (value == null) return null;
+  if (typeof value !== "string") throw new Error("--pid-file must be an absolute file path.");
+  if (!value.trim()) throw new Error("--pid-file must not be blank.");
+  if (/[\0\r\n]/.test(value)) throw new Error("--pid-file must be a single filesystem path.");
+  if (!path.isAbsolute(value)) throw new Error("--pid-file must be an absolute file path.");
+  if (/[\\/]$/.test(value)) throw new Error("--pid-file must name a file path, not a directory.");
+  const base = path.basename(value);
+  if (!base || base === "." || base === "..") {
+    throw new Error("--pid-file must name a file path, not a directory.");
+  }
+  // Preserve the path without lexical normalization so symlink/.. resolution
+  // matches the OS path the caller reads when signalling the adapter.
+  return value;
+}
+
 function parseScopedArgs(argv, {
   defaults = {},
   extraFlags = {},
   timeoutMs = DEFAULT_ADAPTER_TIMEOUT_MS,
   requireFingerprint = true,
   allowTaskBrief = true,
+  allowPidFile = requireFingerprint,
   finalize = (options) => options,
 } = {}) {
   const options = {
@@ -565,6 +582,7 @@ function parseScopedArgs(argv, {
     ["--exclude-path", "excludePaths"],
     ...(allowTaskBrief ? [["--task-brief", "taskBrief"], ["--task-brief-hash", "taskBriefHash"]] : []),
     ...(requireFingerprint ? [["--expected-fingerprint", "expectedFingerprint"]] : []),
+    ...(allowPidFile ? [["--pid-file", "pidFile"]] : []),
     ...Object.entries(extraFlags),
   ]);
   const seen = new Set();
@@ -605,6 +623,9 @@ function parseScopedArgs(argv, {
   if (requireFingerprint) {
     options.expectedFingerprint = normalizeExpectedFingerprint(options.expectedFingerprint);
   }
+  if (allowPidFile && options.pidFile !== undefined) {
+    options.pidFile = normalizePidFile(options.pidFile);
+  }
   options.excludePaths = normalizeExcludePaths(options.excludePaths);
   return finalize(options);
 }
@@ -616,6 +637,7 @@ export {
   inspectScope,
   isWithin,
   normalizeExpectedFingerprint,
+  normalizePidFile,
   normalizeTimeoutMs,
   parseGitlinks,
   parseScopedArgs,

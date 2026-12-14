@@ -7,10 +7,10 @@ Keep each skill focused on a concrete task, with clear inputs, default behavior,
 ## Repository Layout
 
 - `.agents/plugins/marketplace.json` registers plugins and their installation policies for Codex; `.claude-plugin/marketplace.json` registers them for Claude Code.
-- `plugins/<plugin>/.codex-plugin/plugin.json` and `plugins/<plugin>/.claude-plugin/plugin.json` declare plugin metadata and version for each host. `evals/host-parity.test.mjs` fails when they drift.
-- `plugins/<plugin>/skills/<skill>/agents/openai.yaml` holds Codex-only interface and policy metadata. A skill with `allow_implicit_invocation: false` there also sets `disable-model-invocation: true` in its `SKILL.md` frontmatter so Claude Code applies the same explicit-only policy; the parity test checks both directions.
+- `plugins/<plugin>/.codex-plugin/plugin.json` and `plugins/<plugin>/.claude-plugin/plugin.json` declare plugin metadata and version for Codex and Claude Code; `plugins/jig-review/.antigravity-plugin/plugin.json` declares the native Antigravity manifest for `jig-review`. `evals/host-parity.test.mjs` fails when they drift.
+- `plugins/<plugin>/skills/<skill>/agents/openai.yaml` holds Codex-only interface and policy metadata. A skill with `allow_implicit_invocation: false` there also sets `disable-model-invocation: true` in its `SKILL.md` frontmatter so Claude Code and Antigravity apply the same explicit-only policy; the parity test checks both directions.
 - `plugins/<plugin>/skills/<skill>/SKILL.md` is the skill entrypoint. Supporting references, scanners, examples, and tests stay with the skill.
-- `scripts/install.sh` copies complete skill directories into Codex or Claude Code. Selecting `herdr-orchestrate` also exports the matching Herdr skill from the locally installed `herdr --skill` command; the installer does not install the Herdr binary or fetch its skill over the network.
+- `scripts/install.sh` copies complete skill directories into Codex, Claude Code, or Antigravity. Selecting `herdr-orchestrate` (Codex and Claude Code only) also exports the matching Herdr skill from the locally installed `herdr --skill` command; the installer does not install the Herdr binary or fetch its skill over the network.
 - `docs/` contains user guidance that is too detailed for the root README.
 
 ## Changing Skills and Documentation
@@ -33,7 +33,7 @@ Run commands from the repository root. Select the checks for the helper you chan
 |---|---|
 | Planning canonical-schema validator | `python3 -B -m unittest discover -s plugins/jig-planning/skills/planning-workflow/tests -v` |
 | Skill evaluation harness | `node --test evals/*.test.mjs` |
-| Host manifests and skill invocation policies | `node --test evals/host-parity.test.mjs` (also runs `claude plugin validate --strict` when Claude Code is installed) |
+| Host manifests and skill invocation policies | `node --test evals/host-parity.test.mjs` (also runs `claude plugin validate --strict` and `agy plugin validate --strict` when those CLIs are installed) |
 | Panel-review adapters | `node --test plugins/jig-review/tests/*.test.mjs` |
 | Herdr orchestration state and supervisor | `python3 -B -m unittest discover -s plugins/jig-orchestration/tests -v` |
 | Orchestration installation and evidence fixtures | `node --test plugins/jig-review/tests/install.test.mjs evals/orchestration-fixtures.test.mjs` |

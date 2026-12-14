@@ -14,7 +14,7 @@ Recurrence, disputed rejections, new findings on repaired paths, nondecreasing b
 | `wrong-design` | Derive a short design note from prior findings, rejected approaches and researched answers, then reimplement within the contract. |
 | `reviewer-noise` | Reject unsupported claims with evidence, or defer non-required `questionable` / `diminishing-returns` / `negative-value` findings with explicit classification. Keep real below-threshold defects as follow-ups under the original threshold. |
 | `scope-dependency` | Return `RECOVERY_REQUIRED` / `split` for parent-owned prerequisite tasks with real dependencies. |
-| `disputed-finding` | Send the code, claim and rejection or deferral history to a fresh-context judge on an available selected Claude/Codex provider other than the triage host. Missing capability returns a recovery handoff. |
+| `disputed-finding` | Send the code, claim and rejection or deferral history to a fresh-context judge on an available selected Claude/Codex/Antigravity provider other than the triage host. Missing capability returns a recovery handoff. |
 | `execution-blocked` | Park with retained evidence and the external change needed to continue. |
 | Human choice | Use `question` with options, recommendation and evidence; the answer supplements the frozen contract. |
 

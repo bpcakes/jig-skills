@@ -78,10 +78,17 @@ test("an omitted host inside a Claude Code session earns the loop options a note
   assert.equal(unnamed.stdout, run([], process.env).stdout);
   assert.equal(JSON.parse(unnamed.stdout).review.host, "codex");
   assert.deepEqual(JSON.parse(unnamed.stdout).review.reviewers, ["codex"]);
-  for (const host of ["claude", "codex"]) assert.equal(run(["--host", host], session).stderr, "", host);
+  for (const host of ["claude", "codex", "antigravity"]) assert.equal(run(["--host", host], session).stderr, "", host);
   assert.equal(run([], process.env).stderr, "");
   // A rejected command reports only its error.
   assert.equal(run(["--scope", "nowhere"], session).stderr, "loop-options: --scope must be auto, branch, or working-tree.\n");
+
+  const antigravitySession = { ...process.env, ANTIGRAVITY_AGENT: "1" };
+  const unnamedAntigravity = run([], antigravitySession);
+  assert.equal(unnamedAntigravity.status, 0);
+  assert.equal(unnamedAntigravity.stderr, "loop-options: note: ANTIGRAVITY_AGENT is set and --host was not given, so the Codex host is assumed. Pass --host antigravity if Antigravity is running this skill.\n");
+  assert.equal(unnamedAntigravity.stdout, run([], process.env).stdout);
+  for (const host of ["claude", "codex", "antigravity"]) assert.equal(run(["--host", host], antigravitySession).stderr, "", host);
 });
 
 test("Codex runtime and launcher selections reach the loop's review options", () => {
@@ -105,4 +112,18 @@ test("a Claude Code host defaults to independent Claude reviews and Codex throug
   // Codex hosts keep their native default.
   assert.deepEqual(parseArgs(["--host", "codex"]).review.reviewers, ["codex"]);
   assert.throws(() => parseArgs(["--host", "gemini"]), /Unsupported --host value/);
+});
+
+test("an Antigravity host defaults to independent Antigravity reviews, keeps strict Claude+Codex, and runs Codex via CLI", () => {
+  const balanced = parseArgs(["--host", "antigravity"]);
+  assert.equal(balanced.review.host, "antigravity");
+  assert.deepEqual(balanced.review.reviewers, ["antigravity"]);
+  assert.equal(balanced.explicitReviewers, false);
+  const configured = parseArgs(["--host", "antigravity", "--antigravity-model", "gemini-4-neon-xhigh", "--antigravity-shell", "sandbox"]);
+  assert.deepEqual(configured.review.antigravity, { model: "gemini-4-neon-xhigh", shell: "sandbox" });
+  const strict = parseArgs(["--host", "antigravity", "--review-policy", "strict"]);
+  assert.deepEqual(strict.review.reviewers, ["claude", "codex"]);
+  assert.equal(strict.review.codex.runtime, "cli");
+  assert.equal(parseArgs(["--host", "antigravity", "--reviewers", "codex"]).review.codex.runtime, "cli");
+  assert.throws(() => parseArgs(["--host", "antigravity", "--reviewers", "codex", "--codex-runtime", "native"]), /Antigravity has no native Codex subagent/);
 });

@@ -753,3 +753,73 @@ test("a repeated uncertain acceptance criterion signals a stall on the first pos
   const signals = run.pending.assignment.recoveryContext.signals;
   assert.deepEqual(signals.map(s => [s.kind, s.findingIds]), [["blocking-findings-not-falling", ["requirement-stages"]]]);
 });
+
+for (const [label, hostArgs, reviewers, expectedJudge] of [
+  ["codex host with antigravity reviewer", ["--host", "codex", "--reviewers", "codex,antigravity"], ["codex", "antigravity"], "antigravity"],
+  ["antigravity host with claude reviewer", ["--host", "antigravity", "--reviewers", "claude,antigravity"], ["claude", "antigravity"], "claude"],
+  ["antigravity host with only antigravity reviewer", ["--host", "antigravity"], ["antigravity"], null],
+]) test(`disputed finding adjudication routing: ${label}`, async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-agy-judge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const adapter = path.join(dir, "judge.mjs");
+  writeFileSync(adapter, `import { readFileSync } from "node:fs";
+let input = ""; for await (const chunk of process.stdin) input += chunk;
+const a = JSON.parse(input);
+const value = Number(readFileSync(a.repository + "/value.txt", "utf8"));
+const body = a.role === "adjudicate"
+  ? { verdicts: a.findings.map(f => ({ findingId: f.id, verdict: "rejected", evidence: "Independent check disproves claim" })) }
+  : { complete: true,
+      findings: [
+        ...(value < 4 ? [{ key: "stage-4", path: "value.txt", severity: "high", title: "Stage 4 pending", evidence: "Value is " + value }] : []),
+        { key: "noise", path: "value.txt", severity: "medium", title: "Disputed contract claim", evidence: "Disputed claim" },
+      ],
+      acceptance: [{ criterionId: "stages", status: value >= 4 ? "satisfied" : "unsatisfied", evidence: "Value is " + value, validationIds: ["unit"] }] };
+process.stdout.write(JSON.stringify({ assignmentId: a.id, fingerprint: a.fingerprint, ...body }));`);
+  let run = await fixture(t, hostArgs, {
+    reviewers: reviewers.map(id => (id === "codex" && hostArgs.includes("codex") ? { id } : { id, command: [process.execPath, adapter] })),
+  });
+  for (let n = 0; n < 25; n++) {
+    run = await runUntilBoundary(run.directory);
+    if (TERMINAL.has(run.phase)) break;
+    const a = run.pending.assignment;
+    const value = Number(readFileSync(path.join(a.repository, "value.txt"), "utf8"));
+    let result;
+    if (a.role === "review") {
+      result = {
+        complete: true,
+        findings: [
+          ...(value < 4 ? [{ key: "stage-4", path: "value.txt", severity: "high", title: "Stage 4 pending", evidence: `Value is ${value}` }] : []),
+          { key: "noise", path: "value.txt", severity: "medium", title: "Disputed contract claim", evidence: "Disputed claim" },
+        ],
+        acceptance: [{ criterionId: "stages", status: value >= 4 ? "satisfied" : "unsatisfied", evidence: `Value is ${value}`, validationIds: ["unit"] }],
+      };
+    } else if (a.role === "repair") {
+      result = { edits: [{ path: "value.txt", content: "4", reason: "Complete required stages", findingIds: a.findings.map(f => f.id) }] };
+    } else {
+      result = {
+        decisions: a.findings.map(f => ({
+          id: f.id,
+          status: f.key === "noise" ? "rejected" : value === 4 ? "fixed" : "actionable",
+          evidence: f.key === "noise" ? "Consumer evidence disproves claim" : "Source and checks verify stage",
+        })),
+      };
+      if (a.recoveryContext.signals.some(s => s.kind === "rejection-disputed") && !a.adjudications.length) {
+        result.recovery = {
+          diagnosis: "disputed-finding",
+          findingIds: a.findings.filter(f => f.key === "noise").map(f => f.id),
+          evidence: "Independent review re-raised the rejected claim",
+          nextAction: "Adjudicate with another selected provider",
+        };
+      }
+    }
+    await submit(run.directory, a.id, { assignmentId: a.id, fingerprint: a.fingerprint, ...result });
+  }
+  if (expectedJudge) {
+    assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
+    assert.equal(run.adjudications.length, 1);
+    assert.equal(run.adjudications[0].provider, expectedJudge);
+  } else {
+    assert.equal(run.phase, "RECOVERY_REQUIRED", JSON.stringify(run.outcome));
+    assert.match(run.outcome.reason, /other than the triage host/);
+  }
+});

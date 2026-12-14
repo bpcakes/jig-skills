@@ -1,5 +1,22 @@
-import { realpathSync } from "node:fs";
-import { normalizeExpectedFingerprint, normalizeTimeoutMs, parseScopedArgs } from "./git-runtime.mjs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  realpathSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import path from "node:path";
+import {
+  gitText,
+  isWithin,
+  normalizeExpectedFingerprint,
+  normalizePidFile,
+  normalizeTimeoutMs,
+  parseScopedArgs,
+} from "./git-runtime.mjs";
 import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { readBrief } from "./review-brief.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "./review-context.mjs";
@@ -107,6 +124,107 @@ function filePromptInstruction(promptPath) {
   ].join(" ");
 }
 
+function canonicalPath(targetPath) {
+  return realpathSync.native(targetPath);
+}
+
+function directoryKey(stat) {
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function isWithinForbiddenRoots(parentDirectory, resolvedRoots, forbiddenIds) {
+  if (resolvedRoots.some((root) => isWithin(parentDirectory, root))) return true;
+  let current = parentDirectory;
+  for (;;) {
+    const stat = lstatSync(current, { bigint: true });
+    if (forbiddenIds.has(directoryKey(stat))) return true;
+    const next = path.dirname(current);
+    if (next === current) return false;
+    current = next;
+  }
+}
+
+function writePidFile(pidFile, forbiddenRoots) {
+  const parentDirectory = canonicalPath(path.dirname(pidFile));
+  const parentStat = lstatSync(parentDirectory, { bigint: true });
+  if (!parentStat.isDirectory()) {
+    throw new Error(`--pid-file parent is not a directory: ${path.dirname(pidFile)}`);
+  }
+  const resolvedRoots = [...new Set(forbiddenRoots.map((root) => canonicalPath(root)))];
+  const forbiddenIds = new Set(resolvedRoots.map((root) => directoryKey(lstatSync(root, { bigint: true }))));
+  if (isWithinForbiddenRoots(parentDirectory, resolvedRoots, forbiddenIds)) {
+    throw new Error("--pid-file must be outside the reviewed repository and its Git metadata.");
+  }
+  const target = path.join(parentDirectory, path.basename(pidFile));
+  const fd = openSync(
+    target,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0),
+    0o600,
+  );
+  let record = null;
+  try {
+    const fileStat = fstatSync(fd, { bigint: true });
+    record = {
+      fd,
+      path: target,
+      parentDirectory,
+      parentDev: parentStat.dev,
+      parentIno: parentStat.ino,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+    };
+    writeSync(fd, `${process.pid}\n`);
+    return record;
+  } catch (error) {
+    if (record) {
+      try {
+        removePidFile(record);
+      } catch {
+        // Preserve the write failure.
+      }
+    } else {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve the stat failure.
+      }
+    }
+    throw error;
+  }
+}
+
+function removePidFile(record) {
+  const fd = record.fd;
+  record.fd = null;
+  try {
+    if (fd == null) return;
+    // Keeping the descriptor open pins the inode against POSIX reuse while the
+    // adapter runs; nlink === 0n means our PID file was already unlinked.
+    if (fstatSync(fd, { bigint: true }).nlink === 0n) return;
+    const currentParent = canonicalPath(record.parentDirectory);
+    if (currentParent !== record.parentDirectory) return;
+    const parentStat = lstatSync(record.parentDirectory, { bigint: true });
+    if (!parentStat.isDirectory() || parentStat.dev !== record.parentDev || parentStat.ino !== record.parentIno) {
+      return;
+    }
+    const current = lstatSync(record.path, { bigint: true });
+    if (!current.isFile() || current.dev !== record.dev || current.ino !== record.ino) {
+      return;
+    }
+    unlinkSync(record.path);
+  } catch (error) {
+    if (!["ENOENT", "ENOTDIR"].includes(error.code)) throw error;
+  } finally {
+    if (fd != null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors after cleanup.
+      }
+    }
+  }
+}
+
 async function runAdapterSession({
   label,
   options,
@@ -124,11 +242,13 @@ async function runAdapterSession({
     `${label} review requires an expected scope fingerprint.`,
   );
   const timeoutMs = normalizeTimeoutMs(rawOptions.timeoutMs);
+  const pidFile = normalizePidFile(rawOptions.pidFile);
   options = {
     ...rawOptions,
     ...normalizeOptions(rawOptions),
     expectedFingerprint,
     timeoutMs,
+    pidFile,
   };
   if (Boolean(options.taskBrief) !== Boolean(options.taskBriefHash)) {
     throw new Error("--task-brief and --task-brief-hash must be supplied together.");
@@ -136,13 +256,8 @@ async function runAdapterSession({
   const deadlineAt = Date.now() + options.timeoutMs;
   const taskBrief = readBrief(options.taskBrief, options.taskBriefHash);
   const signal = dependencies.signal ?? null;
-  const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
-  const scope = await resolveScope(options, { deadlineAt, signal });
-  assertScopeMatchesFingerprint(scope, initialFingerprint);
-  if (orchestration) {
-    options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-  }
-  const evidence = new ReviewEvidence({ deadlineAt, signal });
+  let pidFileRecord = null;
+  let evidence = null;
   let transcript = null;
   let transcriptStarted = false;
   const startTranscript = (provider, kind) => {
@@ -157,6 +272,23 @@ async function runAdapterSession({
   let primaryError;
   let failed = false;
   try {
+    if (options.pidFile) {
+      signal?.throwIfAborted();
+      const repositoryBoundaries = (await gitText(
+        options.cwd,
+        ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"],
+        { deadlineAt, signal },
+      )).split(/\r?\n/).filter(Boolean);
+      signal?.throwIfAborted();
+      pidFileRecord = writePidFile(options.pidFile, repositoryBoundaries);
+    }
+    const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
+    const scope = await resolveScope(options, { deadlineAt, signal });
+    assertScopeMatchesFingerprint(scope, initialFingerprint);
+    if (orchestration) {
+      options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
+    }
+    evidence = new ReviewEvidence({ deadlineAt, signal });
     const prepared = prepare ? await prepare({ options, scope, evidence, deadlineAt, signal }) : undefined;
     const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
     const context = prepared?.rewriteContext ? prepared.rewriteContext(collected) : collected;
@@ -199,7 +331,12 @@ async function runAdapterSession({
       cleanupError = error;
     }
     try {
-      cleanupEvidence(evidence);
+      if (evidence) cleanupEvidence(evidence);
+    } catch (error) {
+      cleanupError ??= error;
+    }
+    try {
+      if (pidFileRecord) removePidFile(pidFileRecord);
     } catch (error) {
       cleanupError ??= error;
     }

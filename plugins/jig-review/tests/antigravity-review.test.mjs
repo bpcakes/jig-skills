@@ -1,16 +1,18 @@
 import { readBrief, reviewGuidance } from "../skills/panel-review/scripts/review-brief.mjs";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -853,4 +855,380 @@ test("Antigravity fails closed when TMPDIR lies inside a bare or git-dir locatio
     (error) => /Could not confirm/.test(error.message) && failureResult(error).retryable === false,
   );
   assert.equal(existsSync(capturePath), false, "provider must not launch when worktree check fails with non-outside-repo exit 128");
+});
+
+test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while preserving user configuration", async (t) => {
+  const repo = makeRepository();
+  const captureDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-antigravity-env-"));
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(captureDirectory, { recursive: true, force: true });
+  });
+  const capturePath = path.join(captureDirectory, "env.json");
+  const fake = path.join(captureDirectory, "env-agy.mjs");
+  writeFileSync(fake, [
+    "#!/usr/bin/env node",
+    'import { writeFileSync } from "node:fs";',
+    "writeFileSync(process.env.FAKE_ANTIGRAVITY_ENV, JSON.stringify({",
+    "  sessionMarkers: ['ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_APP_DATA_DIR'].filter((k) => Object.hasOwn(process.env, k)),",
+    "  disableEmbeddedRipgrep: process.env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP ?? null,",
+    "  geminiKey: process.env.GEMINI_API_KEY ?? null,",
+    "  agyAccount: process.env.AGY_ACCOUNT ?? null,",
+    "}));",
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(fake, 0o755);
+  setEnvironment(t, {
+    FAKE_ANTIGRAVITY_ENV: capturePath,
+    ANTIGRAVITY_AGENT: "1",
+    ANTIGRAVITY_CONVERSATION_ID: "parent-conv",
+    ANTIGRAVITY_CSRF_TOKEN: "secret-csrf",
+    ANTIGRAVITY_LS_ADDRESS: "localhost:55081",
+    ANTIGRAVITY_APP_DATA_DIR: "/tmp/parent-app-data",
+    ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP: "true",
+    GEMINI_API_KEY: "user-gemini-key",
+    AGY_ACCOUNT: "user-account",
+  });
+  const report = await runAntigravityReview({
+    cwd: repo,
+    scope: "working-tree",
+    base: null,
+    expectedFingerprint: await workingTreeFingerprint(repo),
+    timeoutMs: 5_000,
+  }, { antigravityBin: fake });
+  assert.equal(report, "No findings.");
+  assert.deepEqual(JSON.parse(readFileSync(capturePath, "utf8")), {
+    sessionMarkers: [],
+    disableEmbeddedRipgrep: "true",
+    geminiKey: "user-gemini-key",
+    agyAccount: "user-account",
+  });
+});
+
+test("adapters support --pid-file for graceful SIGTERM cancellation and reject unsafe paths", async (t) => {
+  const repo = makeRepository();
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-pid-file-")));
+  const temp = path.join(scratch, "tmp");
+  mkdirSync(temp);
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  const fingerprint = await workingTreeFingerprint(repo);
+
+  // Argument validation on parseArgs and scope-fingerprint rejection.
+  for (const bad of ["relative.pid", "   ", "/", `${scratch}/`, `${scratch}/a\nb.pid`]) {
+    assert.throws(
+      () => parseArgs(["--scope", "working-tree", "--expected-fingerprint", fingerprint, "--pid-file", bad]),
+      /--pid-file/,
+      JSON.stringify(bad),
+    );
+  }
+  const fpCli = fileURLToPath(new URL("../skills/panel-review/scripts/scope-fingerprint.mjs", import.meta.url));
+  const fpResult = spawnSync(process.execPath, [fpCli, "--cwd", repo, "--scope", "working-tree", "--pid-file", path.join(scratch, "fp.pid")], { encoding: "utf8" });
+  assert.equal(fpResult.status, 1);
+  assert.match(fpResult.stderr, /Unsupported argument: --pid-file/);
+
+  // Reject a PID file inside the reviewed repository without touching the checkout.
+  const insidePid = path.join(repo, "adapter.pid");
+  const fake = writeFakeAntigravity(scratch);
+  setEnvironment(t, { FAKE_ANTIGRAVITY_CAPTURE: path.join(scratch, "capture.json"), TMPDIR: temp });
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: insidePid, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    /outside the reviewed repository/,
+  );
+  assert.equal(existsSync(insidePid), false);
+
+  // Reject an existing file or symlink (exclusive O_EXCL | O_NOFOLLOW creation).
+  const existingPid = path.join(scratch, "existing.pid");
+  writeFileSync(existingPid, "keep\n");
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: existingPid, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    /EEXIST/,
+  );
+  assert.equal(readFileSync(existingPid, "utf8"), "keep\n");
+
+  const symlinkPid = path.join(scratch, "link.pid");
+  symlinkSync(path.join(scratch, "target.pid"), symlinkPid);
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: symlinkPid, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    /EEXIST|ELOOP/,
+  );
+  assert.equal(existsSync(path.join(scratch, "target.pid")), false);
+
+  // Success path: creates PID file with 0600 permissions while running and removes it on exit.
+  const okPid = path.join(scratch, "ok.pid");
+  const observe = path.join(scratch, "observe-pid.mjs");
+  const observedPath = path.join(scratch, "observed-pid.json");
+  writeFileSync(observe, [
+    "#!/usr/bin/env node",
+    'import { readFileSync, statSync, writeFileSync } from "node:fs";',
+    `const pidPath = ${JSON.stringify(okPid)};`,
+    `writeFileSync(${JSON.stringify(observedPath)}, JSON.stringify({ content: readFileSync(pidPath, "utf8").trim(), mode: statSync(pidPath).mode & 0o777 }));`,
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(observe, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: okPid, timeoutMs: 5_000 }, { antigravityBin: observe }),
+    "No findings.",
+  );
+  const observed = JSON.parse(readFileSync(observedPath, "utf8"));
+  assert.equal(observed.content, String(process.pid));
+  assert.equal(observed.mode, 0o600);
+  assert.equal(existsSync(okPid), false, "PID file is removed after successful exit");
+
+  // Cancellation path: SIGTERM to the recorded PID terminates the detached provider group and removes both evidence and PID file.
+  const cancelPid = path.join(scratch, "cancel.pid");
+  const childPidFile = path.join(scratch, "provider-child.pid");
+  const sleeper = path.join(scratch, "sleeper-agy.mjs");
+  writeFileSync(sleeper, [
+    "#!/usr/bin/env node",
+    'import { writeFileSync } from "node:fs";',
+    `writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid) + "\\n");`,
+    "setInterval(() => {}, 1000);",
+    "",
+  ].join("\n"));
+  chmodSync(sleeper, 0o755);
+
+  const adapter = spawn(process.execPath, [
+    antigravityScript,
+    "--cwd", repo,
+    "--scope", "working-tree",
+    "--expected-fingerprint", fingerprint,
+    "--pid-file", cancelPid,
+    "--timeout-ms", "30000",
+  ], {
+    env: { ...process.env, TMPDIR: temp, JIG_ANTIGRAVITY_BIN: sleeper },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    if (adapter.exitCode == null && adapter.signalCode == null) adapter.kill("SIGKILL");
+  });
+
+  // Files can appear before their bytes are flushed; wait for complete PID lines.
+  const readPidLine = (file) => {
+    if (!existsSync(file)) return null;
+    const raw = readFileSync(file, "utf8");
+    return /^\d+\n$/.test(raw) ? Number(raw.trim()) : null;
+  };
+  let recordedPid = null;
+  let providerPid = null;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline && (!recordedPid || !providerPid)) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    recordedPid = readPidLine(cancelPid);
+    providerPid = readPidLine(childPidFile);
+  }
+  assert.equal(recordedPid, adapter.pid, "PID file must contain the running adapter PID");
+  assert.ok(Number.isSafeInteger(providerPid) && providerPid > 0, "provider child must record its PID");
+
+  const exit = once(adapter, "exit");
+  process.kill(recordedPid, "SIGTERM");
+  const [code, signal] = await exit;
+  assert.deepEqual([code, signal], [null, "SIGTERM"]);
+  await waitForProcessGone(providerPid);
+  assert.equal(existsSync(cancelPid), false, "PID file is removed on SIGTERM cancellation");
+  assert.deepEqual(readdirSync(temp), [], "private evidence directory is removed on SIGTERM cancellation");
+});
+
+test("PID path handling respects linked-worktree Git metadata, OS symlink traversal, replacement identity, and failure cleanup", async (t) => {
+  const repo = makeRepository();
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "jig-pid-hardening-")));
+  const temp = path.join(scratch, "tmp");
+  mkdirSync(temp);
+  const worktree = path.join(scratch, "feature-worktree");
+  git(repo, ["worktree", "add", "-q", "-b", "feature", worktree]);
+  t.after(() => {
+    try {
+      git(repo, ["worktree", "remove", "--force", worktree]);
+    } catch {
+      // Best-effort worktree cleanup.
+    }
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(scratch, { recursive: true, force: true });
+  });
+  const fake = writeFakeAntigravity(scratch);
+  setEnvironment(t, { FAKE_ANTIGRAVITY_CAPTURE: path.join(scratch, "capture.json"), TMPDIR: temp });
+
+  // 1. Linked worktree: reject PID paths inside external --git-dir and --git-common-dir.
+  const wtFingerprint = await workingTreeFingerprint(worktree);
+  const wtGitDir = realpathSync(git(worktree, ["rev-parse", "--path-format=absolute", "--git-dir"]));
+  const wtCommonDir = realpathSync(git(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  for (const forbidden of [path.join(wtGitDir, "adapter.pid"), path.join(wtCommonDir, "adapter.pid")]) {
+    await assert.rejects(
+      runAntigravityReview({ cwd: worktree, scope: "working-tree", base: null, expectedFingerprint: wtFingerprint, pidFile: forbidden, timeoutMs: 5_000 }, { antigravityBin: fake }),
+      /outside the reviewed repository/,
+      forbidden,
+    );
+    assert.equal(existsSync(forbidden), false, forbidden);
+  }
+
+  // 2. OS symlink/.. traversal and trailing-space filenames resolve to the exact filesystem target.
+  const fingerprint = await workingTreeFingerprint(repo);
+  const realTargetDir = path.join(scratch, "real");
+  const realSubDir = path.join(realTargetDir, "sub");
+  mkdirSync(realSubDir, { recursive: true });
+  const linkDir = path.join(scratch, "link");
+  symlinkSync(realSubDir, linkDir);
+  const traversedInput = `${linkDir}/../traversed.pid`;
+  const expectedRealPid = path.join(realTargetDir, "traversed.pid");
+  const wrongLexicalPid = path.join(scratch, "traversed.pid");
+  const checkTraversed = path.join(scratch, "check-traversed.mjs");
+  const traversedCapture = path.join(scratch, "traversed-capture.json");
+  writeFileSync(checkTraversed, [
+    "#!/usr/bin/env node",
+    'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+    `writeFileSync(${JSON.stringify(traversedCapture)}, JSON.stringify({`,
+    `  realExists: existsSync(${JSON.stringify(expectedRealPid)}),`,
+    `  lexicalExists: existsSync(${JSON.stringify(wrongLexicalPid)}),`,
+    `  callerReads: existsSync(${JSON.stringify(traversedInput)}) ? readFileSync(${JSON.stringify(traversedInput)}, "utf8").trim() : null,`,
+    "}));",
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(checkTraversed, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: traversedInput, timeoutMs: 5_000 }, { antigravityBin: checkTraversed }),
+    "No findings.",
+  );
+  assert.deepEqual(JSON.parse(readFileSync(traversedCapture, "utf8")), {
+    realExists: true,
+    lexicalExists: false,
+    callerReads: String(process.pid),
+  });
+  assert.equal(existsSync(expectedRealPid), false);
+
+  // Symlink/.. leading into the reviewed repository must fail closed.
+  const repoSub = path.join(repo, "sub");
+  mkdirSync(repoSub);
+  const repoLink = path.join(scratch, "repo-link");
+  symlinkSync(repoSub, repoLink);
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: `${repoLink}/../escape.pid`, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    /outside the reviewed repository/,
+  );
+  assert.equal(existsSync(path.join(repo, "escape.pid")), false);
+  rmSync(repoSub, { recursive: true, force: true });
+
+  // Case-insensitive filesystem aliases for the checkout and Git metadata must fail closed.
+  const upperRepo = path.join(path.dirname(repo), path.basename(repo).toUpperCase());
+  const caseInsensitive = upperRepo !== repo
+    && existsSync(upperRepo)
+    && lstatSync(upperRepo, { bigint: true }).ino === lstatSync(repo, { bigint: true }).ino;
+  if (caseInsensitive) {
+    for (const alias of [path.join(upperRepo, "case-alias.pid"), path.join(upperRepo, ".GIT", "index.lock")]) {
+      await assert.rejects(
+        runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: alias, timeoutMs: 5_000 }, { antigravityBin: fake }),
+        /outside the reviewed repository/,
+        alias,
+      );
+      assert.equal(existsSync(alias), false, alias);
+    }
+    assert.equal(existsSync(path.join(repo, ".git", "index.lock")), false);
+  }
+
+  // Trailing whitespace in a filename is not silently trimmed away.
+  const spacedPid = `${scratch}/spaced.pid `;
+  assert.equal(
+    parseArgs(["--scope", "working-tree", "--expected-fingerprint", fingerprint, "--pid-file", spacedPid]).pidFile,
+    spacedPid,
+  );
+
+  // 3. Cleanup pins the PID inode while running so replacements (even under immediate unlink+recreate
+  // or hard-link+replace) are preserved, and never deletes through a swapped parent directory.
+  const replacePid = path.join(scratch, "replace.pid");
+  const replaceCapture = path.join(scratch, "replace-ino.json");
+  const replacer = path.join(scratch, "replacer-agy.mjs");
+  writeFileSync(replacer, [
+    "#!/usr/bin/env node",
+    'import { lstatSync, unlinkSync, writeFileSync } from "node:fs";',
+    `const before = lstatSync(${JSON.stringify(replacePid)}, { bigint: true }).ino;`,
+    `unlinkSync(${JSON.stringify(replacePid)});`,
+    `writeFileSync(${JSON.stringify(replacePid)}, "newer-owner\\n");`,
+    `const after = lstatSync(${JSON.stringify(replacePid)}, { bigint: true }).ino;`,
+    `writeFileSync(${JSON.stringify(replaceCapture)}, JSON.stringify({ distinctIno: before !== after }));`,
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(replacer, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: replacePid, timeoutMs: 5_000 }, { antigravityBin: replacer }),
+    "No findings.",
+  );
+  assert.deepEqual(JSON.parse(readFileSync(replaceCapture, "utf8")), { distinctIno: true }, "open PID descriptor must prevent inode recycling");
+  assert.equal(readFileSync(replacePid, "utf8"), "newer-owner\n", "cleanup must not delete a replacement inode");
+
+  const linkedPid = path.join(scratch, "linked.pid");
+  const extraHardLink = path.join(scratch, "linked-copy.pid");
+  const hardLinker = path.join(scratch, "hardlinker-agy.mjs");
+  writeFileSync(hardLinker, [
+    "#!/usr/bin/env node",
+    'import { linkSync, unlinkSync, writeFileSync } from "node:fs";',
+    `linkSync(${JSON.stringify(linkedPid)}, ${JSON.stringify(extraHardLink)});`,
+    `unlinkSync(${JSON.stringify(linkedPid)});`,
+    `writeFileSync(${JSON.stringify(linkedPid)}, "hardlinked-owner\\n");`,
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(hardLinker, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: linkedPid, timeoutMs: 5_000 }, { antigravityBin: hardLinker }),
+    "No findings.",
+  );
+  assert.equal(readFileSync(linkedPid, "utf8"), "hardlinked-owner\n", "cleanup must not delete replacement when original inode remains hard-linked");
+
+  const swapDir = path.join(scratch, "swap-dir");
+  const movedDir = path.join(scratch, "moved-dir");
+  mkdirSync(swapDir);
+  const swapPid = path.join(swapDir, "example.js");
+  const swapper = path.join(scratch, "swapper-agy.mjs");
+  writeFileSync(swapper, [
+    "#!/usr/bin/env node",
+    'import { renameSync, symlinkSync } from "node:fs";',
+    `renameSync(${JSON.stringify(swapDir)}, ${JSON.stringify(movedDir)});`,
+    `symlinkSync(${JSON.stringify(repo)}, ${JSON.stringify(swapDir)});`,
+    "process.stdout.write(JSON.stringify({ status: 'SUCCESS', response: 'No findings.' }));",
+    "",
+  ].join("\n"));
+  chmodSync(swapper, 0o755);
+  assert.equal(
+    await runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: swapPid, timeoutMs: 5_000 }, { antigravityBin: swapper }),
+    "No findings.",
+  );
+  assert.equal(readFileSync(path.join(repo, "example.js"), "utf8"), "export const value = 1;\n", "cleanup must not delete repository file through swapped directory symlink");
+
+  // 4. PID file is removed on provider failure, provider timeout, and initial fingerprint mismatch.
+  const failPid = path.join(scratch, "fail.pid");
+  const failing = path.join(scratch, "failing-pid-agy.mjs");
+  writeFileSync(failing, [
+    "#!/usr/bin/env node",
+    "process.stdout.write(JSON.stringify({ status: 'ERROR', error: 'boom' }));",
+    "process.exitCode = 1;",
+    "",
+  ].join("\n"));
+  chmodSync(failing, 0o755);
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: failPid, timeoutMs: 5_000 }, { antigravityBin: failing }),
+    /boom/,
+  );
+  assert.equal(existsSync(failPid), false, "PID file is removed after provider failure");
+
+  const timeoutPid = path.join(scratch, "timeout.pid");
+  const hanger = path.join(scratch, "hanger-pid-agy.mjs");
+  writeFileSync(hanger, "#!/usr/bin/env node\nsetInterval(() => {}, 1000);\n");
+  chmodSync(hanger, 0o755);
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: timeoutPid, timeoutMs: 1_500 }, { antigravityBin: hanger }),
+    (error) => error.timedOut === true,
+  );
+  assert.equal(existsSync(timeoutPid), false, "PID file is removed after provider timeout");
+
+  const mismatchPid = path.join(scratch, "mismatch.pid");
+  await assert.rejects(
+    runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: "0".repeat(64), pidFile: mismatchPid, timeoutMs: 5_000 }, { antigravityBin: fake }),
+    /fingerprint changed/,
+  );
+  assert.equal(existsSync(mismatchPid), false, "PID file is removed after initial fingerprint mismatch");
 });

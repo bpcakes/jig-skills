@@ -76,6 +76,10 @@ test("child environment drops parent session markers but keeps provider configur
     CLAUDE_CODE_OAUTH_TOKEN: "token",
     CODEX_HOME: "/home/user/.codex-work",
     ANTHROPIC_API_KEY: "key",
+    GEMINI_API_KEY: "gemini-key",
+    AGY_ACCOUNT: "work",
+    ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP: "true",
+    GOOGLE_CLOUD_PROJECT: "demo-project",
   });
   const environment = childEnvironment(inherited, { CLAUDE_CONFIG_DIR: "/tmp/profile", CODEX_HOME: null });
   for (const name of PARENT_SESSION_VARIABLES) assert.equal(environment[name], undefined, name);
@@ -83,6 +87,11 @@ test("child environment drops parent session markers but keeps provider configur
   assert.equal(environment.CLAUDE_CONFIG_DIR, "/tmp/profile");
   assert.equal(environment.CLAUDE_CODE_OAUTH_TOKEN, "token");
   assert.equal(environment.ANTHROPIC_API_KEY, "key");
+  assert.equal(environment.GEMINI_API_KEY, "gemini-key");
+  assert.equal(environment.AGY_ACCOUNT, "work");
+  assert.equal(environment.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP, "true");
+  assert.equal(environment.GOOGLE_CLOUD_PROJECT, "demo-project");
   assert.equal(Object.hasOwn(environment, "CODEX_HOME"), false);
   assert.equal(inherited.CLAUDECODE, "parent", "the inherited object is not mutated");
+  assert.equal(inherited.ANTIGRAVITY_CSRF_TOKEN, "parent", "the inherited object is not mutated");
 });
