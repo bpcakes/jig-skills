@@ -5,6 +5,7 @@ import { once } from "node:events";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -856,7 +857,7 @@ test("Antigravity fails closed when TMPDIR lies inside a bare or git-dir locatio
   assert.equal(existsSync(capturePath), false, "provider must not launch when worktree check fails with non-outside-repo exit 128");
 });
 
-test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while preserving user credentials", async (t) => {
+test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while preserving user configuration", async (t) => {
   const repo = makeRepository();
   const captureDirectory = mkdtempSync(path.join(os.tmpdir(), "jig-antigravity-env-"));
   t.after(() => {
@@ -869,7 +870,8 @@ test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while pres
     "#!/usr/bin/env node",
     'import { writeFileSync } from "node:fs";',
     "writeFileSync(process.env.FAKE_ANTIGRAVITY_ENV, JSON.stringify({",
-    "  antigravityKeys: Object.keys(process.env).filter((k) => k.startsWith('ANTIGRAVITY_')).sort(),",
+    "  sessionMarkers: ['ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_APP_DATA_DIR'].filter((k) => Object.hasOwn(process.env, k)),",
+    "  disableEmbeddedRipgrep: process.env.ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP ?? null,",
     "  geminiKey: process.env.GEMINI_API_KEY ?? null,",
     "  agyAccount: process.env.AGY_ACCOUNT ?? null,",
     "}));",
@@ -884,6 +886,7 @@ test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while pres
     ANTIGRAVITY_CSRF_TOKEN: "secret-csrf",
     ANTIGRAVITY_LS_ADDRESS: "localhost:55081",
     ANTIGRAVITY_APP_DATA_DIR: "/tmp/parent-app-data",
+    ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP: "true",
     GEMINI_API_KEY: "user-gemini-key",
     AGY_ACCOUNT: "user-account",
   });
@@ -896,7 +899,8 @@ test("Antigravity adapter strips parent ANTIGRAVITY_* session markers while pres
   }, { antigravityBin: fake });
   assert.equal(report, "No findings.");
   assert.deepEqual(JSON.parse(readFileSync(capturePath, "utf8")), {
-    antigravityKeys: [],
+    sessionMarkers: [],
+    disableEmbeddedRipgrep: "true",
     geminiKey: "user-gemini-key",
     agyAccount: "user-account",
   });
@@ -1107,6 +1111,23 @@ test("PID path handling respects linked-worktree Git metadata, OS symlink traver
   );
   assert.equal(existsSync(path.join(repo, "escape.pid")), false);
   rmSync(repoSub, { recursive: true, force: true });
+
+  // Case-insensitive filesystem aliases for the checkout and Git metadata must fail closed.
+  const upperRepo = path.join(path.dirname(repo), path.basename(repo).toUpperCase());
+  const caseInsensitive = upperRepo !== repo
+    && existsSync(upperRepo)
+    && lstatSync(upperRepo, { bigint: true }).ino === lstatSync(repo, { bigint: true }).ino;
+  if (caseInsensitive) {
+    for (const alias of [path.join(upperRepo, "case-alias.pid"), path.join(upperRepo, ".GIT", "index.lock")]) {
+      await assert.rejects(
+        runAntigravityReview({ cwd: repo, scope: "working-tree", base: null, expectedFingerprint: fingerprint, pidFile: alias, timeoutMs: 5_000 }, { antigravityBin: fake }),
+        /outside the reviewed repository/,
+        alias,
+      );
+      assert.equal(existsSync(alias), false, alias);
+    }
+    assert.equal(existsSync(path.join(repo, ".git", "index.lock")), false);
+  }
 
   // Trailing whitespace in a filename is not silently trimmed away.
   const spacedPid = `${scratch}/spaced.pid `;

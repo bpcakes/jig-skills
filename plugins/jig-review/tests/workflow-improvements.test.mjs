@@ -259,7 +259,7 @@ test("review workers inherit every credential their provider CLI honors and noth
   assert.equal(claude.CODEX_API_KEY, undefined);
   // An API key travels with the endpoint it belongs to, and default credentials with their quota project.
   const google = { GEMINI_API_KEY: "gk", GOOGLE_GEMINI_BASE_URL: "https://gateway.example.invalid", AGY_ADC_AUTH: "true",
-    GOOGLE_CLOUD_QUOTA_PROJECT: "quota", GOOGLE_CLOUD_LOCATION: "global" };
+    ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP: "true", GOOGLE_CLOUD_QUOTA_PROJECT: "quota", GOOGLE_CLOUD_LOCATION: "global" };
   const antigravity = commandEnvironment({ role: "review", assignment: { provider: "antigravity" } }, { ...inherited, ...google });
   for (const [name, value] of Object.entries(google)) assert.equal(antigravity[name], value, name);
   for (const name of ["SECRET_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "CURSOR_API_KEY"]) assert.equal(antigravity[name], undefined, name);

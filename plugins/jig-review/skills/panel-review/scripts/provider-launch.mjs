@@ -13,8 +13,9 @@ const DEFAULT_LAUNCHER_BIN = "jig";
 // own child processes. A reviewer is an independent CLI session: inheriting
 // these would attach it to the parent's messaging socket, language server,
 // CSRF token, session identity, effort, or sandbox state. Provider
-// configuration such as CLAUDE_CONFIG_DIR, CODEX_HOME, AGY_ACCOUNT, and
-// credential variables is deliberately retained.
+// configuration such as CLAUDE_CONFIG_DIR, CODEX_HOME, AGY_ACCOUNT,
+// ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP, and credential variables is
+// deliberately retained.
 const PARENT_SESSION_VARIABLES = Object.freeze([
   "CLAUDECODE",
   "CLAUDE_CODE_ENTRYPOINT",
@@ -125,12 +126,6 @@ function resolveProviderLaunch({ provider, launcher, executable, args, inherited
 function childEnvironment(inherited = process.env, overrides = {}) {
   const environment = { ...inherited };
   for (const name of [...PARENT_SESSION_VARIABLES, ...ADAPTER_VARIABLES]) delete environment[name];
-  // Antigravity scopes all parent-session and language-server variables under
-  // ANTIGRAVITY_*; user credential/profile settings use AGY_*, GEMINI_*, and
-  // GOOGLE_*. Stripping the prefix keeps future session tokens out of children.
-  for (const name of Object.keys(environment)) {
-    if (name.startsWith("ANTIGRAVITY_")) delete environment[name];
-  }
   for (const [name, value] of Object.entries(overrides)) {
     if (value == null) delete environment[name];
     else environment[name] = value;

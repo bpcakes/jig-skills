@@ -124,14 +124,35 @@ function filePromptInstruction(promptPath) {
   ].join(" ");
 }
 
+function canonicalPath(targetPath) {
+  return realpathSync.native(targetPath);
+}
+
+function directoryKey(stat) {
+  return `${stat.dev}:${stat.ino}`;
+}
+
+function isWithinForbiddenRoots(parentDirectory, resolvedRoots, forbiddenIds) {
+  if (resolvedRoots.some((root) => isWithin(parentDirectory, root))) return true;
+  let current = parentDirectory;
+  for (;;) {
+    const stat = lstatSync(current, { bigint: true });
+    if (forbiddenIds.has(directoryKey(stat))) return true;
+    const next = path.dirname(current);
+    if (next === current) return false;
+    current = next;
+  }
+}
+
 function writePidFile(pidFile, forbiddenRoots) {
-  const parentDirectory = realpathSync(path.dirname(pidFile));
+  const parentDirectory = canonicalPath(path.dirname(pidFile));
   const parentStat = lstatSync(parentDirectory, { bigint: true });
   if (!parentStat.isDirectory()) {
     throw new Error(`--pid-file parent is not a directory: ${path.dirname(pidFile)}`);
   }
-  const resolvedRoots = [...new Set(forbiddenRoots.map((root) => realpathSync(root)))];
-  if (resolvedRoots.some((root) => isWithin(parentDirectory, root))) {
+  const resolvedRoots = [...new Set(forbiddenRoots.map((root) => canonicalPath(root)))];
+  const forbiddenIds = new Set(resolvedRoots.map((root) => directoryKey(lstatSync(root, { bigint: true }))));
+  if (isWithinForbiddenRoots(parentDirectory, resolvedRoots, forbiddenIds)) {
     throw new Error("--pid-file must be outside the reviewed repository and its Git metadata.");
   }
   const target = path.join(parentDirectory, path.basename(pidFile));
@@ -169,7 +190,7 @@ function writePidFile(pidFile, forbiddenRoots) {
 
 function removePidFile(record) {
   try {
-    const currentParent = realpathSync(record.parentDirectory);
+    const currentParent = canonicalPath(record.parentDirectory);
     if (currentParent !== record.parentDirectory) return;
     const parentStat = lstatSync(record.parentDirectory, { bigint: true });
     if (!parentStat.isDirectory() || parentStat.dev !== record.parentDev || parentStat.ino !== record.parentIno) {
