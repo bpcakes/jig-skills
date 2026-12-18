@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "./loop-options.mjs";
 import { DEFAULT_FIX_MODE, repairPolicy } from "./repair-policy.mjs";
-import { contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
+import { contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, recoverBlobPublications, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
 import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
 import { applicableValidation, checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
 import { reviewApplicability } from "../../panel-review/scripts/review-applicability.mjs";
@@ -399,6 +399,7 @@ async function createRunLocked({ cwd = process.cwd(), contract, options = parseA
     const temporary = realpathSync(tmpdir());
     if (temporary === root || temporary.startsWith(`${root}${path.sep}`)) throw unsupported(`Temporary workspace parent ${temporary} is inside the source checkout; configure TMPDIR outside it.`);
     const workspaceRoot = path.join(temporary, `jig-review-fix-${id}`, "overlays");
+    if (resuming) recoverBlobPublications(directory);
     assertStorage({ directory, runsRoot, workspaceRoot, config }, inspected.sourceBytes + 32 * 1024 * 1024);
     if (!resuming || reboundInitialization) json(initializationFile, initialization);
     mkdirSync(directory, { recursive: true, mode: 0o700 });

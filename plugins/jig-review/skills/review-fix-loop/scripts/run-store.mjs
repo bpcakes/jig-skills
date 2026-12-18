@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { streamFile, withFileContent } from "./file-content.mjs";
+import { isBlobStagingLink } from "./storage-budget.mjs";
 // V19 separates scope deferrals from low-value findings in the triage
 // contract, including the treatment of upheld pre-existing defects.
 // Older runs retain their original frozen instructions and controller.
@@ -16,31 +17,72 @@ export const hash = value => createHash("sha256").update(typeof value === "strin
 export const contentHash = files => hash(Object.fromEntries(Object.entries(files).filter(([, value]) => value !== null)));
 export const dictionary = value => Object.assign(Object.create(null), value);
 export const readJSON = file => JSON.parse(readFileSync(file, "utf8"));
-function publishBlob(directory, digest, size, write) {
-  const blobs = path.join(directory, "blobs"), destination = path.join(blobs, digest);
+
+function blobDirectory(directory, create) {
+  const blobs = path.join(directory, "blobs");
   const folder = lstatSync(blobs, { throwIfNoEntry: false });
+  if (!folder && !create) return;
   if (!folder) mkdirSync(blobs, { recursive: true, mode: 0o700 });
   if (!(folder ?? lstatSync(blobs)).isDirectory()) throw new Error("Invalid blob directory.");
+  return blobs;
+}
+function syncBlobDirectory(blobs) {
+  const fd = openSync(blobs, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+function removeStagingLink(file) {
+  try { unlinkSync(file); }
+  catch (error) { if (error.code !== "ENOENT") throw error; } // Another publisher finished first.
+}
+export function recoverBlobPublications(directory) {
+  const blobs = blobDirectory(directory, false);
+  if (!blobs) return;
+  // Collect only staging names linked to their digest before the sync.
+  // A concurrent writer may still be filling any other temporary.
+  const pending = [];
+  const entries = opendirSync(blobs);
+  try {
+    for (let entry; (entry = entries.readSync());) {
+      if (!entry.name.endsWith(".tmp")) continue;
+      const file = path.join(blobs, entry.name);
+      if (isBlobStagingLink(file)) pending.push(file);
+    }
+  } finally { entries.closeSync(); }
+  // Older publishers unlinked before syncing, so an interrupted initialization
+  // can need this sync even if no staging links remain.
+  syncBlobDirectory(blobs);
+  for (const file of pending) removeStagingLink(file);
+}
+function publishBlob(directory, digest, size, write) {
+  const blobs = blobDirectory(directory, true), destination = path.join(blobs, digest);
   // Verify content hashes on use (copyBlob/readBlob), without rereading the
   // whole store on every capture. Never accept a symlink or truncated blob.
   const present = () => {
     const stat = lstatSync(destination, { throwIfNoEntry: false });
     if (!stat) return false;
     if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
+    if (stat.nlink > 1) recoverBlobPublications(directory);
     return true;
   };
   if (present()) return;
-  const temporary = path.join(blobs, `${randomUUID()}.tmp`);
+  const temporary = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
   const fd = openSync(temporary, "wx", 0o600);
+  let published = false;
   try {
     try { write(fd); fsyncSync(fd); } finally { closeSync(fd); }
     // Install only a complete, synced inode. A concurrent winner owns its
     // name permanently, even if a reader already has that inode open.
     try { linkSync(temporary, destination); }
-    catch (error) { if (error.code !== "EEXIST" || !present()) throw error; }
-  } finally { unlinkSync(temporary); }
-  const parent = openSync(blobs, "r");
-  try { fsyncSync(parent); } finally { closeSync(parent); }
+    catch (error) {
+      if (error.code !== "EEXIST" || !present()) throw error;
+      return;
+    }
+    published = true;
+  } finally { if (!published) unlinkSync(temporary); }
+  // Keep the second link as a recovery signal until the directory sync succeeds.
+  // Ordinary hits can then use the link count from the existing stat check.
+  syncBlobDirectory(blobs);
+  removeStagingLink(temporary);
 }
 export function storeBlob(directory, bytes) {
   const digest = hash(bytes);

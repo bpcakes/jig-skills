@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -10,7 +11,7 @@ import { advance, prune, release, status, submit, TERMINAL } from "../skills/rev
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
 import { discoverValidation } from "../skills/review-fix-loop/scripts/task-contract.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
-import { loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { reservedOverlays } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { assertStorage, storageLimits } from "../skills/review-fix-loop/scripts/storage-budget.mjs";
 import { defaultValidationSandbox, validationSandboxCommand } from "../skills/review-fix-loop/scripts/validation-sandbox.mjs";
@@ -40,6 +41,47 @@ function linkedCheckout(t, f) {
   execFileSync("git", ["worktree", "add", "-qb", "linked", checkout], { cwd: f.root });
   return checkout;
 }
+
+for (const legacy of [false, true]) test(`pinned initialization retries sync interrupted blob entries before checkpointing (legacy: ${legacy})`, async t => {
+  const f = fixture(t), id = randomUUID();
+  const directory = path.join(f.root, ".git", "jig", "review-fix", id);
+  const blobs = path.join(directory, "blobs"), events = [];
+  const sourceBlob = path.join(blobs, hash(readFileSync(path.join(f.root, "value.cjs"))));
+  const sync = fs.fsyncSync, rename = fs.renameSync;
+  let deny = true;
+  fs.fsyncSync = fd => {
+    const stat = fs.fstatSync(fd);
+    // Fail on the last source blob, after the Git comparison blobs were stored.
+    if (stat.isDirectory() && existsSync(sourceBlob) && stat.ino === statSync(blobs).ino) {
+      if (deny) throw new Error("Blob directory sync failed");
+      events.push("synced");
+    }
+    return sync(fd);
+  };
+  fs.renameSync = (from, to) => {
+    if (to === path.join(directory, "snapshots", "initial.json") || to === path.join(directory, "run.json")) {
+      events.push(path.basename(to));
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(f.start({ id }), /Blob directory sync failed/);
+    if (legacy) {
+      // Older publishers removed the staging name before attempting the sync.
+      for (const name of fs.readdirSync(blobs)) if (name.endsWith(".tmp")) rmSync(path.join(blobs, name));
+      assert.equal(statSync(sourceBlob).nlink, 1);
+    }
+    await assert.rejects(f.start({ id }), /Blob directory sync failed/);
+    assert.deepEqual(events, []);
+    assert.equal(existsSync(path.join(directory, "run.json")), false);
+    deny = false;
+    assert.equal((await f.start({ id })).phase, "INIT");
+    assert.deepEqual(events, ["synced", "initial.json", "run.json"]);
+    assert.equal(statSync(sourceBlob).nlink, 1);
+    assert.equal(loadRun(directory).phase, "INIT");
+  } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
+});
 
 test("an unreadable validation projection is replaced without blocking advance", async t => {
   const run = await fixture(t).start(), file = path.join(run.directory, "validation.json");

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { hash, readBlob, storeBlob, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { storedBytes } from "../skills/review-fix-loop/scripts/storage-budget.mjs";
+import { measureIO } from "./fixtures/store-io.mjs";
 
 const storeModule = new URL("../skills/review-fix-loop/scripts/run-store.mjs", import.meta.url).href;
 
@@ -99,7 +102,7 @@ for (const failure of ["writeSync", "fsyncSync", "linkSync"]) test(`clean up and
   assert.deepEqual(readBlob(directory, digest), bytes);
 });
 
-test("sync file before publication and directory after cleanup, propagating errors from either", t => {
+test("sync file before publication and keep the staging link until the directory sync succeeds", t => {
   const { directory, file, blobs, digest, destination, bytes } = fixture(t);
   const synced = [];
   intercept("fsyncSync", (sync, fd) => {
@@ -111,12 +114,18 @@ test("sync file before publication and directory after cleanup, propagating erro
       return sync(fd);
     }
     assert.equal(stat.ino, fs.lstatSync(blobs).ino);
-    assert.deepEqual(fs.readdirSync(blobs), [digest]);
+    assert.equal(fs.statSync(destination).nlink, 2);
     synced.push("directory");
     throw new Error("directory sync failed");
   }, () => assert.throws(() => storeFile(directory, file), /directory sync failed/));
   assert.deepEqual(synced, ["file", "directory"]);
   assert.deepEqual(readBlob(directory, digest), bytes);
+  assert.equal(fs.statSync(destination).nlink, 2);
+  assert.equal(storedBytes(blobs), bytes.length);
+  const retry = measureIO(() => assert.equal(storeBlob(directory, bytes), digest));
+  assert.equal(retry.syncs, 1);
+  assert.equal(retry.writtenBytes, 0);
+  assert.deepEqual(fs.readdirSync(blobs), [digest]);
 });
 
 test("a process exiting mid-write leaves no partial digest and does not prevent retry", t => {
@@ -134,6 +143,54 @@ test("a process exiting mid-write leaves no partial digest and does not prevent 
   assert.equal(fs.existsSync(destination), false);
   assert.equal(storeFile(directory, file).blob, digest);
   assert.deepEqual(readBlob(directory, digest), bytes);
+});
+
+test("a new process recovers a linked blob after exit before the directory sync", t => {
+  const { directory, file, blobs, bytes, digest, destination } = fixture(t);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { storeBlob } from ${JSON.stringify(storeModule)};
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => fs.fstatSync(fd).isDirectory() ? process.exit(75) : sync(fd);
+    syncBuiltinESMExports();
+    storeBlob(process.argv[1], fs.readFileSync(process.argv[2]));
+  `, directory, file]);
+  assert.equal(child.status, 75, child.stderr.toString());
+  const published = fs.statSync(destination);
+  const retry = measureIO(() => assert.equal(storeFile(directory, file).blob, digest));
+  assert.equal(retry.syncs, 1);
+  assert.equal(retry.writtenBytes, 0);
+  assert.equal(retry.temporaryFiles, 0);
+  assert.equal(fs.statSync(destination).ino, published.ino);
+  assert.deepEqual(fs.readdirSync(blobs), [digest]);
+  assert.deepEqual(readBlob(directory, digest), bytes);
+  assert.equal(measureIO(() => storeBlob(directory, bytes)).syncs, 0);
+});
+
+test("a concurrent hit can finish publication without removing another writer's temporary", t => {
+  const { directory, file, blobs, digest, destination, bytes } = fixture(t);
+  fs.mkdirSync(blobs);
+  const other = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
+  fs.writeFileSync(other, bytes);
+  fs.linkSync(other, path.join(directory, "unrelated-link")); // Same size and link count, different inode.
+  let assisted = false;
+  const saved = intercept("fsyncSync", (sync, fd) => {
+    if (fs.fstatSync(fd).isDirectory()) {
+      assert.equal(fs.statSync(destination).nlink, 2);
+      assert.equal(storedBytes(blobs), 2 * bytes.length); // The other temporary still counts.
+      execFileSync(process.execPath, ["--input-type=module", "-e",
+        `import { storeFile } from ${JSON.stringify(storeModule)}; storeFile(process.argv[1], process.argv[2]);`, directory, file]);
+      assert.equal(fs.statSync(destination).nlink, 1);
+      assisted = true;
+    }
+    return sync(fd);
+  }, () => storeFile(directory, file));
+  assert.ok(assisted);
+  assert.equal(saved.blob, digest);
+  assert.deepEqual(fs.readFileSync(other), bytes);
+  assert.deepEqual(fs.readdirSync(blobs).sort(), [digest, path.basename(other)].sort());
+  assert.equal(measureIO(() => storeFile(directory, file)).syncs, 0);
 });
 
 test("a concurrent publisher wins without being overwritten or exposing partial content", t => {
