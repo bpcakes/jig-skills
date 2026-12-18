@@ -711,6 +711,7 @@ async function resolveScope(options, runtime = {}) {
 
 async function collectReviewContext(scope, options = {}) {
   options = { ...options, excludePaths: scope.excludePaths ?? [] };
+  options.evidence?.deferPages(MAX_CONTEXT_BYTES);
   const context = new ContextBuilder(options.evidence);
   if (scope.scope === "branch") {
     const range = `${scope.mergeBaseOid}..${scope.headOid}`;

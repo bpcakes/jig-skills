@@ -592,6 +592,53 @@ test("whitespace of any kind around a coverage statement is not part of it", (t)
   }
 });
 
+test("inline context avoids temporary pages without dropping the patch", async (t) => {
+  const repo = repository(t);
+  const file = path.join(repo, "example.txt");
+  writeFileSync(file, "a".repeat(131072) + "\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "base");
+  writeFileSync(file, "b".repeat(131072) + "\n");
+  const scope = await resolveScope({ cwd: repo, scope: "working-tree" });
+  const evidence = store(t);
+  const context = await collectReviewContext(scope, { evidence });
+  assert.deepEqual(context, await collectReviewContext(scope));
+  assert.equal(context.evidence, undefined);
+  assert.ok(context.text.includes("+" + "b".repeat(131072)));
+  assert.deepEqual(readdirSync(evidence.directory), []);
+  assert.equal(evidence.receipts.size, 0);
+});
+
+test("deferred evidence respects the buffer limit and retains the original page order", t => {
+  const evidence = store(t);
+  evidence.deferPages(4);
+  evidence.add("first", "abcd");
+  assert.deepEqual(pages(evidence), []);
+  evidence.add("second", "é");
+  assert.deepEqual(pages(evidence).map(page => page.section), ["first", "second"]);
+  evidence.required = true;
+  evidence.add("third", "🙂");
+  const context = evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
+  assert.equal(context.evidence.pageCount, 3);
+  assert.deepEqual(pages(evidence).map(page => page.textFragments.join("")), ["abcd", "é", "🙂"]);
+});
+
+test("a failed deferred write cannot publish a manifest with missing pages", t => {
+  const evidence = store(t);
+  evidence.deferPages(1024);
+  evidence.add("first", "one");
+  evidence.add("second", "two");
+  evidence.required = true;
+  const occupied = path.join(evidence.directory, "page-0002.json");
+  writeFileSync(occupied, "occupied");
+  const finish = () => evidence.finish({ repoRoot: "/repo", label: "test" }, { limitations: [] });
+  assert.throws(finish, { code: "EEXIST" });
+  assert.equal(existsSync(path.join(evidence.directory, "manifest.json")), false);
+  rmSync(occupied);
+  assert.equal(finish().evidence.pageCount, 2);
+  assert.deepEqual(pages(evidence).map(page => page.section), ["first", "second"]);
+});
+
 test("inline reports state what capture omitted", async (t) => {
   const repo = repository(t);
   writeFileSync(path.join(repo, "base.txt"), "base\n");

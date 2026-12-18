@@ -193,6 +193,7 @@ class ReviewEvidence {
     }, renewMs);
     this.renewal.unref();
     this.cleanup = () => {
+      this.pendingPages = null;
       clearInterval(this.renewal);
       try {
         rmSync(this.directory, { recursive: true, force: true });
@@ -208,6 +209,7 @@ class ReviewEvidence {
     // nothing here may throw, because an exception in an abort listener ends
     // the process before it has stopped the provider.
     this.discardSource = () => {
+      this.pendingPages = null;
       for (const file of this.sourceFiles) {
         try {
           rmSync(file, { force: true });
@@ -241,6 +243,37 @@ class ReviewEvidence {
     }
   }
 
+  // Context collection may fit entirely in the prompt. Keep at most its byte
+  // budget of original text until the collector knows whether it needs pages.
+  deferPages(limit) {
+    this.pendingPages = [];
+    this.pendingLimit = limit;
+  }
+
+  writePage({ section, part, text }) {
+    this.checkTime();
+    const id = `page-${String(this.receipts.size + 1).padStart(4, "0")}`;
+    const receipt = randomBytes(12).toString("hex");
+    const textFragments = [];
+    for (let offset = 0; offset < text.length; offset += 200) {
+      textFragments.push(text.slice(offset, offset + 200));
+    }
+    writeFileSync(this.sourcePath(`${id}.json`), JSON.stringify({
+      id, section, part, textFragments, receipt,
+    }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
+    this.receipts.set(id, receipt);
+  }
+
+  flushPages() {
+    // A submodule inspection can catch a write failure. Retire a page only
+    // after its receipt exists, so a later flush cannot silently omit it.
+    while (this.pendingPages?.length) {
+      this.writePage(this.pendingPages[0]);
+      this.pendingPages.shift();
+    }
+    this.pendingPages = null;
+  }
+
   start(section) {
     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     let pending = Buffer.alloc(0);
@@ -254,7 +287,7 @@ class ReviewEvidence {
     };
     const flush = (final = false) => {
       if (!pending.length && !final) return;
-      if (this.receipts.size >= MAX_EVIDENCE_PAGES) throw omit("evidence page limit reached");
+      if (this.receipts.size + (this.pendingPages?.length ?? 0) >= MAX_EVIDENCE_PAGES) throw omit("evidence page limit reached");
       let text;
       try {
         text = decoder.decode(pending, { stream: !final });
@@ -263,16 +296,13 @@ class ReviewEvidence {
       }
       pending = Buffer.alloc(0);
       if (!text) return;
-      const id = `page-${String(this.receipts.size + 1).padStart(4, "0")}`;
-      const receipt = randomBytes(12).toString("hex");
-      const textFragments = [];
-      for (let offset = 0; offset < text.length; offset += 200) {
-        textFragments.push(text.slice(offset, offset + 200));
+      const page = { section, part: ++part, text };
+      if (this.pendingPages && !this.required && this.bytes <= this.pendingLimit) {
+        this.pendingPages.push(page);
+      } else {
+        this.flushPages();
+        this.writePage(page);
       }
-      writeFileSync(this.sourcePath(`${id}.json`), JSON.stringify({
-        id, section, part: ++part, textFragments, receipt,
-      }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
-      this.receipts.set(id, receipt);
     };
     return {
       write: (chunk) => {
@@ -352,8 +382,12 @@ class ReviewEvidence {
   }
 
   finish(scope, context) {
-    if (!this.required) return context;
+    if (!this.required) {
+      this.pendingPages = null;
+      return context;
+    }
     this.checkTime();
+    this.flushPages();
     const limitations = [...new Set([...context.limitations, ...this.limitations])];
     const manifestPath = this.sourcePath("manifest.json");
     writeFileSync(manifestPath, JSON.stringify({

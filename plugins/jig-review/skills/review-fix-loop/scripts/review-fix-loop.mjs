@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "./loop-options.mjs";
 import { DEFAULT_FIX_MODE, repairPolicy } from "./repair-policy.mjs";
-import { contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
+import { BlobRecoveryError, contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
 import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
 import { applicableValidation, checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
 import { reviewApplicability } from "../../panel-review/scripts/review-applicability.mjs";
@@ -112,12 +112,15 @@ function recordRetainedCheckout(run) {
       indexChanged: Object.keys({ ...retained.metadata, ...current.repositories }).some(prefix => current.repositories[prefix]?.index !== retained.metadata[prefix]?.index) };
     if (observation.changedPaths.length || observation.gitMetadataChanged) {
       assertStorage(run, current.sourceBytes + 32 * 1024 * 1024);
-      const captured = snapshot(run.root, run.directory, { maxBytes: run.config.storage.maxSourceBytes });
+      const captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
       if (captured.guard !== current.guard) throw new Error("Checkout changed while recording retained edits.");
       observation.evidence = path.join(run.directory, "snapshots", "stopped-checkout.json");
       json(observation.evidence, captured);
     }
-  } catch (error) { observation = { ...observation, checkoutInspectionError: error.message }; }
+  } catch (error) {
+    if (error instanceof BlobRecoveryError) throw error;
+    observation = { ...observation, checkoutInspectionError: error.message };
+  }
   // This is an observation after writers settle, never a new accepted baseline
   // or a change to the terminal verdict. Resume does not replay the command.
   retained.observation = observation;
@@ -384,6 +387,7 @@ function scopeChanged(run, reason, detail = {}) {
   transition(run, "SCOPE_CHANGED", reason, { paths: detail.paths ?? [], ...(detail.conflicts ? { conflicts: detail.conflicts } : {}) });
 }
 function inspectionFailed(run, error, context) {
+  if (error instanceof BlobRecoveryError) throw error;
   const reason = `${context}: ${error.message}`, cycle = run.validationCycle;
   if (run.phase === "VALIDATE" && cycle) {
     run.validationInterruption = { assignmentId: cycle.job, checkId: validationCommands(run)[cycle.cursor]?.id, detail: reason };
@@ -471,7 +475,7 @@ async function reconcileSource(run, current, fingerprint, drift) {
   let captured, verified;
   try {
     assertStorage(run, current.sourceBytes + 32 * 1024 * 1024);
-    captured = snapshot(run.root, run.directory, { maxBytes: run.config.storage.maxSourceBytes });
+    captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     verified = await captureFingerprint(run.args); assertCompleteFingerprint(verified);
   } catch (error) { inspectionFailed(run, error, "Cannot capture changed source for reconciliation"); return false; }
   if (captured.guard !== current.guard || verified.fingerprint !== fingerprint.fingerprint) {
@@ -1053,7 +1057,7 @@ async function repairResult(run, result, current) {
     for (const edit of edits) {
       // Re-read with the existing bounded, no-symlink file reader and pin the
       // bytes in the blob store for the repair record.
-      const actual = entry(run.pending.overlay, edit.path, run.directory, { maxBytes: current.sourceBytes });
+      const actual = entry(run.pending.overlay, edit.path, run, { maxBytes: current.sourceBytes });
       if (hash(actual) !== hash(current.files[edit.path] ?? null)) throw new Error(`Workspace path changed during capture or is ignored/unmanaged: ${edit.path}`);
       if (actual?.type === "symlink") throw new Error("Symlink repair requires a separate explicit workflow.");
       if (actual) {
@@ -1072,12 +1076,12 @@ async function repairResult(run, result, current) {
     for (const edit of edits) {
       if (edit.delete === true) delete candidate[edit.path];
       else candidate[edit.path] = { type: "file",
-        blob: edit.content === undefined ? candidate[edit.path].blob : storeBlob(run.directory, Buffer.from(edit.content)),
+        blob: edit.content === undefined ? candidate[edit.path].blob : storeBlob(run, Buffer.from(edit.content)),
         mode: edit.mode === undefined ? candidate[edit.path]?.mode ?? 0o644 : parseInt(edit.mode, 8) };
     }
   }
   if (checkout && workspace) {
-    const captured = snapshot(run.root, run.directory, { maxBytes: run.config.storage.maxSourceBytes });
+    const captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     const fingerprint = await captureFingerprint(run.args); assertCompleteFingerprint(fingerprint);
     if (captured.guard !== current.guard || hash(captured.repositories) !== hash(run.pending.metadata)) throw new Error("Checkout changed while recording the repair; edits remain in place.");
     for (const key of ["scope", "headOid", "baseOid", "mergeBaseOid", "excludePaths", "reviewIgnoreRevision"]) {
@@ -1246,6 +1250,7 @@ async function consume(run, { sourceChanged = false } = {}) {
     if (pending.role === "repair") await repairResult(run, result, current);
     if (pending.role === "adjudicate") adjudicationResult(run, result);
   } catch (error) {
+    if (error instanceof BlobRecoveryError) throw error;
     if (["STORAGE_LIMIT", "UNSUPPORTED_REPOSITORY"].includes(error.code)) transition(run, "BLOCKED", error.message, { code: error.code });
     else failed(run, error.message);
     return true;
@@ -1630,7 +1635,7 @@ export async function reconcileUpstream(directory, receipt) {
       reports: run.reports.map(report => ({ assignmentId: report.assignmentId, hash: hash(report),
         acceptedCriteria: report.acceptance.filter(c => acceptanceSatisfied(run, report, c)).map(c => c.criterionId) })),
       previousOutcome: run.outcome, at: new Date().toISOString() };
-    const captured = snapshot(run.root, run.directory, { maxBytes: run.config.storage.maxSourceBytes });
+    const captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     const verified = await captureFingerprint(run.args);
     if (verified.fingerprint !== fingerprint.fingerprint || captured.guard !== current.guard) throw new Error("Checkout changed during reconciliation; nothing rebound.");
     (run.upstreamLandings ??= []).push(binding);
@@ -1661,6 +1666,8 @@ export async function advance(directory) {
   });
 }
 function failedAdvance(directory, error) {
+  // Retry blob directory sync or staging cleanup from the last successful checkpoint.
+  if (error instanceof BlobRecoveryError) throw error;
   // Discard partial in-memory interpretation, but preserve every durable job,
   // resource and application obligation. Observation failure is not exit proof.
   let durable = loadRun(directory);
@@ -1688,7 +1695,7 @@ async function commitRound(run) {
   if (!run.commitJournal) return;
   publishRoundCommit(run);
   const journal = run.commitJournal;
-  const after = snapshot(run.root, run.directory, { maxBytes: run.config.storage.maxSourceBytes });
+  const after = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
   const fingerprint = await captureFingerprint(run.args);
   assertCompleteFingerprint(fingerprint);
   if (!sameContent(after.files, run.expected.files) || !fingerprint.checkoutClean
@@ -1709,6 +1716,7 @@ async function advanceLocked(run) {
     if (run.commitJournal) {
       try { await commitRound(run); }
       catch (error) {
+        if (error instanceof BlobRecoveryError) throw error;
         if (!TERMINAL.has(run.phase)) transition(run, "BLOCKED", `Round commit recovery stopped: ${error.message}`, { code: "COMMIT_RECOVERY" });
         return run;
       }
@@ -1751,7 +1759,10 @@ async function advanceLocked(run) {
     if (run.options.commitMode === "per-round" && ["REVIEW", "VALIDATE"].includes(run.phase)
         && !run.preflightPending && !run.candidate && !run.validationCycle && checkoutDirty(run.root)) {
       try { await commitRound(run); }
-      catch (error) { transition(run, "BLOCKED", `Round commit stopped: ${error.message}`, { code: "COMMIT_FAILED" }); }
+      catch (error) {
+        if (error instanceof BlobRecoveryError) throw error;
+        transition(run, "BLOCKED", `Round commit stopped: ${error.message}`, { code: "COMMIT_FAILED" });
+      }
       return run;
     }
     if (run.phase === "INIT") transition(run, "PREFLIGHT", "Contract and scope pinned.");

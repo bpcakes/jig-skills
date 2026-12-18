@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -10,7 +11,7 @@ import { advance, prune, release, status, submit, TERMINAL } from "../skills/rev
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
 import { discoverValidation } from "../skills/review-fix-loop/scripts/task-contract.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
-import { loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { BlobRecoveryError, hash, loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { reservedOverlays } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { assertStorage, storageLimits } from "../skills/review-fix-loop/scripts/storage-budget.mjs";
 import { defaultValidationSandbox, validationSandboxCommand } from "../skills/review-fix-loop/scripts/validation-sandbox.mjs";
@@ -40,6 +41,137 @@ function linkedCheckout(t, f) {
   execFileSync("git", ["worktree", "add", "-qb", "linked", checkout], { cwd: f.root });
   return checkout;
 }
+
+test("an interrupted source publication cannot checkpoint a new run", async t => {
+  const f = fixture(t), digest = hash(readFileSync(path.join(f.root, "value.cjs")));
+  const link = fs.linkSync, sync = fs.fsyncSync;
+  let sourceBlob;
+  fs.linkSync = (from, to) => {
+    link(from, to);
+    if (path.basename(to) === digest) sourceBlob = to;
+  };
+  fs.fsyncSync = fd => {
+    if (sourceBlob && fs.fstatSync(fd).ino === statSync(path.dirname(sourceBlob)).ino) {
+      throw new Error("Blob directory sync failed");
+    }
+    return sync(fd);
+  };
+  syncBuiltinESMExports();
+  try { await assert.rejects(f.start(), /Blob directory sync failed/); }
+  finally { fs.fsyncSync = sync; fs.linkSync = link; syncBuiltinESMExports(); }
+  const interrupted = path.dirname(path.dirname(sourceBlob));
+  assert.equal(statSync(sourceBlob).nlink, 2);
+  assert.equal(existsSync(path.join(interrupted, "snapshots", "initial.json")), false);
+  assert.equal(existsSync(path.join(interrupted, "run.json")), false);
+  assert.equal(existsSync(path.join(path.dirname(interrupted), "active.json")), false);
+  const retry = await f.start();
+  assert.notEqual(retry.directory, interrupted);
+  assert.equal(loadRun(retry.directory).expected.files["value.cjs"].blob, digest);
+});
+
+for (const legacy of [false, true]) test(`active v19 reconciliation syncs interrupted blobs before either checkpoint (legacy: ${legacy})`, async t => {
+  const f = fixture(t), run = await f.start(), directory = run.directory;
+  const journal = path.join(directory, "run.json"), before = readJSON(journal);
+  const blobs = path.join(directory, "blobs"), content = "new source\n";
+  const destination = path.join(blobs, hash(content));
+  put(f.root, "note.txt", content);
+  if (legacy) {
+    // The old controller synced the file and renamed it, then stopped before syncing blobs/.
+    const temporary = path.join(blobs, randomUUID() + ".tmp");
+    writeFileSync(temporary, content, { mode: 0o600, flush: true });
+    renameSync(temporary, destination);
+  }
+  const sync = fs.fsyncSync, rename = fs.renameSync, events = [];
+  const evidence = path.join(directory, "reconciliations", "1.json");
+  let deny = true;
+  fs.fsyncSync = fd => {
+    const stat = fs.fstatSync(fd);
+    if (stat.isDirectory() && stat.ino === statSync(blobs).ino) {
+      if (deny) throw new Error("Cannot sync blobs");
+      events.push("synced");
+    }
+    return sync(fd);
+  };
+  fs.renameSync = (from, to) => {
+    if (to === evidence || to === journal) events.push(path.basename(to));
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    if (!legacy) await assert.rejects(advance(directory), /Cannot sync blobs/);
+    const published = statSync(destination);
+    assert.equal(published.nlink, legacy ? 1 : 2);
+    assert.equal(loadRun(directory).phase, "INIT"); // Inspection needs no recovery writes.
+    await assert.rejects(advance(directory), /Cannot sync blobs/);
+    assert.deepEqual(events, []);
+    assert.equal(existsSync(evidence), false);
+    assert.deepEqual(readJSON(journal), before);
+    deny = false;
+    await advance(directory);
+    assert.deepEqual(events, ["synced", "1.json", "run.json"]);
+    assert.equal(loadRun(directory).expected.files["note.txt"].blob, hash(content));
+    assert.equal(statSync(destination).ino, published.ino);
+    assert.equal(statSync(destination).nlink, 1);
+    deny = true;
+    assert.equal((await advance(directory)).phase, "PREFLIGHT");
+  } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
+});
+
+test("a failed staging unlink after publication leaves reconciliation retryable", async t => {
+  const f = fixture(t), { directory } = await f.start();
+  const journal = path.join(directory, "run.json"), before = readJSON(journal);
+  const blobs = path.join(directory, "blobs"), content = "new source\n";
+  const destination = path.join(blobs, hash(content)), evidence = path.join(directory, "reconciliations", "1.json");
+  put(f.root, "note.txt", content);
+  const unlink = fs.unlinkSync;
+  const failure = Object.assign(new Error("Cannot retire staging link"), { code: "EIO" });
+  let staging;
+  fs.unlinkSync = file => {
+    if (file.startsWith(destination + ".") && file.endsWith(".tmp")) {
+      staging = file;
+      throw failure;
+    }
+    return unlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    // Both the original publisher and recovery can fail to remove the link.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(advance(directory), error => error instanceof BlobRecoveryError && error.cause === failure);
+      assert.equal(statSync(staging).ino, statSync(destination).ino);
+      assert.equal(existsSync(evidence), false);
+      assert.deepEqual(readJSON(journal), before);
+    }
+  } finally { fs.unlinkSync = unlink; syncBuiltinESMExports(); }
+  const published = statSync(destination);
+  await advance(directory);
+  assert.equal(loadRun(directory).expected.files["note.txt"].blob, hash(content));
+  assert.equal(statSync(destination).ino, published.ino);
+  assert.equal(existsSync(staging), false);
+  assert.equal((await advance(directory)).phase, "PREFLIGHT");
+});
+
+test("an unreadable validation projection is replaced without blocking advance", async t => {
+  const run = await fixture(t).start(), file = path.join(run.directory, "validation.json");
+  const previous = statSync(file), open = fs.openSync;
+  assert.equal(previous.mode & 0o777, 0o600);
+  let denied = 0;
+  fs.openSync = (name, ...args) => {
+    if (name === file) {
+      denied++;
+      throw Object.assign(new Error("Projection read denied"), { code: "EACCES" });
+    }
+    return open(name, ...args);
+  };
+  syncBuiltinESMExports();
+  try { assert.equal((await advance(run.directory)).phase, "PREFLIGHT"); }
+  finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.equal(denied, 1);
+  assert.notEqual(statSync(file).ino, previous.ino);
+  const resumed = loadRun(run.directory);
+  assert.equal(resumed.phase, "PREFLIGHT");
+  assert.deepEqual(readJSON(file), resumed.validation);
+});
 
 test("linked checkouts run independently while the main checkout validates and holds its controller lock", async t => {
   const f = fixture(t), checkout = linkedCheckout(t, f);

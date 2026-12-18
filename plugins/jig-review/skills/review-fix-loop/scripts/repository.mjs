@@ -12,16 +12,21 @@ import { gitSafetyArgs } from "../../panel-review/scripts/git-no-exec.mjs";
 import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-runtime.mjs";
 import { assertStorage, DEFAULT_STORAGE, storageLimit } from "./storage-budget.mjs";
 
-export function git(cwd, ...args) {
-  const env = gitEnvironment();
+function executeGit(cwd, env, args) {
   const options = { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30000, stdio: ["ignore", "pipe", "pipe"] };
-  const execute = argv => execFileSync("git", gitSafetyArgs(argv), options);
+  return execFileSync("git", gitSafetyArgs(args), options);
+}
+export function git(cwd, ...args) {
   let command = 0;
   while (args[command] === "-c") command += 2;
-  if (args[command] !== "diff") return execute(args);
+  if (args[command] !== "diff") return executeGit(cwd, gitEnvironment(), args);
+  return withDiffIndex(cwd, args.slice(0, command), diff => diff(...args.slice(command + 1)));
+}
+function withDiffIndex(cwd, config, action) {
   // Porcelain diff can refresh stat-only changes even with optional locks off.
   // Preserve its content-aware raw output while confining writes to a private index.
-  const index = execute(["rev-parse", "--path-format=absolute", "--git-path", "index"]).toString("utf8").trim();
+  const env = gitEnvironment();
+  const index = executeGit(cwd, env, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).toString("utf8").trim();
   const scratch = mkdtempSync(path.join(os.tmpdir(), "jig-diff-index-"));
   try {
     env.GIT_INDEX_FILE = path.join(scratch, "index");
@@ -33,7 +38,7 @@ export function git(cwd, ...args) {
       utimesSync(env.GIT_INDEX_FILE, stat.atime, new Date(Math.floor(stat.mtimeMs)));
     }
     // Read existing split indexes, but never write shared indexes in the source repository.
-    return execute([...args.slice(0, command), "-c", "core.splitIndex=false", ...args.slice(command)]);
+    return action((...args) => executeGit(cwd, env, [...config, "-c", "core.splitIndex=false", "diff", ...args]));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -306,7 +311,12 @@ function assertSupportedAttributes(directory, paths, configuration) {
 }
 function diffIdentity(directory) {
   const args = ["--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"];
-  return hash([git(directory, "diff", ...args).toString("base64"), git(directory, "diff", "--cached", ...args).toString("base64")]);
+  // Read the staged view before the working-tree diff can refresh stat data.
+  // Both see one private index. Preserve the existing fingerprint field order.
+  return withDiffIndex(directory, [], diff => {
+    const staged = diff("--cached", ...args).toString("base64");
+    return hash([diff(...args).toString("base64"), staged]);
+  });
 }
 export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
   const files = Object.create(null), repositories = Object.create(null), diffs = Object.create(null);
