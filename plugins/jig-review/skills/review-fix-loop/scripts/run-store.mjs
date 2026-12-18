@@ -76,7 +76,17 @@ export function atomic(file, value) {
   const parent = openSync(path.dirname(file), "r");
   try { fsyncSync(parent); } finally { closeSync(parent); }
 }
-export const json = (file, value) => atomic(file, `${JSON.stringify(value, null, 2)}\n`);
+const formattedJSON = value => `${JSON.stringify(value, null, 2)}\n`;
+export const json = (file, value) => atomic(file, formattedJSON(value));
+
+// Only for repeatable projections under the controller lock. Check the actual
+// private file so a missing, stale or damaged projection is repaired on resume.
+export function jsonIfChanged(file, value) {
+  const text = formattedJSON(value), stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat?.isFile() && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600 &&
+      stat.size === Buffer.byteLength(text) && streamFile(file, { expectedStat: stat }).blob === hash(text)) return;
+  atomic(file, text);
+}
 // Large immutable snapshots stay outside hot workflow state. On resume they
 // are lazy: polling a pending job need not read or parse any file inventory.
 const manifestFields = { original: true, expected: true, preservationBaseline: true, sourceChanges: true, reconciledPaths: true, importedReview: true, pending: { before: true, metadata: true }, reviewQueue: { "*": { before: true, metadata: true } },
@@ -136,7 +146,7 @@ export function save(run, event, detail = {}) {
   json(path.join(run.directory, "run.json"), manifests(run, manifestFields, run.directory, false));
   // run.json is authoritative; replay repairs a crash between projection writes.
   atomic(path.join(run.directory, "events.jsonl"), run.events.map(entry => JSON.stringify(entry)).join("\n") + "\n");
-  json(path.join(run.directory, "validation.json"), run.validation);
+  jsonIfChanged(path.join(run.directory, "validation.json"), run.validation);
 }
 
 // The controller owns the open file description. A short-lived helper acquires

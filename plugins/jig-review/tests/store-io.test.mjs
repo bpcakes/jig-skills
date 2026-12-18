@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
-import { hash, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
+import { hash, json, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -62,4 +63,50 @@ test("snapshots reuse identical content across paths while recording each source
   assert.deepEqual(after.files.second, { ...before.files.first, mode: 0o600 });
   assert.equal(after.sourceBytes, 12);
   assert.throws(() => snapshot(root, directory, { maxBytes: 11 }), { code: "STORAGE_LIMIT" });
+});
+
+test("resumed saves preserve unchanged validation and repair stale or missing projections", t => {
+  const directory = fixture(t), file = path.join(directory, "validation.json");
+  json(path.join(directory, "task-contract.json"), {});
+  save({ directory, contractHash: hash({}), version: RUN_VERSION, phase: "REVIEW",
+    events: [], validation: [{ stdout: "pass" }] }, "created");
+  const previous = lstatSync(file), run = loadRun(directory);
+  const unchanged = measureIO(() => save(run, "review"));
+  assert.equal(unchanged.temporaryFiles, 2); // run.json and events.jsonl
+  assert.equal(unchanged.syncs, 4);
+  assert.equal(lstatSync(file).ino, previous.ino);
+  assert.equal(unchanged.readBytes, previous.size);
+
+  run.validation[0].stdout = "fail";
+  save(run, "validation-result");
+  assert.deepEqual(readJSON(file), run.validation);
+  json(file, [{ stdout: "pass" }]); // Same size, behind the authoritative run.
+  save(loadRun(directory), "resumed");
+  assert.deepEqual(readJSON(file), run.validation);
+  rmSync(file);
+  save(loadRun(directory), "resumed");
+  assert.deepEqual(readJSON(file), run.validation);
+
+  const target = path.join(directory, "other");
+  json(target, run.validation);
+  rmSync(file);
+  symlinkSync(target, file);
+  save(loadRun(directory), "resumed");
+  assert.ok(lstatSync(file).isFile());
+  assert.deepEqual(readJSON(target), run.validation);
+  const projected = readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(projected, loadRun(directory).events);
+});
+
+test("repeated cancellation leaves a live worker's claim intact without rewriting the marker", t => {
+  const directory = fixture(t), worker = { pid: process.pid };
+  assert.equal(claimJob(directory, worker), true);
+  cancelJob(directory, "stop");
+  const repeat = measureIO(() => cancelJob(directory, "stop"));
+  assert.equal(repeat.writtenBytes, 0);
+  assert.equal(repeat.temporaryFiles, 0);
+  assert.equal(repeat.syncs, 0);
+  assert.deepEqual(readJSON(path.join(directory, "claimed")), worker);
+  assert.deepEqual(readJSON(path.join(directory, "cancel")), { reason: "stop" });
+  assert.deepEqual(readdirSync(directory).sort(), ["cancel", "claimed"]);
 });

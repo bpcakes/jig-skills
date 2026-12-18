@@ -2,7 +2,7 @@ import { accessSync, constants, closeSync, existsSync, fsyncSync, linkSync, open
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { json, readJSON } from "./run-store.mjs";
+import { json, jsonIfChanged, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
@@ -33,7 +33,10 @@ export function claimJob(directory, owner) {
 }
 export function cancelJob(directory, reason) {
   if (existsSync(path.join(directory, "result.json"))) return;
-  json(path.join(directory, "cancel"), { reason });
+  jsonIfChanged(path.join(directory, "cancel"), { reason });
+  // Cleanup can poll a live worker repeatedly. A published claim is permanent.
+  // If absent, still compete atomically with a worker starting concurrently.
+  if (existsSync(path.join(directory, "claimed"))) return;
   settleUnstarted(directory, { outcome: "cancelled", execution: "not_started", error: reason });
 }
 export const DEFAULT_STARTUP_TIMEOUT_MS = 5000;
