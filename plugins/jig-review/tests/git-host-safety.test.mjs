@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { git as repositoryGit } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { captureFingerprint } from "../skills/panel-review/scripts/scope-fingerprint.mjs";
 import { collectReviewContext, resolveScope } from "../skills/panel-review/scripts/review-context.mjs";
-import { localGitEnvironment } from "../skills/panel-review/scripts/git-environment.mjs";
-import { withEnforcedGit } from "../skills/panel-review/scripts/git-lease.mjs";
 
 function fixture(t, { localRemote = false } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "jig-promisor-"));
@@ -31,11 +29,6 @@ function fixture(t, { localRemote = false } = {}) {
   return { repo, marker, oid, remote };
 }
 
-test("trusted local Git environment overrides inherited transport permission", () => {
-  withEnforcedGit(() => assert.equal(localGitEnvironment({ GIT_ALLOW_PROTOCOL: "ssh:file" }).GIT_ALLOW_PROTOCOL, ""));
-  assert.equal(localGitEnvironment({ GIT_ALLOW_PROTOCOL: "ssh:file" }).GIT_ALLOW_PROTOCOL, "ssh:file");
-});
-
 test("standalone inspection preserves a configured clean filter", async t => {
   const root = mkdtempSync(path.join(os.tmpdir(), "jig-clean-filter-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -56,32 +49,6 @@ test("standalone Git can retrieve a missing blob from its configured local promi
   execFileSync("git", ["config", "remote.origin.url", `file://${f.remote}`], { cwd: f.repo });
   assert.equal(repositoryGit(f.repo, "cat-file", "blob", f.oid).toString("utf8").trim(), "original");
   assert.equal(existsSync(f.marker), false);
-});
-
-for (const wrapper of ["repository", "fingerprint", "review-context"]) test(`${wrapper} cannot run a promisor transport helper`, async t => {
-  const f = fixture(t);
-  await withEnforcedGit(async () => {
-    if (wrapper === "repository") assert.throws(() => repositoryGit(f.repo, "cat-file", "blob", f.oid));
-    else if (wrapper === "fingerprint") await assert.rejects(captureFingerprint({ cwd: f.repo, scope: "working-tree" }));
-    else {
-      const scope = await resolveScope({ cwd: f.repo, scope: "working-tree" });
-      await assert.rejects(collectReviewContext(scope));
-    }
-  });
-  assert.equal(existsSync(f.marker), false, "repository command executed on the trusted host");
-});
-
-test("enforced Git rejects non-UTF-8 filter subsection names instead of silently rewriting them", async t => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "jig-nonutf8-filter-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  git("init", "-q", "-b", "main"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
-  writeFileSync(path.join(root, "a.txt"), "hello\n"); git("add", "."); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "base");
-  appendFileSync(path.join(root, ".git", "config"), Buffer.concat([Buffer.from('[filter "bad'), Buffer.from([0xff]), Buffer.from('"]\n\tclean = cat\n')]));
-  await withEnforcedGit(async () => {
-    await assert.rejects(captureFingerprint({ cwd: root, scope: "working-tree" }), /non-UTF-8 filter driver names/);
-    assert.throws(() => repositoryGit(root, "status"), /non-UTF-8 filter driver names/);
-  });
 });
 
 test("unreadable committed .reviewignore blob fails instead of returning empty exclusions", async t => {

@@ -7,26 +7,25 @@ import { sameFile, streamFile, withRegularFile } from "./file-content.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { resolveReviewScope } from "../../panel-review/scripts/resolve-scope.mjs";
 import { isExcludedPath } from "../../panel-review/scripts/review-exclusions.mjs";
-import { localGitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
-import { gitStdio } from "../../panel-review/scripts/git-lease.mjs";
-import { nonExecutingGitArgs } from "../../panel-review/scripts/git-no-exec.mjs";
+import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
+import { gitSafetyArgs } from "../../panel-review/scripts/git-no-exec.mjs";
 import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-runtime.mjs";
 import { assertStorage, DEFAULT_STORAGE, storageLimit } from "./storage-budget.mjs";
 
 function executeGit(cwd, env, args) {
-  const options = { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30000, stdio: gitStdio(["ignore", "pipe", "pipe"]) };
-  return execFileSync("git", nonExecutingGitArgs(args, options), options);
+  const options = { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30000, stdio: ["ignore", "pipe", "pipe"] };
+  return execFileSync("git", gitSafetyArgs(args), options);
 }
 export function git(cwd, ...args) {
   let command = 0;
   while (args[command] === "-c") command += 2;
-  if (args[command] !== "diff") return executeGit(cwd, localGitEnvironment(), args);
+  if (args[command] !== "diff") return executeGit(cwd, gitEnvironment(), args);
   return withDiffIndex(cwd, args.slice(0, command), diff => diff(...args.slice(command + 1)));
 }
 function withDiffIndex(cwd, config, action) {
   // Porcelain diff can refresh stat-only changes even with optional locks off.
   // Preserve its content-aware raw output while confining writes to a private index.
-  const env = localGitEnvironment();
+  const env = gitEnvironment();
   const index = executeGit(cwd, env, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).toString("utf8").trim();
   const scratch = mkdtempSync(path.join(os.tmpdir(), "jig-diff-index-"));
   try {
@@ -249,8 +248,8 @@ export function pathsDifferFromIndex(root, paths, repositories) {
     // refreshing the index, and keep executable filters unsupported.
     assertSupportedAttributes(directory, [relative], {});
     const actual = withRegularFile(path.join(directory, relative), fd => {
-      const options = { cwd: directory, env: localGitEnvironment(), timeout: 30000, stdio: gitStdio([fd, "pipe", "pipe"]) };
-      return execFileSync("git", nonExecutingGitArgs(["hash-object", `--path=${relative}`, "--stdin"], options), options).toString("utf8").trim();
+      const options = { cwd: directory, env: gitEnvironment(), timeout: 30000, stdio: [fd, "pipe", "pipe"] };
+      return execFileSync("git", gitSafetyArgs(["hash-object", `--path=${relative}`, "--stdin"]), options).toString("utf8").trim();
     });
     return actual !== oid;
   });
@@ -298,10 +297,10 @@ function comparisonContext(directory, store, configuration) {
 function assertSupportedAttributes(directory, paths, configuration) {
   if (!paths.length) return;
   const options = {
-    cwd: directory, env: localGitEnvironment(), input: `${paths.join("\0")}\0`, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
-    stdio: gitStdio(["pipe", "pipe", "pipe"]),
+    cwd: directory, env: gitEnvironment(), input: `${paths.join("\0")}\0`, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+    stdio: ["pipe", "pipe", "pipe"],
   };
-  const values = names(execFileSync("git", nonExecutingGitArgs(["check-attr", "-z", "--stdin", "filter", "diff"], options), options));
+  const values = names(execFileSync("git", gitSafetyArgs(["check-attr", "-z", "--stdin", "filter", "diff"]), options));
   for (let i = 0; i < values.length; i += 3) {
     const [name, attribute, value] = values.slice(i, i + 3);
     if (["unspecified", "unset", "set"].includes(value)) continue;
