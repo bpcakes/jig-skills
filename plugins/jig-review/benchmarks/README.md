@@ -30,12 +30,12 @@ the blob byte counts, temporary opens and sync calls.
 
 | Workload | Bytes written | Temp files | Syncs | Bytes read | Time (ms) |
 |---|---:|---:|---:|---:|---:|
-| Cold capture | 4,194,304 → 4,194,304 | 256 → 256 | 512 → 512 | 4,194,304 → 8,388,608 | 2,518 → 2,670 |
-| Unchanged capture | 4,194,304 → 0 | 256 → 0 | 512 → 0 | 4,194,304 → 4,194,304 | 2,144 → 10.7 |
-| One new file digest | 4,194,304 → 16,384 | 256 → 1 | 512 → 2 | 4,194,304 → 4,210,688 | 2,667 → 16.5 |
-| Unchanged Git snapshot | 4,194,304 → 0 | 256 → 0 | 512 → 0 | 4,194,304 → 4,194,304 | 2,436 → 46.0 |
-| 32 controller saves | 4,338,514 → 2,235,378 | 96 → 64 | 192 → 128 | 0 → 2,103,136 | 1,054 → 701 |
-| 32 repeated cancellations | 4,128 → 0 | 64 → 0 | 128 → 0 | 0 → 736 | 623 → 1.5 |
+| Cold capture | 4,194,304 → 4,194,304 | 256 → 256 | 512 → 512 | 4,194,304 → 8,388,608 | 680 → 760 |
+| Unchanged capture | 4,194,304 → 0 | 256 → 0 | 512 → 0 | 4,194,304 → 4,194,304 | 707 → 10.0 |
+| One new file digest | 4,194,304 → 16,384 | 256 → 1 | 512 → 2 | 4,194,304 → 4,210,688 | 752 → 14.3 |
+| Unchanged Git snapshot | 4,194,304 → 0 | 256 → 0 | 512 → 0 | 4,194,304 → 4,194,304 | 700 → 67.8 |
+| 32 controller saves | 4,338,514 → 2,235,378 | 96 → 64 | 192 → 128 | 0 → 2,103,136 | 276 → 207 |
+| 32 repeated cancellations | 4,128 → 0 | 64 → 0 | 128 → 0 | 0 → 736 | 144 → 1.5 |
 
 - Each capture calls `storeFile` on 256 unique 16 KiB files. Both versions
   installed 256, zero and one blob respectively. A miss now reads and hashes
@@ -44,8 +44,12 @@ the blob byte counts, temporary opens and sync calls.
   for 64 different blobs. Retrying all 64 synced the directory once, with
   zero new temporary files or data writes. The next capture needed no sync.
   The [publication tests](../tests/blob-safety.test.mjs) cover interrupted and
-  concurrent writers. The [controller tests](../tests/controller-boundaries.test.mjs)
+  concurrent writers. An active v19 snapshot adopting 64 existing single-link
+  digests outside its saved baseline also needed just one directory sync and
+  no new blob writes. The [controller tests](../tests/controller-boundaries.test.mjs)
   verify recovery before checkpointing and replacement of unreadable reports.
+  The [enforced controller test](../../jig-orchestration/tests/test_review_controller.py)
+  kills the writer just after linking a blob and retries through Herdr.
 - The Git snapshot calls `snapshot` after staging those files and warming
   comparison metadata. In addition to the counts above, Git index copies fell
   from two (36,768 bytes) to one (18,384 bytes). The private copy keeps Git
