@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { streamFile } from "./file-content.mjs";
+import { streamFile, withFileContent } from "./file-content.mjs";
 // V19 separates scope deferrals from low-value findings in the triage
 // contract, including the treatment of upheld pre-existing defects.
 // Older runs retain their original frozen instructions and controller.
@@ -16,27 +16,45 @@ export const hash = value => createHash("sha256").update(typeof value === "strin
 export const contentHash = files => hash(Object.fromEntries(Object.entries(files).filter(([, value]) => value !== null)));
 export const dictionary = value => Object.assign(Object.create(null), value);
 export const readJSON = file => JSON.parse(readFileSync(file, "utf8"));
+function publishBlob(directory, digest, size, write) {
+  const blobs = path.join(directory, "blobs"), destination = path.join(blobs, digest);
+  const folder = lstatSync(blobs, { throwIfNoEntry: false });
+  if (!folder) mkdirSync(blobs, { recursive: true, mode: 0o700 });
+  if (!(folder ?? lstatSync(blobs)).isDirectory()) throw new Error("Invalid blob directory.");
+  // Verify content hashes on use (copyBlob/readBlob), without rereading the
+  // whole store on every capture. Never accept a symlink or truncated blob.
+  const present = () => {
+    const stat = lstatSync(destination, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
+    return true;
+  };
+  if (present()) return;
+  const temporary = path.join(blobs, `${randomUUID()}.tmp`);
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    try { write(fd); fsyncSync(fd); } finally { closeSync(fd); }
+    // Install only a complete, synced inode. A concurrent winner owns its
+    // name permanently, even if a reader already has that inode open.
+    try { linkSync(temporary, destination); }
+    catch (error) { if (error.code !== "EEXIST" || !present()) throw error; }
+  } finally { unlinkSync(temporary); }
+  const parent = openSync(blobs, "r");
+  try { fsyncSync(parent); } finally { closeSync(parent); }
+}
 export function storeBlob(directory, bytes) {
-  const digest = hash(bytes), file = path.join(directory, "blobs", digest);
-  if (!existsSync(file)) atomic(file, bytes);
+  const digest = hash(bytes);
+  publishBlob(directory, digest, Buffer.byteLength(bytes), fd => writeFileSync(fd, bytes));
   return digest;
 }
 export function storeFile(directory, file, options = {}) {
-  const blobs = path.join(directory, "blobs");
-  mkdirSync(blobs, { recursive: true, mode: 0o700 });
-  const temporary = path.join(blobs, `${randomUUID()}.tmp`);
-  try {
-    const fd = openSync(temporary, "wx", 0o600);
-    let value;
-    try { value = streamFile(file, { ...options, destination: fd }); fsyncSync(fd); }
-    finally { closeSync(fd); }
-    const destination = path.join(blobs, value.blob);
-    if (existsSync(destination)) unlinkSync(temporary);
-    else renameSync(temporary, destination);
-    const parent = openSync(blobs, "r");
-    try { fsyncSync(parent); } finally { closeSync(parent); }
+  return withFileContent(file, (stream, size) => {
+    const value = stream();
+    publishBlob(directory, value.blob, size, fd => {
+      if (stream(fd).blob !== value.blob) throw new Error(`File changed between reads: ${file}`);
+    });
     return value;
-  } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+  }, options);
 }
 export function copyBlob(directory, digest, destination) {
   if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid content reference.");
