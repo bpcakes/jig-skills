@@ -11,27 +11,10 @@ In that mode, an incompatible dependency skips its dependents unless selected fo
 --dest selects the skills directory directly, overriding the agent default.
 --force replaces selected skills. An automatic dependency is never overwritten;
 name the dependency explicitly with --force to replace a differing copy.
-herdr-orchestrate also installs Herdr's skill from the local `herdr --skill`.
-The Herdr binary must already be installed. Select `herdr` to install only that skill.
 EOF
 }
 
-is_unsupported_for_antigravity() {
-    case "$1" in
-        herdr-orchestrate)
-            return 0
-            ;;
-        *)
-            return 1
-            ;;
-    esac
-}
-
 find_skill_source() {
-    if [ "$1" = "herdr" ]; then
-        printf '%s\n' "$herdr_stage/herdr"
-        return 0
-    fi
     for candidate in "$plugins_dir"/*/skills/"$1"; do
         if [ -d "$candidate" ]; then
             printf '%s\n' "$candidate"
@@ -44,7 +27,6 @@ find_skill_source() {
 
 required_dependencies() {
     case "$1" in
-        herdr-orchestrate) printf '%s\n' 'review-fix-loop herdr' ;;
         review-fix-loop) printf '%s\n' panel-review ;;
         panel-review) printf '%s\n' review-fix-loop ;;
     esac
@@ -122,17 +104,6 @@ if [ "$#" -eq 0 ]; then
     install_all=1
     set -- $(find "$plugins_dir" -path '*/skills/*/SKILL.md' -type f \
         -exec sh -c 'for file do basename "$(dirname "$file")"; done' sh {} + | sort)
-    if [ "$target_agent" = "antigravity" ]; then
-        filtered=
-        for skill in "$@"; do
-            if is_unsupported_for_antigravity "$skill"; then
-                continue
-            fi
-            filtered="$filtered $skill"
-        done
-        # shellcheck disable=SC2086
-        set -- $filtered
-    fi
 fi
 
 # Validate all requested targets before copying or replacing anything.
@@ -143,11 +114,7 @@ for skill in "$@"; do
             exit 1
             ;;
     esac
-    if [ "$skill" != "herdr" ]; then find_skill_source "$skill" >/dev/null; fi
-    if [ "$target_agent" = "antigravity" ] && is_unsupported_for_antigravity "$skill"; then
-        printf 'Unsupported for Antigravity direct install: %s\n' "$skill" >&2
-        exit 1
-    fi
+    find_skill_source "$skill" >/dev/null
 done
 
 automatic_dependencies=
@@ -160,7 +127,7 @@ while :; do
     for skill in "$@"; do
         for dependency in $(required_dependencies "$skill"); do
             case " $* " in *" $dependency "*) continue ;; esac
-            if [ "$dependency" != "herdr" ]; then find_skill_source "$dependency" >/dev/null; fi
+            find_skill_source "$dependency" >/dev/null
             automatic_dependencies="$automatic_dependencies $dependency"
             set -- "$dependency" "$@"
             added=1
@@ -170,38 +137,7 @@ while :; do
     if [ "$added" -eq 0 ]; then break; fi
 done
 
-# Herdr ships a release-matched, self-contained skill. Stage it locally so a
-# missing/failed export cannot truncate an installed copy or leave a partial
-# orchestration installation. This reads no session and installs no executable.
-herdr_stage=
-case " $* " in
-    *" herdr "*)
-        herdr_stage=$(mktemp -d "${TMPDIR:-/tmp}/jig-install-herdr.XXXXXX")
-        trap 'rm -rf "$herdr_stage"' 0
-        trap 'exit 1' HUP INT TERM
-        mkdir "$herdr_stage/herdr"
-        if command -v herdr >/dev/null 2>&1 &&
-            herdr --skill >"$herdr_stage/herdr/SKILL.md" &&
-            awk '
-                NR == 1 { if ($0 != "---") exit 1; next }
-                !closed && /^---$/ { closed = 1; next }
-                !closed && /^name: *herdr *$/ { name = 1 }
-                !closed && /^description: *[^[:space:]]/ { description = 1 }
-                closed && /[^[:space:]]/ { body = 1 }
-                END { if (!name || !description || !closed || !body) exit 1 }
-            ' "$herdr_stage/herdr/SKILL.md"; then
-            :
-        elif [ "$install_all" -eq 1 ]; then
-            skipped_dependents="$skipped_dependents herdr"
-            printf 'Herdr skill unavailable: install a Herdr binary supporting `herdr --skill` and rerun for herdr-orchestrate.\n' >&2
-        else
-            printf 'Cannot install Herdr skill: install a Herdr binary supporting `herdr --skill` and rerun. No skills were changed.\n' >&2
-            exit 1
-        fi
-        ;;
-esac
-
-for dependency in review-fix-loop panel-review herdr; do
+for dependency in review-fix-loop panel-review; do
     case " $skipped_dependents " in *" $dependency "*) continue ;; esac
     dependents=
     selected_dependency=0
@@ -214,22 +150,12 @@ for dependency in review-fix-loop panel-review herdr; do
     if [ -z "$dependents" ]; then continue; fi
     dependency_source=$(find_skill_source "$dependency")
     dependency_target="$dest/$dependency"
-    dependency_origin='this checkout'
     if [ -e "$dependency_target" ] || [ -L "$dependency_target" ]; then
-        # Herdr's export is one file; preserve any supplementary local files.
-        if [ "$dependency" = "herdr" ]; then
-            dependency_origin='the installed Herdr binary'
-            dependency_source="$dependency_source/SKILL.md"
-            dependency_target="$dependency_target/SKILL.md"
-        fi
         if ! diff -qr "$dependency_source" "$dependency_target" >/dev/null 2>&1; then
-            if [ "$install_all" -eq 1 ] && { [ "$force" -eq 0 ] || [ "$selected_dependency" -ne 1 ]; }; then
+            if [ "$install_all" -eq 1 ] && [ "$force" -eq 0 ]; then
                 skipped_dependents="$skipped_dependents$dependents"
-                if [ "$dependency" = "herdr" ]; then
-                    skipped_dependents="$skipped_dependents herdr"
-                fi
             elif [ "$selected_dependency" -ne 1 ] || [ "$force" -ne 1 ]; then
-                printf 'Existing %s differs from %s; these skills require the matching copy:%s\n' "$dependency" "$dependency_origin" "$dependents" >&2
+                printf 'Existing %s differs from this checkout; these skills require the matching copy:%s\n' "$dependency" "$dependents" >&2
                 printf 'No skills were changed. To replace these copies, select %s and the dependent skills explicitly with --force (and the same --dest, if used).\n' "$dependency" >&2
                 exit 1
             fi
@@ -261,11 +187,7 @@ mkdir -p "$dest"
 for skill in "$@"; do
     case " $skipped_dependents " in
         *" $skill "*)
-            if [ "$skill" = "herdr" ]; then
-                printf 'Skipping herdr: its export is unavailable or the existing skill differs; continuing with other skills.\n' >&2
-            else
-                printf 'Skipping %s: required dependency (%s) is incompatible or unavailable; continuing with other skills.\n' "$skill" "$(required_dependencies "$skill")" >&2
-            fi
+            printf 'Skipping %s: required dependency (%s) is incompatible or unavailable; continuing with other skills.\n' "$skill" "$(required_dependencies "$skill")" >&2
             continue
             ;;
     esac

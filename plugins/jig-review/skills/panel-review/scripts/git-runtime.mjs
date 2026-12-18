@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, openSync, statSync } from "node:fs";
 import path from "node:path";
-import { localGitEnvironment } from "./git-environment.mjs";
-import { enforcedGit, gitStdio } from "./git-lease.mjs";
-import { decodeFilterNames, filterConfigArgs, gitSafetyArgs } from "./git-no-exec.mjs";
+import { gitEnvironment } from "./git-environment.mjs";
+import { gitSafetyArgs } from "./git-no-exec.mjs";
 import { normalizeExcludePaths, resolveReviewExclusions } from "./review-exclusions.mjs";
 
 // Linux guarantees /proc/self/fd entries can preserve raw path bytes across
@@ -199,7 +198,7 @@ function runCommand(command, args, options = {}) {
         cwd: directoryFd === null ? options.cwd : `${FD_DIRECTORY}/3`,
         env: options.env ?? process.env,
         detached: process.platform !== "win32",
-        stdio: options.inheritGitLease ? gitStdio(streams) : streams,
+        stdio: streams,
         windowsHide: true,
       });
       child.on("error", (error) => finish(spawnFailure(error, options.cwd)));
@@ -282,34 +281,14 @@ async function runGitCommand(cwd, args, options = {}) {
   const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const settings = {
     cwd,
-    env: options.env ? { ...localGitEnvironment(), ...options.env } : localGitEnvironment(),
-    inheritGitLease: true,
+    env: options.env ? { ...gitEnvironment(), ...options.env } : gitEnvironment(),
     maxBuffer,
     overflow: options.overflow ?? "error",
     killGraceMs: options.killGraceMs,
     signal: options.signal,
     cancelMessage,
   };
-  let filterNames = "";
-  if (enforcedGit()) {
-    try {
-      const probe = await runCommand("git", gitSafetyArgs(filterConfigArgs), {
-        ...settings,
-        label: "git config",
-        timeoutMs: resolveTimeout(),
-        maxBuffer: Math.max(maxBuffer, 1024 * 1024),
-        overflow: "error",
-        formatExitError: options.formatExitError
-          ? (code, sig, detail) => options.formatExitError(code, sig, detail, filterConfigArgs)
-          : undefined,
-      });
-      filterNames = decodeFilterNames(probe.stdout);
-    } catch (error) {
-      if (error.exitCode !== 1) throw error;
-    }
-    checkSignal();
-  }
-  return runCommand("git", gitSafetyArgs(args, filterNames), {
+  return runCommand("git", gitSafetyArgs(args), {
     ...settings,
     label,
     timeoutMs: resolveTimeout(),
