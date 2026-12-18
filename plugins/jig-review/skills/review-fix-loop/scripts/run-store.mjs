@@ -18,10 +18,9 @@ export const contentHash = files => hash(Object.fromEntries(Object.entries(files
 export const dictionary = value => Object.assign(Object.create(null), value);
 export const readJSON = file => JSON.parse(readFileSync(file, "utf8"));
 
-function blobDirectory(directory, create) {
+function blobDirectory(directory) {
   const blobs = path.join(directory, "blobs");
   const folder = lstatSync(blobs, { throwIfNoEntry: false });
-  if (!folder && !create) return;
   if (!folder) mkdirSync(blobs, { recursive: true, mode: 0o700 });
   if (!(folder ?? lstatSync(blobs)).isDirectory()) throw new Error("Invalid blob directory.");
   return blobs;
@@ -60,7 +59,6 @@ function checkpointed(run, digest) {
   if (directorySynced.has(run)) return true;
   let known = committed.get(run);
   if (!known) {
-    if (!run.expected) return false; // Initialization has no saved baseline yet.
     known = new Set();
     for (const entry of Object.values(run.expected.files)) if (entry) known.add(entry.blob);
     for (const repo of Object.values(run.expected.repositories)) {
@@ -89,18 +87,11 @@ function finishBlobPublications(blobs, { run, scan, temporary, forceSync }) {
     throw new BlobRecoveryError(error.message, { cause: error });
   }
 }
-export function recoverBlobPublications(directory) {
-  const store = { directory };
-  const blobs = blobDirectory(directory, false);
-  // An interrupted v19 initialization can need a sync even without staging links.
-  if (blobs) finishBlobPublications(blobs, { run: store, scan: true, forceSync: true });
-  return store;
-}
 
 function publishBlob(store, digest, size, write) {
   const run = typeof store === "string" ? null : store;
   const directory = run ? run.directory : store;
-  const blobs = blobDirectory(directory, true), destination = path.join(blobs, digest);
+  const blobs = blobDirectory(directory), destination = path.join(blobs, digest);
   // Verify content hashes on use (copyBlob/readBlob), without rereading the
   // whole store on every capture. Never accept a symlink or truncated blob.
   const present = () => {

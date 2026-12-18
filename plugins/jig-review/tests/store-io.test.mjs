@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, jsonIfChanged, loadRun, readJSON, recoverBlobPublications, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, json, jsonIfChanged, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -76,9 +76,6 @@ test("backup links cost at most one scan per locked snapshot and never mask pend
   for (const [name, { blob }] of Object.entries(expected.files)) {
     fs.linkSync(path.join(blobs, blob), path.join(directory, "backup-" + name));
   }
-  const retry = measureIO(() => snapshot(root, recoverBlobPublications(directory)));
-  assert.equal(retry.blobScans, 1);
-  assert.equal(retry.syncs, 1); // Mandatory sync before retrying pinned initialization.
   const capture = syncs => {
     const counts = measureIO(() => { expected = snapshot(root, { directory, expected }); });
     assert.ok(counts.blobScans <= 1);

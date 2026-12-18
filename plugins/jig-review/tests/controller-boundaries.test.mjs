@@ -42,45 +42,31 @@ function linkedCheckout(t, f) {
   return checkout;
 }
 
-for (const legacy of [false, true]) test(`pinned initialization retries sync interrupted blob entries before checkpointing (legacy: ${legacy})`, async t => {
-  const f = fixture(t), id = randomUUID();
-  const directory = path.join(f.root, ".git", "jig", "review-fix", id);
-  const blobs = path.join(directory, "blobs"), events = [];
-  const sourceBlob = path.join(blobs, hash(readFileSync(path.join(f.root, "value.cjs"))));
-  const sync = fs.fsyncSync, rename = fs.renameSync;
-  let deny = true;
+test("an interrupted source publication cannot checkpoint a new run", async t => {
+  const f = fixture(t), digest = hash(readFileSync(path.join(f.root, "value.cjs")));
+  const link = fs.linkSync, sync = fs.fsyncSync;
+  let sourceBlob;
+  fs.linkSync = (from, to) => {
+    link(from, to);
+    if (path.basename(to) === digest) sourceBlob = to;
+  };
   fs.fsyncSync = fd => {
-    const stat = fs.fstatSync(fd);
-    // Fail on the last source blob, after the Git comparison blobs were stored.
-    if (stat.isDirectory() && existsSync(sourceBlob) && stat.ino === statSync(blobs).ino) {
-      if (deny) throw new Error("Blob directory sync failed");
-      events.push("synced");
+    if (sourceBlob && fs.fstatSync(fd).ino === statSync(path.dirname(sourceBlob)).ino) {
+      throw new Error("Blob directory sync failed");
     }
     return sync(fd);
   };
-  fs.renameSync = (from, to) => {
-    if (to === path.join(directory, "snapshots", "initial.json") || to === path.join(directory, "run.json")) {
-      events.push(path.basename(to));
-    }
-    return rename(from, to);
-  };
   syncBuiltinESMExports();
-  try {
-    await assert.rejects(f.start({ id }), /Blob directory sync failed/);
-    if (legacy) {
-      // Older publishers removed the staging name before attempting the sync.
-      for (const name of fs.readdirSync(blobs)) if (name.endsWith(".tmp")) rmSync(path.join(blobs, name));
-      assert.equal(statSync(sourceBlob).nlink, 1);
-    }
-    await assert.rejects(f.start({ id }), /Blob directory sync failed/);
-    assert.deepEqual(events, []);
-    assert.equal(existsSync(path.join(directory, "run.json")), false);
-    deny = false;
-    assert.equal((await f.start({ id })).phase, "INIT");
-    assert.deepEqual(events, ["synced", "initial.json", "run.json"]);
-    assert.equal(statSync(sourceBlob).nlink, 1);
-    assert.equal(loadRun(directory).phase, "INIT");
-  } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
+  try { await assert.rejects(f.start(), /Blob directory sync failed/); }
+  finally { fs.fsyncSync = sync; fs.linkSync = link; syncBuiltinESMExports(); }
+  const interrupted = path.dirname(path.dirname(sourceBlob));
+  assert.equal(statSync(sourceBlob).nlink, 2);
+  assert.equal(existsSync(path.join(interrupted, "snapshots", "initial.json")), false);
+  assert.equal(existsSync(path.join(interrupted, "run.json")), false);
+  assert.equal(existsSync(path.join(path.dirname(interrupted), "active.json")), false);
+  const retry = await f.start();
+  assert.notEqual(retry.directory, interrupted);
+  assert.equal(loadRun(retry.directory).expected.files["value.cjs"].blob, digest);
 });
 
 for (const legacy of [false, true]) test(`active v19 reconciliation syncs interrupted blobs before either checkpoint (legacy: ${legacy})`, async t => {

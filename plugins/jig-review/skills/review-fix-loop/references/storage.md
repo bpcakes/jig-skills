@@ -16,7 +16,7 @@ Recovery removes only staging names that point to the same inode as their digest
 
 A backup can also hold hard links to saved blobs. The controller checks for matching staging names once per locked operation when it encounters extra links. Backup links alone require no sync. If another writer wins a publication race, the controller checks the winner again.
 
-Earlier v19 controllers could leave a single name after a rename but before the directory sync. Retrying pinned initialization syncs the existing blob directory before checkpointing. In an active run, the controller recognizes file and Git comparison digests from its saved snapshot. Before adopting another existing digest it syncs the directory once, unless a publication already synced it under the same controller lock. This can cost one sync when reverting to content from an earlier iteration. Polling and unchanged captures need no recovery writes.
+Earlier v19 controllers could leave a single name after a rename but before the directory sync. In an active run, the controller recognizes file and Git comparison digests from its saved snapshot. Before adopting another existing digest it syncs the directory once, unless a publication already synced it under the same controller lock. This can cost one sync when reverting to content from an earlier iteration. Polling and unchanged captures need no recovery writes.
 
 The controller skips rewriting an identical `validation.json` report. If the report cannot be read, it atomically replaces it from the authoritative run state. A failed replacement still surfaces as an error.
 
