@@ -41,6 +41,28 @@ function linkedCheckout(t, f) {
   return checkout;
 }
 
+test("an unreadable validation projection is replaced without blocking advance", async t => {
+  const run = await fixture(t).start(), file = path.join(run.directory, "validation.json");
+  const previous = statSync(file), open = fs.openSync;
+  assert.equal(previous.mode & 0o777, 0o600);
+  let denied = 0;
+  fs.openSync = (name, ...args) => {
+    if (name === file) {
+      denied++;
+      throw Object.assign(new Error("Projection read denied"), { code: "EACCES" });
+    }
+    return open(name, ...args);
+  };
+  syncBuiltinESMExports();
+  try { assert.equal((await advance(run.directory)).phase, "PREFLIGHT"); }
+  finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.equal(denied, 1);
+  assert.notEqual(statSync(file).ino, previous.ino);
+  const resumed = loadRun(run.directory);
+  assert.equal(resumed.phase, "PREFLIGHT");
+  assert.deepEqual(readJSON(file), resumed.validation);
+});
+
 test("linked checkouts run independently while the main checkout validates and holds its controller lock", async t => {
   const f = fixture(t), checkout = linkedCheckout(t, f);
   const main = await drive(await f.start(), undefined, r => r.phase === "VALIDATE" && r.validationCycle?.job);

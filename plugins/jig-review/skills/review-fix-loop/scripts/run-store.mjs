@@ -82,9 +82,15 @@ export const json = (file, value) => atomic(file, formattedJSON(value));
 // Only for repeatable projections under the controller lock. Check the actual
 // private file so a missing, stale or damaged projection is repaired on resume.
 export function jsonIfChanged(file, value) {
-  const text = formattedJSON(value), stat = lstatSync(file, { throwIfNoEntry: false });
-  if (stat?.isFile() && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600 &&
-      stat.size === Buffer.byteLength(text) && streamFile(file, { expectedStat: stat }).blob === hash(text)) return;
+  const text = formattedJSON(value);
+  try {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600 &&
+        stat.size === Buffer.byteLength(text) && streamFile(file, { expectedStat: stat }).blob === hash(text)) return;
+  } catch {
+    // An ACL can deny reads while the parent directory still allows replacement.
+    // Only the comparison is optional. Propagate any failure to publish below.
+  }
   atomic(file, text);
 }
 // Large immutable snapshots stay outside hot workflow state. On resume they

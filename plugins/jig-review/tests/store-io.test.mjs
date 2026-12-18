@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, json, jsonIfChanged, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -96,6 +97,20 @@ test("resumed saves preserve unchanged validation and repair stale or missing pr
   assert.deepEqual(readJSON(target), run.validation);
   const projected = readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
   assert.deepEqual(projected, loadRun(directory).events);
+});
+
+test("a failed projection comparison cannot mask a replacement failure", t => {
+  const file = path.join(fixture(t), "validation.json"), open = fs.openSync;
+  json(file, []);
+  fs.openSync = (name, ...args) => {
+    if (name === file) throw Object.assign(new Error("Cannot read"), { code: "EACCES" });
+    if (name.startsWith(file + ".")) throw Object.assign(new Error("Cannot replace"), { code: "ENOSPC" });
+    return open(name, ...args);
+  };
+  syncBuiltinESMExports();
+  try { assert.throws(() => jsonIfChanged(file, []), { code: "ENOSPC" }); }
+  finally { fs.openSync = open; syncBuiltinESMExports(); }
+  assert.deepEqual(readJSON(file), []);
 });
 
 test("repeated cancellation leaves a live worker's claim intact without rewriting the marker", t => {
