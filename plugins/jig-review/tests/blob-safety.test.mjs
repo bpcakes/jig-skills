@@ -168,6 +168,42 @@ test("a new process recovers a linked blob after exit before the directory sync"
   assert.equal(measureIO(() => storeBlob(directory, bytes)).syncs, 0);
 });
 
+test("unlocked hits distinguish backup links from a later interrupted publication", t => {
+  const { directory, file, blobs, bytes, digest, destination } = fixture(t);
+  storeFile(directory, file);
+  const backup = path.join(directory, "backup");
+  fs.linkSync(destination, backup);
+  assert.equal(measureIO(() => storeFile(directory, file)).syncs, 0);
+
+  const next = Buffer.from("another publisher"), target = path.join(blobs, hash(next));
+  const staging = target + "." + randomUUID() + ".tmp";
+  fs.writeFileSync(staging, next, { mode: 0o600, flush: true });
+  fs.linkSync(staging, target);
+  const recovered = measureIO(() => storeBlob(directory, next));
+  assert.equal(recovered.syncs, 1);
+  assert.equal(recovered.writtenBytes, 0);
+  assert.deepEqual(fs.readdirSync(blobs).sort(), [digest, hash(next)].sort());
+  assert.deepEqual(fs.readFileSync(backup), bytes);
+});
+
+test("a competing publication after a backup scan still requires recovery", t => {
+  const { directory, file, blobs, bytes, digest, destination } = fixture(t);
+  const run = { directory, expected: { files: {}, repositories: {} } };
+  const previous = storeBlob(run, "saved");
+  fs.linkSync(path.join(blobs, previous), path.join(directory, "backup"));
+  const other = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
+  fs.writeFileSync(other, bytes, { mode: 0o600, flush: true });
+  assert.equal(measureIO(() => storeBlob(run, "saved")).syncs, 0);
+
+  const counts = intercept("linkSync", (link, temporary, target) => {
+    link(other, target); // The other writer wins, then stops before syncing.
+    return link(temporary, target);
+  }, () => measureIO(() => storeFile(run, file)));
+  assert.equal(counts.syncs, 2); // Our temporary file and the winner's directory entry.
+  assert.equal(fs.statSync(destination).nlink, 1);
+  assert.deepEqual(fs.readdirSync(blobs).sort(), [previous, digest].sort());
+});
+
 test("a concurrent hit can finish publication without removing another writer's temporary", t => {
   const { directory, file, blobs, digest, destination, bytes } = fixture(t);
   fs.mkdirSync(blobs);

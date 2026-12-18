@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs, { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, jsonIfChanged, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, json, jsonIfChanged, loadRun, readJSON, recoverBlobPublications, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -66,15 +67,49 @@ test("snapshots reuse identical content across paths while recording each source
   assert.throws(() => snapshot(root, directory, { maxBytes: 11 }), { code: "STORAGE_LIMIT" });
 });
 
+test("backup links cost at most one scan per locked snapshot and never mask pending publications", t => {
+  const directory = fixture(t), root = path.join(directory, "repo"), blobs = path.join(directory, "blobs");
+  mkdirSync(root);
+  git(root, "init", "-q", "--template=", "-b", "main");
+  for (let i = 0; i < 16; i++) writeFileSync(path.join(root, String(i)), "file " + i);
+  let expected = snapshot(root, directory);
+  for (const [name, { blob }] of Object.entries(expected.files)) {
+    fs.linkSync(path.join(blobs, blob), path.join(directory, "backup-" + name));
+  }
+  const retry = measureIO(() => snapshot(root, recoverBlobPublications(directory)));
+  assert.equal(retry.blobScans, 1);
+  assert.equal(retry.syncs, 1); // Mandatory sync before retrying pinned initialization.
+  const capture = syncs => {
+    const counts = measureIO(() => { expected = snapshot(root, { directory, expected }); });
+    assert.ok(counts.blobScans <= 1);
+    assert.equal(counts.syncs, syncs);
+    assert.equal(counts.temporaryFiles, 0);
+    assert.equal(counts.writtenBytes, 0);
+  };
+  capture(0);
+  const content = "interrupted", digest = hash(content);
+  const staging = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
+  writeFileSync(path.join(root, "z"), content);
+  writeFileSync(staging, content, { mode: 0o600, flush: true });
+  fs.linkSync(staging, path.join(blobs, digest));
+  capture(1);
+  assert.equal(fs.existsSync(staging), false);
+  assert.equal(expected.files.z.blob, digest);
+  capture(0);
+  for (let i = 0; i < 16; i++) assert.equal(readFileSync(path.join(directory, "backup-" + i), "utf8"), "file " + i);
+});
+
 test("one directory sync covers earlier single-link publications only for the current controller operation", t => {
   const directory = fixture(t), root = path.join(directory, "repo");
   mkdirSync(root);
   git(root, "init", "-q", "--template=", "-b", "main");
   writeFileSync(path.join(root, "first"), "original");
   let expected = snapshot(root, directory);
+  // An empty staging scan on a saved digest cannot stand in for a directory sync.
+  fs.linkSync(path.join(directory, "blobs", expected.files.first.blob), path.join(directory, "backup"));
   for (const change of ["first change", "second change"]) {
     // An older controller may write between any two lock acquisitions.
-    for (const name of ["first", "second"]) {
+    for (const name of ["second", "third"]) {
       const content = change + name;
       writeFileSync(path.join(root, name), content);
       writeFileSync(path.join(directory, "blobs", hash(content)), content, { mode: 0o600 });

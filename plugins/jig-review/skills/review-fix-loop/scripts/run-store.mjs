@@ -34,9 +34,7 @@ function removeStagingLink(file) {
   try { unlinkSync(file); }
   catch (error) { if (error.code !== "ENOENT") throw error; } // Another publisher finished first.
 }
-export function recoverBlobPublications(directory) {
-  const blobs = blobDirectory(directory, false);
-  if (!blobs) return;
+function stagingLinks(blobs) {
   // Collect only staging names linked to their digest before the sync.
   // A concurrent writer may still be filling any other temporary.
   const pending = [];
@@ -48,10 +46,7 @@ export function recoverBlobPublications(directory) {
       if (isBlobStagingLink(file)) pending.push(file);
     }
   } finally { entries.closeSync(); }
-  // Older publishers unlinked before syncing, so an interrupted initialization
-  // can need this sync even if no staging links remain.
-  syncBlobDirectory(blobs);
-  for (const file of pending) removeStagingLink(file);
+  return pending;
 }
 
 // Each locked controller operation loads a fresh run object. A prior v19
@@ -60,10 +55,12 @@ export function recoverBlobPublications(directory) {
 // until a directory sync in this operation covers all earlier publications.
 const committed = new WeakMap();
 const directorySynced = new WeakSet();
+const linksChecked = new WeakSet();
 function checkpointed(run, digest) {
   if (directorySynced.has(run)) return true;
   let known = committed.get(run);
   if (!known) {
+    if (!run.expected) return false; // Initialization has no saved baseline yet.
     known = new Set();
     for (const entry of Object.values(run.expected.files)) if (entry) known.add(entry.blob);
     for (const repo of Object.values(run.expected.repositories)) {
@@ -75,29 +72,46 @@ function checkpointed(run, digest) {
 }
 export class BlobRecoveryError extends Error {}
 
+function finishBlobPublications(blobs, { run, scan, temporary, forceSync }) {
+  try {
+    const pending = scan ? stagingLinks(blobs) : [];
+    if (temporary) pending.push(temporary);
+    if (forceSync || pending.length) {
+      syncBlobDirectory(blobs);
+      for (const file of pending) removeStagingLink(file);
+      if (run) directorySynced.add(run);
+    }
+    // The controller lock excludes other publishers for this operation. An
+    // empty scan says nothing about the durability of older v19 entries.
+    if (run && scan) linksChecked.add(run);
+  } catch (error) {
+    if (!run) throw error;
+    throw new BlobRecoveryError(error.message, { cause: error });
+  }
+}
+export function recoverBlobPublications(directory) {
+  const store = { directory };
+  const blobs = blobDirectory(directory, false);
+  // An interrupted v19 initialization can need a sync even without staging links.
+  if (blobs) finishBlobPublications(blobs, { run: store, scan: true, forceSync: true });
+  return store;
+}
+
 function publishBlob(store, digest, size, write) {
   const run = typeof store === "string" ? null : store;
   const directory = run ? run.directory : store;
   const blobs = blobDirectory(directory, true), destination = path.join(blobs, digest);
-  const commit = ({ recoverLinks, temporary } = {}) => {
-    try {
-      if (recoverLinks) recoverBlobPublications(directory);
-      else syncBlobDirectory(blobs);
-      if (temporary) removeStagingLink(temporary);
-    } catch (error) {
-      if (!run) throw error;
-      throw new BlobRecoveryError(error.message, { cause: error });
-    }
-    if (run) directorySynced.add(run);
-  };
   // Verify content hashes on use (copyBlob/readBlob), without rereading the
   // whole store on every capture. Never accept a symlink or truncated blob.
   const present = () => {
     const stat = lstatSync(destination, { throwIfNoEntry: false });
     if (!stat) return false;
     if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
-    if (stat.nlink > 1) commit({ recoverLinks: true });
-    else if (run && !checkpointed(run, digest)) commit();
+    // A backup can also hold a hard link. Only matching staging names need
+    // recovery. Unlocked callers must check afresh for concurrent publications.
+    const scan = stat.nlink > 1 && !linksChecked.has(run);
+    const forceSync = run && !checkpointed(run, digest);
+    if (scan || forceSync) finishBlobPublications(blobs, { run, scan, forceSync });
     return true;
   };
   if (present()) return;
@@ -110,14 +124,17 @@ function publishBlob(store, digest, size, write) {
     // name permanently, even if a reader already has that inode open.
     try { linkSync(temporary, destination); }
     catch (error) {
-      if (error.code !== "EEXIST" || !present()) throw error;
+      if (error.code !== "EEXIST") throw error;
+      // The winner appeared after our lookup. A prior scan cannot cover it.
+      linksChecked.delete(run);
+      if (!present()) throw error;
       return;
     }
     published = true;
   } finally { if (!published) unlinkSync(temporary); }
   // Keep the second link as a recovery signal until the directory sync succeeds.
   // Ordinary hits can then use the link count from the existing stat check.
-  commit({ temporary });
+  finishBlobPublications(blobs, { run, temporary });
 }
 export function storeBlob(store, bytes) {
   const digest = hash(bytes);

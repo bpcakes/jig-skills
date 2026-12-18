@@ -402,11 +402,11 @@ async function createRunLocked({ cwd = process.cwd(), contract, options = parseA
     const temporary = realpathSync(tmpdir());
     if (temporary === root || temporary.startsWith(`${root}${path.sep}`)) throw unsupported(`Temporary workspace parent ${temporary} is inside the source checkout; configure TMPDIR outside it.`);
     const workspaceRoot = path.join(temporary, `jig-review-fix-${id}`, "overlays");
-    if (resuming) recoverBlobPublications(directory);
+    const store = resuming ? recoverBlobPublications(directory) : directory;
     assertStorage({ directory, runsRoot, workspaceRoot, config }, inspected.sourceBytes + 32 * 1024 * 1024);
     if (!resuming || reboundInitialization) json(initializationFile, initialization);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const initial = snapshot(scope.root, directory, { maxBytes: config.storage.maxSourceBytes });
+    const initial = snapshot(scope.root, store, { maxBytes: config.storage.maxSourceBytes });
     const run = { version: RUN_VERSION, id, directory, runsRoot, workspaceRoot, root: scope.root, options, config, fixPolicy,
       phase: "INIT", round: 0, pass: 0, sequence: 0, pending: null, events: [],
       args: scope.args, fingerprint: scope.fingerprint, initialFingerprint: scope.fingerprint,
