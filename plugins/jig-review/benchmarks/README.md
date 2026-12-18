@@ -48,8 +48,6 @@ the blob byte counts, temporary opens and sync calls.
   digests outside its saved baseline also needed just one directory sync and
   no new blob writes. The [controller tests](../tests/controller-boundaries.test.mjs)
   verify recovery before checkpointing and replacement of unreadable reports.
-  The [enforced controller test](../../jig-orchestration/tests/test_review_controller.py)
-  kills the writer just after linking a blob and retries through Herdr.
 - The Git snapshot calls `snapshot` after staging those files and warming
   comparison metadata. In addition to the counts above, Git index copies fell
   from two (36,768 bytes) to one (18,384 bytes). The private copy keeps Git
@@ -82,8 +80,3 @@ the blob byte counts, temporary opens and sync calls.
   filesystems. Hard links to editable files would let edits corrupt evidence.
   Sharing blobs between runs would need coordinated pruning and retention
   accounting. Each run currently remains independently resumable.
-- **Orchestration.** The related Herdr controller freezes its runtime per
-  operation. Its state transactions persist both a recovery record and the
-  new state, with a separate heartbeat. A delta journal could save roughly
-  one state image per transaction, but must preserve crash replay, storage
-  reservations and change notifications.
