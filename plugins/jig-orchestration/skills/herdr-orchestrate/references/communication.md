@@ -135,6 +135,14 @@ unless the user authorizes a separate migration with settled writers.
 For local clones, use `git clone --no-hardlinks`; shared object inodes, Git
 alternates, shared common directories and symlinked metadata are rejected.
 
+An interrupted review can leave two private names for one blob. Checkout
+accepts the pair only when both names are in the same
+`.git/jig/review-fix/<run-uuid>/blobs/` directory, match the digest and
+`<digest>.<uuid>.tmp`, and identify the same host-owned `0600` file with
+exactly two links. This accounts for every link to that inode. The controller
+can then take its lease, sync the directory and remove the staging name.
+An external link, a third name or a symlink still prevents admission.
+
 Launch profiles are private, host-owned JSON with `schema:1` and these fields:
 
 | Field | Contract |

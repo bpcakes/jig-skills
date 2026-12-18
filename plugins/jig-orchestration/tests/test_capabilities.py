@@ -10,10 +10,75 @@ import sys
 import threading
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import test_channel
 from test_channel import ChannelFixture, Engine, StateError, channel, isolation
 import capabilities
+
+
+class ReviewBlobCheckoutTests(ChannelFixture, unittest.TestCase):
+    """The checkout scan runs before the controller or its recovery code."""
+
+    def setUp(self):
+        super().setUp()
+        self.workspace = (self.trees / "A").resolve()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.workspace)], check=True)
+        self.state = Engine.read(self.run)
+        self.state["config"]["hosts"]["local"]["execution"] = {"kind": "local"}
+        self.blobs = self.workspace / ".git/jig/review-fix" / str(uuid4()) / "blobs"
+        self.blobs.mkdir(parents=True)
+        self.digest = self.blobs / ("a" * 64)
+        self.staging = self.blobs / f"{self.digest.name}.{uuid4()}.tmp"
+        self.digest.touch(mode=0o600)
+        self.staging.hardlink_to(self.digest)
+
+    def checkout(self):
+        return capabilities.checkout(self.state, "local", self.workspace, self.run, excluding="A")
+
+    def assert_rejected(self):
+        # Skip the one-second retry period for permanent aliases.
+        with patch.object(capabilities.time, "monotonic", side_effect=[0, 2]), self.assertRaises(StateError) as error:
+            self.checkout()
+        self.assertEqual(error.exception.code, "shared_git")
+
+    def test_only_the_controller_retires_a_private_publication_pair(self):
+        self.assertEqual(self.checkout(), str(self.workspace))
+        self.assertTrue(self.staging.samefile(self.digest))
+        self.assertEqual(self.digest.stat().st_nlink, 2)
+
+    def test_private_pair_does_not_authorize_another_link(self):
+        extra = self.root / "outside"
+        extra.hardlink_to(self.digest)
+        self.assert_rejected()
+        extra.unlink()
+        extra.hardlink_to(self.workspace / ".git/HEAD")
+        self.assert_rejected()
+        extra.unlink()
+        (self.blobs / "alias").symlink_to(self.digest)
+        self.assert_rejected()
+
+    def test_blob_names_must_account_for_both_links_to_the_same_inode(self):
+        self.staging.unlink()
+        self.staging.touch(mode=0o600)
+        (self.root / "outside-first").hardlink_to(self.digest)
+        (self.root / "outside-second").hardlink_to(self.staging)
+        self.assert_rejected()
+
+    def test_mismatched_digest_and_non_review_locations_are_rejected(self):
+        other = self.blobs / ("b" * 64)
+        self.digest.rename(other)
+        self.assert_rejected()
+        other.rename(self.digest)
+        self.blobs.rename(self.workspace / ".git/blobs")
+        self.assert_rejected()
+
+    def test_only_private_files_with_the_exact_staging_name_qualify(self):
+        self.digest.chmod(0o644)
+        self.assert_rejected()
+        self.digest.chmod(0o600)
+        self.staging.rename(self.blobs / f"{self.digest.name}.other.tmp")
+        self.assert_rejected()
 
 
 class CapabilityTests(ChannelFixture, unittest.TestCase):

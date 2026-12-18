@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -199,6 +200,27 @@ def admission_check(run_dir, request, caller, session):
         yield prepare_check(run_dir, state, host, workspace, lease=held, excluding=excluding)
 
 
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+_BLOB_DIRECTORY = re.compile(r"jig/review-fix/" + _UUID + "/blobs")
+_BLOB_STAGING = re.compile(r"([0-9a-f]{64})\." + _UUID + r"\.tmp")
+
+
+def _private_blob_pairs(directory, links):
+    # A controller killed between link and directory sync cannot finish until
+    # checkout admits it. Account for *both* names of each two-link inode in
+    # one private blob directory. Only the controller may sync and retire them.
+    if not _BLOB_DIRECTORY.fullmatch(directory.as_posix()):
+        return False
+    for names in links.values():
+        if len(names) != 2:
+            return False
+        digest, staging = sorted(names)
+        match = _BLOB_STAGING.fullmatch(staging)
+        if not match or match[1] != digest:
+            return False
+    return True
+
+
 def checkout(state, host, value, run_dir, *, excluding=None):
     """Check physical ownership and private Git metadata on the verified host."""
     local_host(state, host)
@@ -229,11 +251,18 @@ def checkout(state, host, value, run_dir, *, excluding=None):
         unsettled = False
         try:
             for directory, folders, files in os.walk(metadata, followlinks=False, onerror=walk_error):
+                links = {}
                 for name in folders + files:
                     info = (Path(directory) / name).lstat()
                     require(not stat.S_ISLNK(info.st_mode), "shared_git",
                             "Git metadata must not contain symlinks or shared hardlinks; clone with --no-hardlinks")
-                    unsettled |= stat.S_ISREG(info.st_mode) and info.st_nlink != 1
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+                        if info.st_nlink == 2 and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600:
+                            links.setdefault((info.st_dev, info.st_ino), []).append(name)
+                        else:
+                            unsettled = True
+                if links and not _private_blob_pairs(Path(directory).relative_to(metadata), links):
+                    unsettled = True
         except FileNotFoundError:
             unsettled = True
         if not unsettled:

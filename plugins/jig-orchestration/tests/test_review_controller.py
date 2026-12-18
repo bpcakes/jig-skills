@@ -600,13 +600,15 @@ function stop(file, operation) {
   if (!file.startsWith(runs) || fs.existsSync(marker)) return;
   const relative = file.slice(runs.length);
   if ((stage === 'directory' && operation === 'mkdir' && /^[a-f0-9-]{36}$/.test(relative)) ||
+      (stage === 'blob' && operation === 'link' && relative.includes('/blobs/')) ||
       (stage === 'journal' && operation === 'rename' && relative.endsWith('/run.json'))) {
     fs.writeFileSync(marker, file);
     process.kill(process.pid, 'SIGKILL');
   }
 }
-const mkdir = fs.mkdirSync, rename = fs.renameSync;
+const mkdir = fs.mkdirSync, rename = fs.renameSync, link = fs.linkSync;
 fs.mkdirSync = function(file, ...args) { const result = mkdir.call(this, file, ...args); stop(file, 'mkdir'); return result; };
+fs.linkSync = function(source, destination) { link(source, destination); stop(destination, 'link'); };
 fs.renameSync = function(source, destination, ...args) { const result = rename.call(this, source, destination, ...args); stop(destination, 'rename'); return result; };
 syncBuiltinESMExports();
 """)
@@ -619,6 +621,10 @@ syncBuiltinESMExports();
         manifest = read_json(next(self.run.glob("execution-*/controller-manifest.json")))
         directory = Path(manifest["directory"])
         self.assertEqual((directory / "run.json").exists(), stage == "journal")
+        if stage == "blob":
+            blob = Path(marker.read_text())
+            self.assertEqual(blob.parent, directory / "blobs")
+            self.assertEqual(blob.stat().st_nlink, 2)
         attempts = Engine.read(self.run)["tasks"]["A"]["counters"]
         if stage == "directory":
             original = (self.workspace / "value.cjs").read_text()
@@ -633,9 +639,15 @@ syncBuiltinESMExports();
         completed = self.assert_completed(self.execute(request))
         self.assertEqual(completed["id"], manifest["id"])
         self.assertEqual(Engine.read(self.run)["tasks"]["A"]["counters"], attempts)
+        if stage == "blob":
+            self.assertEqual(blob.stat().st_nlink, 1)
+            self.assertFalse(list(blob.parent.glob("*.tmp")))
 
     def test_initialization_recovers_after_directory_creation_without_resetting_scope(self):
         self.interrupted_initialization("directory")
+
+    def test_enforced_controller_resumes_after_blob_link_before_directory_sync(self):
+        self.interrupted_initialization("blob")
 
     def test_initialization_recovers_after_journal_before_active_reference(self):
         self.interrupted_initialization("journal")
