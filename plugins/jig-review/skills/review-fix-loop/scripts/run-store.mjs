@@ -79,10 +79,11 @@ function publishBlob(store, digest, size, write) {
   const run = typeof store === "string" ? null : store;
   const directory = run ? run.directory : store;
   const blobs = blobDirectory(directory, true), destination = path.join(blobs, digest);
-  const commit = (recoverLinks = false) => {
+  const commit = ({ recoverLinks, temporary } = {}) => {
     try {
       if (recoverLinks) recoverBlobPublications(directory);
       else syncBlobDirectory(blobs);
+      if (temporary) removeStagingLink(temporary);
     } catch (error) {
       if (!run) throw error;
       throw new BlobRecoveryError(error.message, { cause: error });
@@ -95,7 +96,7 @@ function publishBlob(store, digest, size, write) {
     const stat = lstatSync(destination, { throwIfNoEntry: false });
     if (!stat) return false;
     if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
-    if (stat.nlink > 1) commit(true);
+    if (stat.nlink > 1) commit({ recoverLinks: true });
     else if (run && !checkpointed(run, digest)) commit();
     return true;
   };
@@ -116,8 +117,7 @@ function publishBlob(store, digest, size, write) {
   } finally { if (!published) unlinkSync(temporary); }
   // Keep the second link as a recovery signal until the directory sync succeeds.
   // Ordinary hits can then use the link count from the existing stat check.
-  commit();
-  removeStagingLink(temporary);
+  commit({ temporary });
 }
 export function storeBlob(store, bytes) {
   const digest = hash(bytes);

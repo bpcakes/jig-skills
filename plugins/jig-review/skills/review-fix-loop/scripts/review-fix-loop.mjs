@@ -1744,7 +1744,7 @@ export async function advance(directory) {
   }), () => Object.assign(initial, { boundaryWaiting: true }));
 }
 function failedAdvance(directory, error) {
-  // An interrupted blob sync is retryable. Keep the last successful checkpoint.
+  // Retry blob directory sync or staging cleanup from the last successful checkpoint.
   if (error instanceof BlobRecoveryError) throw error;
   // Discard partial in-memory interpretation, but preserve every durable job,
   // resource and application obligation. Observation failure is not exit proof.

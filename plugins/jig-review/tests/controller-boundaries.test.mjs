@@ -11,7 +11,7 @@ import { advance, prune, release, status, submit, TERMINAL } from "../skills/rev
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
 import { discoverValidation } from "../skills/review-fix-loop/scripts/task-contract.mjs";
 import { parseArgs } from "../skills/review-fix-loop/scripts/loop-options.mjs";
-import { hash, loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { BlobRecoveryError, hash, loadRun, locked, readJSON } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { reservedOverlays } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { assertStorage, storageLimits } from "../skills/review-fix-loop/scripts/storage-budget.mjs";
 import { defaultValidationSandbox, validationSandboxCommand } from "../skills/review-fix-loop/scripts/validation-sandbox.mjs";
@@ -129,6 +129,40 @@ for (const legacy of [false, true]) test(`active v19 reconciliation syncs interr
     deny = true;
     assert.equal((await advance(directory)).phase, "PREFLIGHT");
   } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
+});
+
+test("a failed staging unlink after publication leaves reconciliation retryable", async t => {
+  const f = fixture(t), { directory } = await f.start();
+  const journal = path.join(directory, "run.json"), before = readJSON(journal);
+  const blobs = path.join(directory, "blobs"), content = "new source\n";
+  const destination = path.join(blobs, hash(content)), evidence = path.join(directory, "reconciliations", "1.json");
+  put(f.root, "note.txt", content);
+  const unlink = fs.unlinkSync;
+  const failure = Object.assign(new Error("Cannot retire staging link"), { code: "EIO" });
+  let staging;
+  fs.unlinkSync = file => {
+    if (file.startsWith(destination + ".") && file.endsWith(".tmp")) {
+      staging = file;
+      throw failure;
+    }
+    return unlink(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    // Both the original publisher and recovery can fail to remove the link.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(advance(directory), error => error instanceof BlobRecoveryError && error.cause === failure);
+      assert.equal(statSync(staging).ino, statSync(destination).ino);
+      assert.equal(existsSync(evidence), false);
+      assert.deepEqual(readJSON(journal), before);
+    }
+  } finally { fs.unlinkSync = unlink; syncBuiltinESMExports(); }
+  const published = statSync(destination);
+  await advance(directory);
+  assert.equal(loadRun(directory).expected.files["note.txt"].blob, hash(content));
+  assert.equal(statSync(destination).ino, published.ino);
+  assert.equal(existsSync(staging), false);
+  assert.equal((await advance(directory)).phase, "PREFLIGHT");
 });
 
 test("an unreadable validation projection is replaced without blocking advance", async t => {
