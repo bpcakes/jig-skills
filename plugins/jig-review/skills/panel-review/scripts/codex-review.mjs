@@ -7,7 +7,6 @@ import { gitEnvironment } from "./git-environment.mjs";
 import { tailBuffer } from "./git-runtime.mjs";
 import { childEnvironment, resolveProviderLaunch } from "./provider-launch.mjs";
 import { resolveCodexCliOptions } from "./review-options.mjs";
-import { CHANNEL_SETTINGS } from "./orchestration-channel.mjs";
 import {
   ambientSkills,
   instructionsLoaded,
@@ -193,7 +192,8 @@ function buildCodexArgs(options, scope, lastMessagePath) {
     "--json",
     "--ephemeral",
     "--ignore-rules",
-    ...(options.orchestrationChannel ? CHANNEL_SETTINGS.flatMap(setting => ["-c", setting]) : ["--sandbox", "read-only"]),
+    "--sandbox",
+    "read-only",
     "--color",
     "never",
     ...PINNED_SETTINGS.flatMap((setting) => ["-c", setting]),
@@ -249,7 +249,6 @@ async function runCodexReview(options, dependencies = {}) {
     options,
     dependencies,
     normalizeOptions: resolveCodexCliOptions,
-    orchestration: true,
     execute: async ({ options: opts, scope, evidence, deadlineAt, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
       const prompt = buildPrompt({ tooling: "codex" });
       const codexBin = dependencies.codexBin ?? process.env.JIG_CODEX_BIN ?? "codex";

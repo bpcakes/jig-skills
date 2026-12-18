@@ -207,7 +207,7 @@ test("an explicit three-round budget parks the same workload with all evidence r
   const run = await drive(await fixture(t, ["--max-rounds", "3"]));
   assert.equal(run.phase, "ROUND_LIMIT", JSON.stringify(run.outcome));
   assert.equal(run.round, 3); assert.equal(status(run).recovery.diagnosis, "budget");
-  assert.equal(status(run).runId, status(run).recovery.runId, "Orchestration registers the same identity before and after recovery");
+  assert.equal(status(run).runId, status(run).recovery.runId, "Recovery preserves the same run identity before and after parking");
   assert.equal(readFileSync(path.join(run.root, "value.txt"), "utf8"), "3");
 });
 test("oscillation routes to a different design and resumes without publishing the failed proposal", async t => {

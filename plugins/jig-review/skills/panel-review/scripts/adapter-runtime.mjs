@@ -17,7 +17,6 @@ import {
   normalizeTimeoutMs,
   parseScopedArgs,
 } from "./git-runtime.mjs";
-import { verifiedReadOnlyChannel } from "./orchestration-channel.mjs";
 import { readBrief } from "./review-brief.mjs";
 import { buildReviewPrompt, collectReviewContext, resolveScope } from "./review-context.mjs";
 import { ReviewEvidence, sweepStaleEvidence } from "./review-evidence.mjs";
@@ -230,7 +229,6 @@ async function runAdapterSession({
   options,
   dependencies = {},
   normalizeOptions = (opts) => opts,
-  orchestration = false,
   cleanupEvidence = (evidence) => evidence.cleanup(),
   prepare,
   execute,
@@ -285,9 +283,6 @@ async function runAdapterSession({
     const initialFingerprint = await verifyScopeFingerprint(options, options.expectedFingerprint, deadlineAt, signal);
     const scope = await resolveScope(options, { deadlineAt, signal });
     assertScopeMatchesFingerprint(scope, initialFingerprint);
-    if (orchestration) {
-      options.orchestrationChannel = await verifiedReadOnlyChannel(scope.repoRoot, { deadlineAt, signal });
-    }
     evidence = new ReviewEvidence({ deadlineAt, signal });
     const prepared = prepare ? await prepare({ options, scope, evidence, deadlineAt, signal }) : undefined;
     const collected = await collectReviewContext(scope, { deadlineAt, signal, evidence });
@@ -295,10 +290,6 @@ async function runAdapterSession({
     if (dependencies.parseReport) evidence.requireComplete(context);
     const buildPrompt = (promptOptions = {}) => buildReviewPrompt(scope, context, {
       taskBrief,
-      ...(orchestration ? {
-        orchestrationChannel: options.orchestrationChannel,
-        orchestrationTask: process.env.ORCHESTRATION_TASK,
-      } : {}),
       ...promptOptions,
     }) + (dependencies.promptSuffix ?? "");
     const getReport = await execute({

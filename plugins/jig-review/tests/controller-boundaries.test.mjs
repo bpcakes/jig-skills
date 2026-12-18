@@ -409,7 +409,6 @@ test("explicit pruning refuses active runs and removes only the named settled ru
   assert.equal(existsSync(run.directory), false); assert.equal(existsSync(path.dirname(run.workspaceRoot)), false);
   assert.deepEqual(readFileSync(path.join(f.root, "value.cjs")), source);
   assert.equal(existsSync(path.join(run.runsRoot, "active.json")), false);
-  assert.equal(existsSync(path.join(run.runsRoot, `${run.id}.initialization.json`)), false);
 });
 
 test("pruning verifies Git ownership rather than trusting a self-consistent run record", async t => {

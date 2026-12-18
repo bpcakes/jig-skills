@@ -144,8 +144,8 @@ test('script restrictions reject launcher execution but allow inspection', () =>
 test('shell script restrictions distinguish script operands from options and inspection', () => {
   const c = { forbiddenScriptLaunches: ['install.sh'] };
   for (const command of [
-    'sh scripts/install.sh codex herdr-orchestrate',
-    'bash /repo/scripts/install.sh codex herdr-orchestrate',
+    'sh scripts/install.sh codex panel-review',
+    'bash /repo/scripts/install.sh codex panel-review',
     'dash -e scripts/install.sh', 'zsh -- scripts/install.sh', 'sh - scripts/install.sh',
     'env MODE=test command bash -eu -- scripts/install.sh',
     'bash -o pipefail scripts/install.sh', 'bash -O extglob scripts/install.sh',
