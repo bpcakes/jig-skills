@@ -83,6 +83,54 @@ for (const legacy of [false, true]) test(`pinned initialization retries sync int
   } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
 });
 
+for (const legacy of [false, true]) test(`active v19 reconciliation syncs interrupted blobs before either checkpoint (legacy: ${legacy})`, async t => {
+  const f = fixture(t), run = await f.start(), directory = run.directory;
+  const journal = path.join(directory, "run.json"), before = readJSON(journal);
+  const blobs = path.join(directory, "blobs"), content = "new source\n";
+  const destination = path.join(blobs, hash(content));
+  put(f.root, "note.txt", content);
+  if (legacy) {
+    // The old controller synced the file and renamed it, then stopped before syncing blobs/.
+    const temporary = path.join(blobs, randomUUID() + ".tmp");
+    writeFileSync(temporary, content, { mode: 0o600, flush: true });
+    renameSync(temporary, destination);
+  }
+  const sync = fs.fsyncSync, rename = fs.renameSync, events = [];
+  const evidence = path.join(directory, "reconciliations", "1.json");
+  let deny = true;
+  fs.fsyncSync = fd => {
+    const stat = fs.fstatSync(fd);
+    if (stat.isDirectory() && stat.ino === statSync(blobs).ino) {
+      if (deny) throw new Error("Cannot sync blobs");
+      events.push("synced");
+    }
+    return sync(fd);
+  };
+  fs.renameSync = (from, to) => {
+    if (to === evidence || to === journal) events.push(path.basename(to));
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    if (!legacy) await assert.rejects(advance(directory), /Cannot sync blobs/);
+    const published = statSync(destination);
+    assert.equal(published.nlink, legacy ? 1 : 2);
+    assert.equal(loadRun(directory).phase, "INIT"); // Inspection needs no recovery writes.
+    await assert.rejects(advance(directory), /Cannot sync blobs/);
+    assert.deepEqual(events, []);
+    assert.equal(existsSync(evidence), false);
+    assert.deepEqual(readJSON(journal), before);
+    deny = false;
+    await advance(directory);
+    assert.deepEqual(events, ["synced", "1.json", "run.json"]);
+    assert.equal(loadRun(directory).expected.files["note.txt"].blob, hash(content));
+    assert.equal(statSync(destination).ino, published.ino);
+    assert.equal(statSync(destination).nlink, 1);
+    deny = true;
+    assert.equal((await advance(directory)).phase, "PREFLIGHT");
+  } finally { fs.fsyncSync = sync; fs.renameSync = rename; syncBuiltinESMExports(); }
+});
+
 test("an unreadable validation projection is replaced without blocking advance", async t => {
   const run = await fixture(t).start(), file = path.join(run.directory, "validation.json");
   const previous = statSync(file), open = fs.openSync;

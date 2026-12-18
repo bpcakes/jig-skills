@@ -88,8 +88,8 @@ export function prepareRoundCommit(run, message) {
     if (after.guard !== current.guard) throw new Error("Checkout changed while preparing a round commit; HEAD and index were not published.");
     const indexPath = current.repositories[""].indexPath;
     run.commitJournal = { parent, oid, tree, message, round: run.round, branch: current.repositories[""].branch,
-      indexPath, oldIndex: existsSync(indexPath) ? storeBlob(run.directory, readFileSync(indexPath)) : null,
-      newIndex: storeBlob(run.directory, readFileSync(index)), lockIdentity: null };
+      indexPath, oldIndex: existsSync(indexPath) ? storeBlob(run, readFileSync(indexPath)) : null,
+      newIndex: storeBlob(run, readFileSync(index)), lockIdentity: null };
     save(run, "round-commit-prepared", { parent, oid, round: run.round });
   } finally { rmSync(index, { force: true }); }
 }

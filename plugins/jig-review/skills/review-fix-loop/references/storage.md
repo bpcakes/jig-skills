@@ -8,11 +8,13 @@ Git ignore rules govern source capture: ignored, untracked `target/`, caches, an
 
 Regular source files have no fixed 32 MiB admission cap. Capture, blob storage, workspace copying, and application use bounded-memory file reads with content verification. Unchanged and review-excluded files still count toward source/storage budgets and remain available to builds and mutation guards. Review evidence and parsed validation-discovery inputs have separate limits; increasing storage budgets does not enlarge those limits.
 
-Each run stores regular files by SHA-256 digest. A capture hashes the source first and records its current permissions separately. Reusing a committed blob requires no temporary file or sync. The controller checks the blob's type and size on reuse and verifies the digest when reading or copying it.
+Each run stores regular files by SHA-256 digest. A capture hashes the source first and records its current permissions separately. Reusing a blob from the saved snapshot requires no temporary file or sync. The controller checks the blob's type and size on reuse and verifies the digest when reading or copying it.
 
 For new content, the controller rereads the same open source, checks file identity and both digests, syncs the private copy and exclusively links it to the digest. The staging link remains until the blob directory sync succeeds. If a writer stops in that window, the extra link signals that recovery must sync the directory before reusing the digest.
 
-Recovery removes only staging names that point to the same inode as their digest. Storage admission counts the two names once. A separate incomplete temporary still counts toward the limit and is never used as a blob. Retrying interrupted initialization with a pinned run ID also syncs the existing blob directory before checkpointing, covering older writers that removed their staging names earlier.
+Recovery removes only staging names that point to the same inode as their digest. Storage admission counts the two names once. A separate incomplete temporary still counts toward the limit and is never used as a blob. For enforced runs, jig-orchestration 0.8.1 recognizes the private pair during checkout so the controller can acquire its lease and finish recovery.
+
+Earlier v19 controllers could leave a single name after a rename but before the directory sync. Retrying pinned initialization syncs the existing blob directory before checkpointing. In an active run, the controller recognizes file and Git comparison digests from its saved snapshot. Before adopting another existing digest it syncs the directory once, unless a publication already synced it under the same controller lock. This can cost one sync when reverting to content from an earlier iteration. A failed sync leaves the last checkpoint available for retry. Polling and unchanged captures need no recovery writes.
 
 The controller skips rewriting an identical `validation.json` report. If the report cannot be read, it atomically replaces it from the authoritative run state. A failed replacement still surfaces as an error.
 

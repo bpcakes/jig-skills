@@ -53,15 +53,50 @@ export function recoverBlobPublications(directory) {
   syncBlobDirectory(blobs);
   for (const file of pending) removeStagingLink(file);
 }
-function publishBlob(directory, digest, size, write) {
+
+// Each locked controller operation loads a fresh run object. A prior v19
+// writer could have stopped between rename and directory sync, leaving a
+// single-link digest outside the checkpoint. Only trust the saved baseline
+// until a directory sync in this operation covers all earlier publications.
+const committed = new WeakMap();
+const directorySynced = new WeakSet();
+function checkpointed(run, digest) {
+  if (directorySynced.has(run)) return true;
+  let known = committed.get(run);
+  if (!known) {
+    known = new Set();
+    for (const entry of Object.values(run.expected.files)) if (entry) known.add(entry.blob);
+    for (const repo of Object.values(run.expected.repositories)) {
+      for (const value of Object.values(repo.comparison)) if (typeof value === "string") known.add(value);
+    }
+    committed.set(run, known);
+  }
+  return known.has(digest);
+}
+export class BlobRecoveryError extends Error {}
+
+function publishBlob(store, digest, size, write) {
+  const run = typeof store === "string" ? null : store;
+  const directory = run ? run.directory : store;
   const blobs = blobDirectory(directory, true), destination = path.join(blobs, digest);
+  const commit = (recoverLinks = false) => {
+    try {
+      if (recoverLinks) recoverBlobPublications(directory);
+      else syncBlobDirectory(blobs);
+    } catch (error) {
+      if (!run) throw error;
+      throw new BlobRecoveryError(error.message, { cause: error });
+    }
+    if (run) directorySynced.add(run);
+  };
   // Verify content hashes on use (copyBlob/readBlob), without rereading the
   // whole store on every capture. Never accept a symlink or truncated blob.
   const present = () => {
     const stat = lstatSync(destination, { throwIfNoEntry: false });
     if (!stat) return false;
     if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
-    if (stat.nlink > 1) recoverBlobPublications(directory);
+    if (stat.nlink > 1) commit(true);
+    else if (run && !checkpointed(run, digest)) commit();
     return true;
   };
   if (present()) return;
@@ -81,18 +116,18 @@ function publishBlob(directory, digest, size, write) {
   } finally { if (!published) unlinkSync(temporary); }
   // Keep the second link as a recovery signal until the directory sync succeeds.
   // Ordinary hits can then use the link count from the existing stat check.
-  syncBlobDirectory(blobs);
+  commit();
   removeStagingLink(temporary);
 }
-export function storeBlob(directory, bytes) {
+export function storeBlob(store, bytes) {
   const digest = hash(bytes);
-  publishBlob(directory, digest, Buffer.byteLength(bytes), fd => writeFileSync(fd, bytes));
+  publishBlob(store, digest, Buffer.byteLength(bytes), fd => writeFileSync(fd, bytes));
   return digest;
 }
-export function storeFile(directory, file, options = {}) {
+export function storeFile(store, file, options = {}) {
   return withFileContent(file, (stream, size) => {
     const value = stream();
-    publishBlob(directory, value.blob, size, fd => {
+    publishBlob(store, value.blob, size, fd => {
       if (stream(fd).blob !== value.blob) throw new Error(`File changed between reads: ${file}`);
     });
     return value;

@@ -56,7 +56,7 @@ test("snapshots reuse identical content across paths while recording each source
   chmodSync(path.join(root, "second"), 0o600);
   chmodSync(first, 0o755);
   let after;
-  const counts = measureIO(() => { after = snapshot(root, directory); });
+  const counts = measureIO(() => { after = snapshot(root, { directory, expected: before }); });
   assert.equal(counts.writtenBytes, 0);
   assert.equal(counts.temporaryFiles, 0);
   assert.equal(counts.syncs, 0);
@@ -64,6 +64,30 @@ test("snapshots reuse identical content across paths while recording each source
   assert.deepEqual(after.files.second, { ...before.files.first, mode: 0o600 });
   assert.equal(after.sourceBytes, 12);
   assert.throws(() => snapshot(root, directory, { maxBytes: 11 }), { code: "STORAGE_LIMIT" });
+});
+
+test("one directory sync covers earlier single-link publications only for the current controller operation", t => {
+  const directory = fixture(t), root = path.join(directory, "repo");
+  mkdirSync(root);
+  git(root, "init", "-q", "--template=", "-b", "main");
+  writeFileSync(path.join(root, "first"), "original");
+  let expected = snapshot(root, directory);
+  for (const change of ["first change", "second change"]) {
+    // An older controller may write between any two lock acquisitions.
+    for (const name of ["first", "second"]) {
+      const content = change + name;
+      writeFileSync(path.join(root, name), content);
+      writeFileSync(path.join(directory, "blobs", hash(content)), content, { mode: 0o600 });
+    }
+    const adoption = measureIO(() => { expected = snapshot(root, { directory, expected }); });
+    assert.equal(adoption.syncs, 1);
+    assert.equal(adoption.writtenBytes, 0);
+    assert.equal(adoption.temporaryFiles, 0);
+    const repeat = measureIO(() => snapshot(root, { directory, expected }));
+    assert.equal(repeat.syncs, 0);
+    assert.equal(repeat.writtenBytes, 0);
+    assert.equal(repeat.temporaryFiles, 0);
+  }
 });
 
 test("resumed saves preserve unchanged validation and repair stale or missing projections", t => {
