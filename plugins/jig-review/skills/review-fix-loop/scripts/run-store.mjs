@@ -68,6 +68,9 @@ function inBaseline(run, digest) {
   return known.has(digest);
 }
 export class BlobRecoveryError extends Error {}
+// A run can retry a failed sync or staging cleanup from its last checkpoint.
+// A path-only store has no checkpoint, so its caller gets the original error.
+const recoveryError = (run, error) => run ? new BlobRecoveryError(error.message, { cause: error }) : error;
 
 function finishBlobPublications(blobs, { run, scan, linked = [], forceSync }) {
   try {
@@ -80,10 +83,7 @@ function finishBlobPublications(blobs, { run, scan, linked = [], forceSync }) {
     // The controller lock excludes other publishers for this operation. An
     // empty scan says nothing about the durability of older v19 entries.
     if (run && scan) linksChecked.add(run);
-  } catch (error) {
-    if (!run) throw error;
-    throw new BlobRecoveryError(error.message, { cause: error });
-  }
+  } catch (error) { throw recoveryError(run, error); }
 }
 
 // Keep the original write descriptors through fsync. Closing and reopening
@@ -101,7 +101,8 @@ export class BlobCapture {
   get full() { return this.pending.length >= 16; }
   *flush() {
     if (!this.pending.length) return;
-    yield this.pending.map(file => file.fd);
+    try { yield this.pending.map(file => file.fd); }
+    catch (error) { throw recoveryError(this.run, error); }
     while (this.pending.length) {
       const { fd, temporary, install } = this.pending.pop();
       let linked = false;
@@ -120,12 +121,13 @@ export class BlobCapture {
     // An aborted traversal may leave linked batches after a clean scan.
     // A retry under this same lock must rediscover those staging links.
     if (this.linked.length) linksChecked.delete(this.run);
-    let failure;
+    // Copies are pending here only while an earlier failure unwinds. Keep that
+    // failure, since it decides whether the controller retries. A private copy
+    // left behind is never used as a blob.
     for (const { fd, temporary } of this.pending) {
-      try { closeSync(fd); } catch (error) { failure ??= error; }
-      try { removeStagingLink(temporary); } catch (error) { failure ??= error; }
+      try { closeSync(fd); } catch {}
+      try { removeStagingLink(temporary); } catch {}
     }
-    if (failure) throw failure;
   }
 }
 
