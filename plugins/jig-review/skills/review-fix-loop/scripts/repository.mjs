@@ -3,7 +3,7 @@ import { chmodSync, closeSync, constants, copyFileSync, existsSync, fchmodSync, 
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { BlobCapture, BlobRecoveryError, contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
+import { BlobCapture, contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
 import { sameFile, streamFile, withRegularFile } from "./file-content.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { resolveReviewScope } from "../../panel-review/scripts/resolve-scope.mjs";
@@ -321,29 +321,28 @@ function diffIdentity(directory) {
 }
 // Synchronous inspection and capture share the controller's traversal and
 // publication order. Async callers can overlap the file syncs in each batch.
+// Both hand a failed sync back to the capture, which cleans up and classifies it.
 export function snapshot(root, store, options) {
   const steps = snapshotSteps(root, store, options);
-  try {
-    for (;;) {
-      const { done, value } = steps.next();
-      if (done) return value;
-      for (const fd of value) fsyncSync(fd);
-    }
-  } finally { steps.return(); }
+  let step = steps.next();
+  while (!step.done) {
+    let failure;
+    try { for (const fd of step.value) fsyncSync(fd); } catch (error) { failure = error; }
+    step = failure ? steps.throw(failure) : steps.next();
+  }
+  return step.value;
 }
 export async function captureSnapshot(root, store, options) {
   const steps = snapshotSteps(root, store, options), sync = promisify(fsync);
-  try {
-    for (;;) {
-      const { done, value } = steps.next();
-      if (done) return value;
-      // Drain the batch even on failure before closing any descriptor that
-      // libuv might still be using.
-      const results = await Promise.allSettled(value.map(fd => sync(fd)));
-      const failure = results.find(result => result.status === "rejected");
-      if (failure) throw new BlobRecoveryError(failure.reason.message, { cause: failure.reason });
-    }
-  } finally { steps.return(); }
+  let step = steps.next();
+  while (!step.done) {
+    // Drain the batch even on failure before closing any descriptor that
+    // libuv might still be using.
+    const results = await Promise.allSettled(step.value.map(fd => sync(fd)));
+    const failed = results.find(result => result.status === "rejected");
+    step = failed ? steps.throw(failed.reason) : steps.next();
+  }
+  return step.value;
 }
 function* snapshotSteps(root, target, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
   const store = target && new BlobCapture(target);

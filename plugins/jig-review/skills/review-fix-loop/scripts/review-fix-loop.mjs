@@ -1666,7 +1666,7 @@ export async function advance(directory) {
   });
 }
 function failedAdvance(directory, error) {
-  // Retry blob directory sync or staging cleanup from the last successful checkpoint.
+  // Retry a failed blob sync or staging cleanup from the last successful checkpoint.
   if (error instanceof BlobRecoveryError) throw error;
   // Discard partial in-memory interpretation, but preserve every durable job,
   // resource and application obligation. Observation failure is not exit proof.

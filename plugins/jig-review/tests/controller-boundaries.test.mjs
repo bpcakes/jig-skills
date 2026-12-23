@@ -62,10 +62,47 @@ test("start drains concurrent file syncs and publishes nothing from a failed bat
   syncBuiltinESMExports();
   try { await assert.rejects(f.start(), /Cannot sync file/); }
   finally { fs.fsync = sync; fs.openSync = open; syncBuiltinESMExports(); }
-  assert.ok(peak > 1 && peak < 80);
+  assert.equal(peak, 16);
   assert.equal(pending, 0);
   assert.deepEqual(fs.readdirSync(blobs), []);
   assert.equal(existsSync(path.join(blobs, "..", "run.json")), false);
+});
+
+test("a failed file sync in a later batch stays retryable even when its cleanup fails", async t => {
+  const f = fixture(t), { directory } = await f.start();
+  const journal = path.join(directory, "run.json"), before = readJSON(journal), blobs = path.join(directory, "blobs");
+  const contents = Array.from({ length: 40 }, (_, i) => "content " + i);
+  contents.forEach((content, i) => put(f.root, "new" + i, content));
+  const original = { fsync: fs.fsync, fsyncSync: fs.fsyncSync, unlinkSync: fs.unlinkSync };
+  const failure = Object.assign(new Error("Cannot sync file"), { code: "EIO" });
+  let deny = true, files = 0, directories = 0, retained = 0;
+  fs.fsync = (fd, done) => {
+    const fail = ++files === 20 && deny;
+    original.fsync(fd, error => done(fail ? failure : error));
+  };
+  fs.fsyncSync = fd => {
+    if (fs.fstatSync(fd).ino === statSync(blobs).ino) directories++;
+    return original.fsyncSync(fd);
+  };
+  fs.unlinkSync = file => {
+    if (deny && path.dirname(file) === blobs) { retained++; throw new Error("Cannot remove private copy"); }
+    return original.unlinkSync(file);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(advance(directory), error => error instanceof BlobRecoveryError && error.cause === failure);
+    assert.deepEqual([files, directories, retained], [32, 0, 16]);
+    assert.deepEqual(readJSON(journal), before);
+    deny = false; files = 0;
+    await advance(directory);
+    // The first batch was already installed. Only the other 24 are rewritten.
+    assert.deepEqual([files, directories], [24, 1]);
+  } finally { Object.assign(fs, original); syncBuiltinESMExports(); }
+  const { expected } = loadRun(directory);
+  contents.forEach((content, i) => {
+    assert.equal(expected.files["new" + i].blob, hash(content));
+    assert.equal(statSync(path.join(blobs, hash(content))).nlink, 1);
+  });
 });
 
 test("an interrupted source publication cannot checkpoint a new run", async t => {
