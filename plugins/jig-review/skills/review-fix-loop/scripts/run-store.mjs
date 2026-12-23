@@ -55,8 +55,7 @@ function stagingLinks(blobs) {
 const committed = new WeakMap();
 const directorySynced = new WeakSet();
 const linksChecked = new WeakSet();
-function checkpointed(run, digest) {
-  if (directorySynced.has(run)) return true;
+function inBaseline(run, digest) {
   let known = committed.get(run);
   if (!known) {
     known = new Set();
@@ -70,11 +69,10 @@ function checkpointed(run, digest) {
 }
 export class BlobRecoveryError extends Error {}
 
-function finishBlobPublications(blobs, { run, scan, temporary, forceSync }) {
+function finishBlobPublications(blobs, { run, scan, linked = [], forceSync }) {
   try {
-    const pending = scan ? stagingLinks(blobs) : [];
-    if (temporary) pending.push(temporary);
-    if (forceSync || pending.length) {
+    const pending = scan ? stagingLinks(blobs) : linked;
+    if (forceSync || linked.length || pending.length) {
       syncBlobDirectory(blobs);
       for (const file of pending) removeStagingLink(file);
       if (run) directorySynced.add(run);
@@ -88,12 +86,51 @@ function finishBlobPublications(blobs, { run, scan, temporary, forceSync }) {
   }
 }
 
+// Keep the original write descriptors through fsync. Closing and reopening
+// a file can lose a writeback error. Only synced files get digest names.
+export class BlobCapture {
+  staged = new Set();
+  pending = [];
+  linked = [];
+  scan = false;
+  forceSync = false;
+  constructor(store) {
+    this.run = typeof store === "string" ? null : store;
+    this.blobs = blobDirectory(this.run ? store.directory : store);
+  }
+  get full() { return this.pending.length >= 16; }
+  *flush() {
+    if (!this.pending.length) return;
+    yield this.pending.map(file => file.fd);
+    while (this.pending.length) {
+      const { fd, temporary, install } = this.pending.pop();
+      let linked = false;
+      try {
+        closeSync(fd);
+        linked = install();
+        if (linked) this.linked.push(temporary);
+      } finally { if (!linked) removeStagingLink(temporary); }
+    }
+  }
+  finish() {
+    finishBlobPublications(this.blobs, this);
+  }
+  discardPending() {
+    let failure;
+    for (const { fd, temporary } of this.pending) {
+      try { closeSync(fd); } catch (error) { failure ??= error; }
+      try { removeStagingLink(temporary); } catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
+  }
+}
+
 function publishBlob(store, digest, size, write) {
-  const run = typeof store === "string" ? null : store;
-  const directory = run ? run.directory : store;
-  const blobs = blobDirectory(directory), destination = path.join(blobs, digest);
-  // Verify content hashes on use (copyBlob/readBlob), without rereading the
-  // whole store on every capture. Never accept a symlink or truncated blob.
+  const capture = store instanceof BlobCapture ? store : null;
+  if (capture?.staged.has(digest)) return;
+  const run = capture ? capture.run : (typeof store === "string" ? null : store);
+  const blobs = capture?.blobs ?? blobDirectory(run ? run.directory : store);
+  const destination = path.join(blobs, digest);
   const present = () => {
     const stat = lstatSync(destination, { throwIfNoEntry: false });
     if (!stat) return false;
@@ -101,16 +138,20 @@ function publishBlob(store, digest, size, write) {
     // A backup can also hold a hard link. Only matching staging names need
     // recovery. Unlocked callers must check afresh for concurrent publications.
     const scan = stat.nlink > 1 && !linksChecked.has(run);
-    const forceSync = run && !checkpointed(run, digest);
-    if (scan || forceSync) finishBlobPublications(blobs, { run, scan, forceSync });
+    const saved = run && (capture || !directorySynced.has(run)) && inBaseline(run, digest);
+    const forceSync = run && !saved && !directorySynced.has(run);
+    if (capture) {
+      // Check uncommitted leftovers before adoption, including same-size
+      // damage. Saved blobs are still verified on read or copy.
+      if (!saved && streamFile(destination, { expectedStat: stat }).blob !== digest) throw new Error("Saved content changed.");
+      capture.scan ||= scan;
+      if (forceSync) capture.forceSync = true;
+    } else if (scan || forceSync) finishBlobPublications(blobs, { run, scan, forceSync });
     return true;
   };
   if (present()) return;
   const temporary = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
-  const fd = openSync(temporary, "wx", 0o600);
-  let published = false;
-  try {
-    try { write(fd); fsyncSync(fd); } finally { closeSync(fd); }
+  const install = () => {
     // Install only a complete, synced inode. A concurrent winner owns its
     // name permanently, even if a reader already has that inode open.
     try { linkSync(temporary, destination); }
@@ -119,13 +160,25 @@ function publishBlob(store, digest, size, write) {
       // The winner appeared after our lookup. A prior scan cannot cover it.
       linksChecked.delete(run);
       if (!present()) throw error;
-      return;
+      return false;
     }
-    published = true;
+    return true;
+  };
+  const fd = openSync(temporary, "wx", 0o600);
+  if (capture) {
+    capture.pending.push({ fd, temporary, install });
+    write(fd);
+    capture.staged.add(digest);
+    return;
+  }
+  let published = false;
+  try {
+    try { write(fd); fsyncSync(fd); } finally { closeSync(fd); }
+    published = install();
   } finally { if (!published) unlinkSync(temporary); }
   // Keep the second link as a recovery signal until the directory sync succeeds.
   // Ordinary hits can then use the link count from the existing stat check.
-  finishBlobPublications(blobs, { run, temporary });
+  if (published) finishBlobPublications(blobs, { run, linked: [temporary] });
 }
 export function storeBlob(store, bytes) {
   const digest = hash(bytes);

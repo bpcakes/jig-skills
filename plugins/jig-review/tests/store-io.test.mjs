@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs, { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -7,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, jsonIfChanged, loadRun, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, json, jsonIfChanged, loadRun, readBlob, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -15,6 +16,62 @@ function fixture(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
+
+function checkout(t) {
+  const directory = fixture(t), root = path.join(directory, "repo");
+  mkdirSync(root);
+  git(root, "init", "-q", "--template=", "-b", "main");
+  return { directory, root, blobs: path.join(directory, "blobs") };
+}
+
+test("a capture interrupted before syncing a batch leaves only private copies", t => {
+  const { directory, root, blobs } = checkout(t);
+  for (const name of ["one", "two"]) writeFileSync(path.join(root, name), name);
+  const repository = new URL("../skills/review-fix-loop/scripts/repository.mjs", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { snapshot } from ${JSON.stringify(repository)};
+    fs.fsyncSync = () => process.exit(75);
+    syncBuiltinESMExports();
+    snapshot(process.argv[1], process.argv[2]);
+  `, root, directory]);
+  assert.equal(child.status, 75, child.stderr.toString());
+  const pending = readdirSync(blobs);
+  assert.ok(pending.every(name => name.endsWith(".tmp")));
+  for (const name of ["one", "two"]) {
+    const staged = pending.find(file => file.startsWith(hash(name) + "."));
+    assert.ok(staged, `missing staged copy of ${name}`);
+    fs.truncateSync(path.join(blobs, staged), 0);
+  }
+  const retry = snapshot(root, directory);
+  for (const name of ["one", "two"]) assert.equal(readBlob(directory, retry.files[name].blob).toString(), name);
+});
+
+test("a capture rejects damaged digest names outside the saved snapshot", t => {
+  const { directory, root, blobs } = checkout(t);
+  const expected = snapshot(root, directory);
+  const content = "new content", destination = path.join(blobs, hash(content));
+  writeFileSync(path.join(root, "new"), content);
+  for (const size of [content.length, 1, 0]) {
+    writeFileSync(destination, Buffer.alloc(size));
+    for (const store of [directory, { directory, expected }]) {
+      assert.throws(() => snapshot(root, store), /Saved content changed/);
+    }
+  }
+});
+
+test("a capture syncs each new digest once and the blob directory once", t => {
+  const { directory, root, blobs } = checkout(t);
+  for (let i = 0; i < 80; i++) writeFileSync(path.join(root, String(i)), "file " + i);
+  writeFileSync(path.join(root, "duplicate"), "file 0");
+  symlinkSync("target", path.join(root, "link"));
+  const counts = measureIO(() => snapshot(root, directory));
+  const installed = readdirSync(blobs);
+  assert.ok(installed.every(name => /^[a-f0-9]{64}$/.test(name)));
+  assert.equal(counts.temporaryFiles, installed.length);
+  assert.equal(counts.syncs, installed.length + 1);
+});
 
 test("256 unchanged 16 KiB files incur no blob writes, temporaries or syncs", t => {
   const directory = fixture(t), size = 16384;

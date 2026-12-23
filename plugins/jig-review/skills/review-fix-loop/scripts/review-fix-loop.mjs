@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "./loop-options.mjs";
 import { DEFAULT_FIX_MODE, repairPolicy } from "./repair-policy.mjs";
 import { BlobRecoveryError, contentHash, dictionary, hash, hasResult, json, loadRun, loadRunForRelease, locked, readJSON, resultFile, RUN_VERSION, save, storeBlob } from "./run-store.mjs";
-import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
+import { allocateWorkspace, alternateObjectDirectories, applyFile, applyTemporary, assertBackupFilesystem, backupEntry, captureSnapshot, changes, reconcileApplication, reconcileBackups, discardOverlay, entry, git, makeOverlay, overlayPath, pathsDifferFromIndex, repositoryRoot, reservedOverlays, resolveScope, safePath, sameContent, snapshot, unsupported } from "./repository.mjs";
 import { applicableValidation, checkInputsHash, command, discoverValidation, nonempty, timeout, unchangedInputsResult, validateContract } from "./task-contract.mjs";
 import { reviewApplicability } from "../../panel-review/scripts/review-applicability.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
@@ -354,7 +354,7 @@ export async function createRun({ cwd = process.cwd(), contract, options = parse
     const workspaceRoot = path.join(temporary, `jig-review-fix-${id}`, "overlays");
     assertStorage({ directory, runsRoot, workspaceRoot, config }, inspected.sourceBytes + 32 * 1024 * 1024);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const initial = snapshot(scope.root, directory, { maxBytes: config.storage.maxSourceBytes });
+    const initial = await captureSnapshot(scope.root, directory, { maxBytes: config.storage.maxSourceBytes });
     const run = { version: RUN_VERSION, id, directory, runsRoot, workspaceRoot, root: scope.root, options, config, fixPolicy,
       phase: "INIT", round: 0, pass: 0, sequence: 0, pending: null, events: [],
       args: scope.args, fingerprint: scope.fingerprint, initialFingerprint: scope.fingerprint,
@@ -475,7 +475,7 @@ async function reconcileSource(run, current, fingerprint, drift) {
   let captured, verified;
   try {
     assertStorage(run, current.sourceBytes + 32 * 1024 * 1024);
-    captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
+    captured = await captureSnapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     verified = await captureFingerprint(run.args); assertCompleteFingerprint(verified);
   } catch (error) { inspectionFailed(run, error, "Cannot capture changed source for reconciliation"); return false; }
   if (captured.guard !== current.guard || verified.fingerprint !== fingerprint.fingerprint) {
@@ -1081,7 +1081,7 @@ async function repairResult(run, result, current) {
     }
   }
   if (checkout && workspace) {
-    const captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
+    const captured = await captureSnapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     const fingerprint = await captureFingerprint(run.args); assertCompleteFingerprint(fingerprint);
     if (captured.guard !== current.guard || hash(captured.repositories) !== hash(run.pending.metadata)) throw new Error("Checkout changed while recording the repair; edits remain in place.");
     for (const key of ["scope", "headOid", "baseOid", "mergeBaseOid", "excludePaths", "reviewIgnoreRevision"]) {
@@ -1635,7 +1635,7 @@ export async function reconcileUpstream(directory, receipt) {
       reports: run.reports.map(report => ({ assignmentId: report.assignmentId, hash: hash(report),
         acceptedCriteria: report.acceptance.filter(c => acceptanceSatisfied(run, report, c)).map(c => c.criterionId) })),
       previousOutcome: run.outcome, at: new Date().toISOString() };
-    const captured = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
+    const captured = await captureSnapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
     const verified = await captureFingerprint(run.args);
     if (verified.fingerprint !== fingerprint.fingerprint || captured.guard !== current.guard) throw new Error("Checkout changed during reconciliation; nothing rebound.");
     (run.upstreamLandings ??= []).push(binding);
@@ -1695,7 +1695,7 @@ async function commitRound(run) {
   if (!run.commitJournal) return;
   publishRoundCommit(run);
   const journal = run.commitJournal;
-  const after = snapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
+  const after = await captureSnapshot(run.root, run, { maxBytes: run.config.storage.maxSourceBytes });
   const fingerprint = await captureFingerprint(run.args);
   assertCompleteFingerprint(fingerprint);
   if (!sameContent(after.files, run.expected.files) || !fingerprint.checkoutClean

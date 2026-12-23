@@ -42,6 +42,32 @@ function linkedCheckout(t, f) {
   return checkout;
 }
 
+test("start drains concurrent file syncs and publishes nothing from a failed batch", async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 80; i++) put(f.root, String(i), "content " + i);
+  const sync = fs.fsync, open = fs.openSync;
+  let blobs, pending = 0, peak = 0;
+  fs.openSync = (file, ...args) => {
+    if (typeof file === "string" && path.basename(path.dirname(file)) === "blobs") blobs = path.dirname(file);
+    return open(file, ...args);
+  };
+  fs.fsync = (fd, done) => {
+    const fail = !pending;
+    peak = Math.max(peak, ++pending);
+    sync(fd, error => {
+      pending--;
+      done(fail ? new Error("Cannot sync file") : error);
+    });
+  };
+  syncBuiltinESMExports();
+  try { await assert.rejects(f.start(), /Cannot sync file/); }
+  finally { fs.fsync = sync; fs.openSync = open; syncBuiltinESMExports(); }
+  assert.ok(peak > 1 && peak < 80);
+  assert.equal(pending, 0);
+  assert.deepEqual(fs.readdirSync(blobs), []);
+  assert.equal(existsSync(path.join(blobs, "..", "run.json")), false);
+});
+
 test("an interrupted source publication cannot checkpoint a new run", async t => {
   const f = fixture(t), digest = hash(readFileSync(path.join(f.root, "value.cjs")));
   const link = fs.linkSync, sync = fs.fsyncSync;
