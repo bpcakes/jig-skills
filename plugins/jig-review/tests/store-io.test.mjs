@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, jsonIfChanged, loadRun, readBlob, readJSON, RUN_VERSION, save, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, json, jsonIfChanged, loadRun, readBlob, readJSON, RUN_VERSION, save, storeBlob, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -46,6 +46,24 @@ test("a capture interrupted before syncing a batch leaves only private copies", 
   }
   const retry = snapshot(root, directory);
   for (const name of ["one", "two"]) assert.equal(readBlob(directory, retry.files[name].blob).toString(), name);
+});
+
+test("a capture aborted after linking invalidates an earlier backup scan under the same lock", t => {
+  const { directory, root, blobs } = checkout(t);
+  const run = { directory, expected: snapshot(root, directory) };
+  const prior = storeBlob(run, "prior");
+  fs.linkSync(path.join(blobs, prior), path.join(directory, "backup"));
+  storeBlob(run, "prior"); // Cache both a directory sync and a clean staging scan.
+  for (let i = 0; i < 32; i++) writeFileSync(path.join(root, String(i)), Buffer.from([i]));
+  const extra = path.join(root, "z");
+  writeFileSync(extra, "extra");
+  const capture = () => snapshot(root, run, { maxBytes: 32 });
+  assert.throws(capture, { code: "STORAGE_LIMIT" });
+  rmSync(extra);
+  const retry = measureIO(capture);
+  assert.equal(retry.syncs, 1);
+  assert.equal(retry.writtenBytes, 0);
+  assert.ok(readdirSync(blobs).every(name => !name.endsWith(".tmp")));
 });
 
 test("a capture rejects damaged digest names outside the saved snapshot", t => {

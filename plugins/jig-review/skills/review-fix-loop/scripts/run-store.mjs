@@ -114,8 +114,12 @@ export class BlobCapture {
   }
   finish() {
     finishBlobPublications(this.blobs, this);
+    this.linked.length = 0;
   }
   discardPending() {
+    // An aborted traversal may leave linked batches after a clean scan.
+    // A retry under this same lock must rediscover those staging links.
+    if (this.linked.length) linksChecked.delete(this.run);
     let failure;
     for (const { fd, temporary } of this.pending) {
       try { closeSync(fd); } catch (error) { failure ??= error; }
