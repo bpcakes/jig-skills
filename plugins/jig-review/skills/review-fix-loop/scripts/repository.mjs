@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
+import { promisify } from "node:util";
+import { BlobCapture, BlobRecoveryError, contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
 import { sameFile, streamFile, withRegularFile } from "./file-content.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { resolveReviewScope } from "../../panel-review/scripts/resolve-scope.mjs";
@@ -318,10 +319,39 @@ function diffIdentity(directory) {
     return hash([diff(...args).toString("base64"), staged]);
   });
 }
-export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
+// Synchronous inspection and capture share the controller's traversal and
+// publication order. Async callers can overlap the file syncs in each batch.
+export function snapshot(root, store, options) {
+  const steps = snapshotSteps(root, store, options);
+  try {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+      for (const fd of value) fsyncSync(fd);
+    }
+  } finally { steps.return(); }
+}
+export async function captureSnapshot(root, store, options) {
+  const steps = snapshotSteps(root, store, options), sync = promisify(fsync);
+  try {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+      // Drain the batch even on failure before closing any descriptor that
+      // libuv might still be using.
+      const results = await Promise.allSettled(value.map(fd => sync(fd)));
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw new BlobRecoveryError(failure.reason.message, { cause: failure.reason });
+    }
+  } finally { steps.return(); }
+}
+function* snapshotSteps(root, target, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
+  const store = target && new BlobCapture(target);
   const files = Object.create(null), repositories = Object.create(null), diffs = Object.create(null);
   let sourceBytes = 0;
-  function visit(directory, prefix = "") {
+  function* visit(directory, prefix = "") {
+    // Each repository starts with up to five Git comparison blobs.
+    if (store && prefix) yield* store.flush();
     assertSupportedHistory(directory);
     const configuration = Object.create(null);
     for (const item of names(git(directory, "config", "-z", "--list"))) {
@@ -356,7 +386,7 @@ export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceByte
       // marker. Inspect each ancestor once, within this repository boundary.
       for (let parent = path.dirname(name); parent !== "."; parent = path.dirname(parent)) checkDirectory(parent);
       if (links.has(name)) {
-        if (existsSync(path.join(directory, name, ".git"))) visit(path.join(directory, name), `${prefix}${name}/`);
+        if (existsSync(path.join(directory, name, ".git"))) yield* visit(path.join(directory, name), `${prefix}${name}/`);
         continue;
       }
       let stat;
@@ -372,10 +402,17 @@ export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceByte
       sourceBytes += stat?.size ?? 0;
       if (sourceBytes > maxBytes) throw storageLimit(`included source exceeds maxSourceBytes=${maxBytes} at ${prefix}${name}`);
       files[`${prefix}${name}`] = entry(directory, name, store, { expectedStat: stat ?? null });
+      if (store?.full) yield* store.flush();
     }
     diffs[prefix] = diffIdentity(directory);
   }
-  visit(root);
+  try {
+    yield* visit(root);
+    if (store) {
+      yield* store.flush();
+      store.finish();
+    }
+  } finally { store?.discardPending(); }
   return { files, repositories, diffs, sourceBytes, contentHash: contentHash(files), guard: hash({ files, repositories }) };
 }
 export async function resolveScope(cwd, options) {
