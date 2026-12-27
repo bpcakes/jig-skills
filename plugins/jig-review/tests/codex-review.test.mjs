@@ -387,6 +387,21 @@ test("Codex incorrect API key errors disable the provider through the bridge", a
   }
 });
 
+test("a Codex content refusal disables the provider through the bridge instead of being asked again", async (t) => {
+  const f = await adapterFixture(t);
+  const message = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+  const codex = fakeProvider(f.scratch, "refusing-codex.mjs", { exitCode: 1,
+    stdout: [{ type: "error", message }, { type: "turn.failed", error: { message } }].map(event => JSON.stringify(event)).join("\n") + "\n" });
+  let failure;
+  await assert.rejects(runCodexReview(f.parse(), { codexBin: codex }), error => { failure = error; return true; });
+  assert.equal(failure.providerError, `${message}\n${message}`);
+  assert.equal(failureResult(failure).retryable, false);
+  for (const refusal of ["This content can't be shown.", "This content can’t be shown."]) {
+    const error = classifyFailure(new Error("codex exited with 1"), Buffer.from(JSON.stringify({ type: "error", message: refusal }) + "\n"));
+    assert.equal(failureResult(error).retryable, false, refusal);
+  }
+});
+
 test("CLI and bridge retain bounded untrusted diagnostics after Codex starts", async (t) => {
   const f = await adapterFixture(t);
   const diagnostic = "sandbox bootstrap failed: ENOENT; quoted quota exceeded";
