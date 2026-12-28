@@ -2,7 +2,7 @@ import { accessSync, constants, closeSync, existsSync, fsyncSync, linkSync, open
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { json, readJSON } from "./run-store.mjs";
+import { json, jsonIfChanged, readJSON } from "./run-store.mjs";
 import { identity, ownedAlive, killOwned } from "./process-ownership.mjs";
 import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
 
@@ -33,7 +33,10 @@ export function claimJob(directory, owner) {
 }
 export function cancelJob(directory, reason) {
   if (existsSync(path.join(directory, "result.json"))) return;
-  json(path.join(directory, "cancel"), { reason });
+  jsonIfChanged(path.join(directory, "cancel"), { reason });
+  // Cleanup can poll a live worker repeatedly. A published claim is permanent.
+  // If absent, still compete atomically with a worker starting concurrently.
+  if (existsSync(path.join(directory, "claimed"))) return;
   settleUnstarted(directory, { outcome: "cancelled", execution: "not_started", error: reason });
 }
 export const DEFAULT_STARTUP_TIMEOUT_MS = 5000;
@@ -110,8 +113,8 @@ const localEnvironment = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "L
 // JIG_LAUNCHER_BIN names the Jig executable for launcher-selected homes.
 const providerEnvironment = { claude: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "JIG_LAUNCHER_BIN"],
   codex: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "JIG_LAUNCHER_BIN"], cursor: ["CURSOR_API_KEY"],
-  antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"] };
+  antigravity: ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "AGY_ACCOUNT", "ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP",
+    "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_CLOUD_LOCATION"] };
 export function commandEnvironment(request, inherited = process.env) {
   const names = new Set([...localEnvironment, ...(request.environmentFrom ?? []),
     ...(["review", "adjudicate"].includes(request.role) ? providerEnvironment[request.assignment.provider] ?? [] : [])]);

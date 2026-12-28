@@ -99,7 +99,7 @@ function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = 
     "--permission-mode",
     "dontAsk",
     "--tools",
-    options.orchestrationChannel ? "Read,Glob,Grep,Bash" : "Read,Glob,Grep",
+    "Read,Glob,Grep",
     "--allowedTools",
     "Read",
     "--allowedTools",
@@ -107,10 +107,6 @@ function buildClaudeArgs(options, evidenceDirectory = null, { readDirectories = 
     "--allowedTools",
     "Grep",
   ];
-  if (options.orchestrationChannel) args.push(
-    "--allowedTools", "Bash(/usr/bin/python3 -B /opt/orchestration/communicate.py)",
-    "--allowedTools", "Bash(/usr/bin/python3 -B /opt/orchestration/communicate.py *)",
-  );
   if (fileAccess === "restricted") args.push("--restricted");
   if (evidenceDirectory) args.push("--add-dir", evidenceDirectory);
   for (const directory of readDirectories) args.push("--add-dir", directory);
@@ -194,7 +190,6 @@ async function runClaudeReview(options, dependencies = {}) {
     options,
     dependencies,
     normalizeOptions: (raw) => resolveClaudeOptions(raw, "--", { allowEmptyEffort: true }),
-    orchestration: true,
     execute: async ({ options: opts, scope, evidence, context, signal, buildPrompt, startTranscript, allocateProviderTimeout }) => {
       const prompt = buildPrompt();
       const transcript = startTranscript("claude", "event-stream");

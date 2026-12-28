@@ -51,7 +51,8 @@ export function parseArgs(argv) {
     // Balanced review defaults to the host's own provider in independent
     // sessions; the review parser validates the --host value itself.
     const host = forwarded.includes("--host") ? forwarded[forwarded.indexOf("--host") + 1].trim().toLowerCase() : "codex";
-    forwarded.unshift("--reviewers", options.reviewPolicy === "strict" ? "claude,codex" : host === "claude" ? "claude" : "codex");
+    const balancedReviewer = host === "claude" ? "claude" : host === "antigravity" ? "antigravity" : "codex";
+    forwarded.unshift("--reviewers", options.reviewPolicy === "strict" ? "claude,codex" : balancedReviewer);
   }
   // A reviewer configuration file may override the Codex runtime at init, where
   // the effort is validated against the effective runtime.

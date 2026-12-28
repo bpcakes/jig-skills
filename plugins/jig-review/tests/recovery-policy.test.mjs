@@ -207,7 +207,7 @@ test("an explicit three-round budget parks the same workload with all evidence r
   const run = await drive(await fixture(t, ["--max-rounds", "3"]));
   assert.equal(run.phase, "ROUND_LIMIT", JSON.stringify(run.outcome));
   assert.equal(run.round, 3); assert.equal(status(run).recovery.diagnosis, "budget");
-  assert.equal(status(run).runId, status(run).recovery.runId, "Orchestration registers the same identity before and after recovery");
+  assert.equal(status(run).runId, status(run).recovery.runId, "Recovery preserves the same run identity before and after parking");
   assert.equal(readFileSync(path.join(run.root, "value.txt"), "utf8"), "3");
 });
 test("oscillation routes to a different design and resumes without publishing the failed proposal", async t => {
@@ -233,9 +233,11 @@ function disputedReport(value, omitClaim = false) {
     ...(omitClaim ? [] : [{ key: "noise", path: "value.txt", severity: "low", title: "Disputed claim", evidence: "Claim about a consumer contract" }])],
   acceptance: [{ criterionId: "stages", status: value === 4 ? "satisfied" : "unsatisfied", evidence: "Inspected stage and receipt", validationIds: ["unit"] }] };
 }
-for (const scenario of ["reopen", "unavailable", "repeat-upheld", "repeat-rejected", "fixed-upheld", "provisional-upheld"]) test(`dispute lifecycle: ${scenario}`, async t => {
+for (const scenario of ["reopen", "unavailable", "repeat-upheld", "repeat-rejected", "fixed-upheld", "provisional-upheld",
+  "pre-existing-upheld", "newly-introduced-upheld"]) test(`dispute lifecycle: ${scenario}`, async t => {
   const available = scenario !== "unavailable", repeat = scenario.startsWith("repeat-"), fixedUpheld = scenario === "fixed-upheld";
-  const provisionalUpheld = scenario === "provisional-upheld", resolvesUpheld = fixedUpheld || provisionalUpheld;
+  const provisionalUpheld = scenario === "provisional-upheld", newUpheld = scenario === "newly-introduced-upheld";
+  const resolvesUpheld = fixedUpheld || provisionalUpheld || newUpheld;
   const directory = mkdtempSync(path.join(os.tmpdir(), "jig-judge-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const adapter = path.join(directory, "judge.mjs"), log = path.join(directory, "calls.jsonl");
@@ -265,11 +267,18 @@ process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint
     // A later review's silence cannot resolve the still-bound upheld claim.
     if (a.role === "review") result = disputedReport(value, provisionalUpheld && contents.endsWith("\n"));
     else if (a.role === "repair") result = { edits: [{ path: "value.txt", content: "4", reason: "Complete required stages", findingIds: a.findings.map(f => f.id) }] };
-    else if (a.adjudications.length && resolvesUpheld) {
+    else if (a.adjudications.length && (fixedUpheld || provisionalUpheld)) {
       if (provisionalUpheld) assert.ok(a.sourceChanges, "Exercise provisional validation after source reconciliation and adjudication");
       result = { decisions: a.findings.map(f => ({ id: f.id, status: provisionalUpheld ? "needs-validation" : "fixed",
         evidence: provisionalUpheld ? "Assert a provisional fix on the same source just upheld by the judge; validate it next"
           : "Required validation already passes; claim fixed without changing source or claim evidence" })) };
+    } else if (a.adjudications.length && (scenario === "pre-existing-upheld" || newUpheld)) {
+      result = { decisions: a.findings.map(f => f.key === "noise"
+        ? { id: f.id, status: "deferred", riskProfile: "happy-path", origin: newUpheld ? "newly-introduced" : "pre-existing",
+          valueProfile: newUpheld ? "questionable" : "worth-fixing", evidence: newUpheld
+            ? "Attempt to set aside an upheld regression by lowering its fix value."
+            : "The judge confirmed the consumer defect. The same consumer also fails at the base with the same inputs." }
+        : { id: f.id, status: "fixed", evidence: "Stage four is complete and validated." }) };
     } else if (a.adjudications.length && repeat) {
       result = { decisions: a.findings.map(f => ({ id: f.id,
         status: f.key === "noise" ? scenario === "repeat-upheld" ? "actionable" : "rejected" : "fixed", evidence: "Same source, claim and validated stages" })),
@@ -303,6 +312,11 @@ process.stdout.write(JSON.stringify({assignmentId:a.id,fingerprint:a.fingerprint
     assert.equal(currentAdjudication(run, Object.values(run.ledger).find(f => f.key === "noise")).verdict, run.adjudications[0].verdict);
     assert.equal(readFileSync(log, "utf8").trim().split("\n").map(JSON.parse).filter(c => c.role === "adjudicate").length, 1);
     assert.equal(Object.values(run.ledger).flatMap(f => f.history).filter(h => h.event === "adjudication-reopened").length, 0);
+  } else if (scenario === "pre-existing-upheld") {
+    assert.equal(run.adjudications.length, 1);
+    const [deferred] = status(run).deferredFindings;
+    assert.equal(deferred.valueProfile, "worth-fixing");
+    assert.equal(currentAdjudication(run, run.ledger[deferred.id]).verdict, "upheld");
   } else if (available) {
     assert.equal(run.adjudications.length, 2);
     assert.ok(run.adjudications.every(a => a.provider === "claude"));
@@ -738,4 +752,74 @@ test("a repeated uncertain acceptance criterion signals a stall on the first pos
   assert.equal(run.pending.role, "triage");
   const signals = run.pending.assignment.recoveryContext.signals;
   assert.deepEqual(signals.map(s => [s.kind, s.findingIds]), [["blocking-findings-not-falling", ["requirement-stages"]]]);
+});
+
+for (const [label, hostArgs, reviewers, expectedJudge] of [
+  ["codex host with antigravity reviewer", ["--host", "codex", "--reviewers", "codex,antigravity"], ["codex", "antigravity"], "antigravity"],
+  ["antigravity host with claude reviewer", ["--host", "antigravity", "--reviewers", "claude,antigravity"], ["claude", "antigravity"], "claude"],
+  ["antigravity host with only antigravity reviewer", ["--host", "antigravity"], ["antigravity"], null],
+]) test(`disputed finding adjudication routing: ${label}`, async t => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-agy-judge-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const adapter = path.join(dir, "judge.mjs");
+  writeFileSync(adapter, `import { readFileSync } from "node:fs";
+let input = ""; for await (const chunk of process.stdin) input += chunk;
+const a = JSON.parse(input);
+const value = Number(readFileSync(a.repository + "/value.txt", "utf8"));
+const body = a.role === "adjudicate"
+  ? { verdicts: a.findings.map(f => ({ findingId: f.id, verdict: "rejected", evidence: "Independent check disproves claim" })) }
+  : { complete: true,
+      findings: [
+        ...(value < 4 ? [{ key: "stage-4", path: "value.txt", severity: "high", title: "Stage 4 pending", evidence: "Value is " + value }] : []),
+        { key: "noise", path: "value.txt", severity: "medium", title: "Disputed contract claim", evidence: "Disputed claim" },
+      ],
+      acceptance: [{ criterionId: "stages", status: value >= 4 ? "satisfied" : "unsatisfied", evidence: "Value is " + value, validationIds: ["unit"] }] };
+process.stdout.write(JSON.stringify({ assignmentId: a.id, fingerprint: a.fingerprint, ...body }));`);
+  let run = await fixture(t, hostArgs, {
+    reviewers: reviewers.map(id => (id === "codex" && hostArgs.includes("codex") ? { id } : { id, command: [process.execPath, adapter] })),
+  });
+  for (let n = 0; n < 25; n++) {
+    run = await runUntilBoundary(run.directory);
+    if (TERMINAL.has(run.phase)) break;
+    const a = run.pending.assignment;
+    const value = Number(readFileSync(path.join(a.repository, "value.txt"), "utf8"));
+    let result;
+    if (a.role === "review") {
+      result = {
+        complete: true,
+        findings: [
+          ...(value < 4 ? [{ key: "stage-4", path: "value.txt", severity: "high", title: "Stage 4 pending", evidence: `Value is ${value}` }] : []),
+          { key: "noise", path: "value.txt", severity: "medium", title: "Disputed contract claim", evidence: "Disputed claim" },
+        ],
+        acceptance: [{ criterionId: "stages", status: value >= 4 ? "satisfied" : "unsatisfied", evidence: `Value is ${value}`, validationIds: ["unit"] }],
+      };
+    } else if (a.role === "repair") {
+      result = { edits: [{ path: "value.txt", content: "4", reason: "Complete required stages", findingIds: a.findings.map(f => f.id) }] };
+    } else {
+      result = {
+        decisions: a.findings.map(f => ({
+          id: f.id,
+          status: f.key === "noise" ? "rejected" : value === 4 ? "fixed" : "actionable",
+          evidence: f.key === "noise" ? "Consumer evidence disproves claim" : "Source and checks verify stage",
+        })),
+      };
+      if (a.recoveryContext.signals.some(s => s.kind === "rejection-disputed") && !a.adjudications.length) {
+        result.recovery = {
+          diagnosis: "disputed-finding",
+          findingIds: a.findings.filter(f => f.key === "noise").map(f => f.id),
+          evidence: "Independent review re-raised the rejected claim",
+          nextAction: "Adjudicate with another selected provider",
+        };
+      }
+    }
+    await submit(run.directory, a.id, { assignmentId: a.id, fingerprint: a.fingerprint, ...result });
+  }
+  if (expectedJudge) {
+    assert.equal(run.phase, "CONVERGED", JSON.stringify(run.outcome));
+    assert.equal(run.adjudications.length, 1);
+    assert.equal(run.adjudications[0].provider, expectedJudge);
+  } else {
+    assert.equal(run.phase, "RECOVERY_REQUIRED", JSON.stringify(run.outcome));
+    assert.match(run.outcome.reason, /other than the triage host/);
+  }
 });

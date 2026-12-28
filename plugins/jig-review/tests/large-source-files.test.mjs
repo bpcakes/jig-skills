@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import fs, { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -144,7 +144,7 @@ for (const fault of ["mutation", "replacement", "short-write"]) test(`streaming 
       assert.equal(entry(f.temporary, "copied").blob, f.digest);
     } else {
       assert.throws(() => storeFile(f.directory, file), /File changed/);
-      assert.deepEqual(readdirSync(path.join(f.directory, "blobs")), []);
+      assert.equal(existsSync(path.join(f.directory, "blobs")), false);
     }
   } finally { fs.readSync = originalRead; fs.writeSync = originalWrite; syncBuiltinESMExports(); }
 });

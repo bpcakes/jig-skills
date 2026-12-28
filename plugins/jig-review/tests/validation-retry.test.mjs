@@ -21,7 +21,7 @@ async function fixture(t, { commitMode = "per-round", alwaysFails = false, uncer
   const checks = ["fmt", "full"].map(id => ({ id, ...(uncertain && id === "full" ? { timeoutMs: 500 } : {}), argv: [process.execPath, "-e",
     `const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(calls)},${JSON.stringify(id + "\n")});require('node:assert/strict').equal(require('./value.cjs'),2);` + (id === "fmt" ? "" : uncertain ? "setInterval(()=>{},1000);" :
       `if(${alwaysFails} || !fs.existsSync(${JSON.stringify(marker)})){fs.writeFileSync(${JSON.stringify(marker)},'ready');console.error('fixture authentication failed');process.exit(1);}`)] }));
-  const run = await createRun({ cwd: directory, options: parseArgs(["--commit-mode", commitMode, "--max-rounds", String(maxRounds)]), contract: {
+  const run = await createRun({ cwd: directory, options: parseArgs(["--commit-mode", commitMode, ...(maxRounds === null ? [] : ["--max-rounds", String(maxRounds)])]), contract: {
     goal: "Export 2", acceptanceCriteria: [{ id: "value", description: "Export 2" }],
     nonGoals: [], compatibilityConstraints: [], permittedBehaviorChanges: [], requiredValidation: checks,
   } });
@@ -110,6 +110,32 @@ test("a repeated failure cannot obtain another validation retry across resumes",
   assert.equal(f.reviews.length, 2, "failed checks cannot enter final review");
   assert.deepEqual(done.validationFailure.checks, ["full"]);
   assert.ok(done.failedCandidate.patch.some(edit => edit.path === "value.cjs"), "keep the original repair available for failure diagnosis");
+});
+
+test("a known unrelated failure blocks a required gate without starting a second repair or retrying the suite", async t => {
+  const f = await fixture(t, { alwaysFails: true, maxRounds: null });
+  const run = await drive(f, { stop: r => r.pending?.assignment.validationRetryAvailable });
+  const a = run.pending.assignment;
+  assert.match(a.instructions, /unrelated pre-existing cause.*mark the check blocked/);
+  const decide = status => submit(run.directory, a.id, { assignmentId: a.id, fingerprint: a.fingerprint,
+    decisions: a.findings.map(finding => finding.id === "validation-full"
+      ? { id: finding.id, status, origin: "pre-existing", riskProfile: "level-1-failure", valueProfile: "worth-fixing",
+        evidence: "The fixture fails independently of the export, including on the base. The required suite remains red." }
+      : { id: finding.id, status: "blocked", evidence: "Export assertion passed but required validation is incomplete." }) });
+  await assert.rejects(decide("deferred"), /required acceptance or validation/);
+  await assert.rejects(decide("actionable"), /pre-existing/);
+  await decide("blocked");
+  const done = await drive(f);
+  assert.equal(done.phase, "BLOCKED");
+  assert.equal(done.round, 1);
+  const blocker = status(done).findings.find(f => f.id === "validation-full");
+  assert.equal(blocker.status, "blocked");
+  assert.equal(blocker.origin, "pre-existing");
+  assert.match(blocker.evidence, /including on the base/);
+  assert.deepEqual(done.validationFailure.checks, ["full"]);
+  assert.deepEqual(status(done).deferredFindings, []);
+  assert.deepEqual(f.calls(), ["fmt", "full"]);
+  assert.equal(f.git("rev-list", "--count", "HEAD"), "2");
 });
 
 test("uncertain execution stops without offering a transient retry", async t => {

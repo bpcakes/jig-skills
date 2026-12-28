@@ -82,8 +82,6 @@ for (const change of ["code", "excluded", "assessment", "upstream", "active", "c
   if (change === "comparison") f.git("config", "diff.renames", "false");
   if (change === "contract") writeFileSync(path.join(run.directory, "task-contract.json"), "{}");
   if (change === "review-policy") {
-    run.orchestrationReviewAuthority = { executionBoundary: run.config.executionBoundary,
-      orchestrationBinding: run.config.orchestrationBinding };
     run.config.reviewConcurrency += 1;
     writeFileSync(path.join(run.directory, "run.json"), JSON.stringify(run));
   }

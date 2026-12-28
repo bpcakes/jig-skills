@@ -10,7 +10,7 @@ The guidance requires evidence for requirement coverage, causal ownership, and c
 
 ## Spawn every selected child
 
-On Claude Code, start the adapters as background commands as [claude-code-host.md](claude-code-host.md) describes instead of spawning children; the rest of this file applies unchanged.
+On Claude Code and Antigravity, start the adapters as background commands as [claude-code-host.md](claude-code-host.md) or [antigravity-host.md](antigravity-host.md) describes instead of spawning children; the rest of this file applies unchanged.
 
 Attempt one transient, context-free child for each selected reviewer before waiting for any result. Use the host option that disables conversation inheritance (`fork_context: false`, `fork_turns: "none"`, or its exact runtime equivalent). Continue spawn attempts after any earlier failure. Never run a selected reviewer in the parent context and never start a reviewer sequentially after showing it another report.
 

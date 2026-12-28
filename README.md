@@ -38,7 +38,6 @@ This example uses your Codex session without a second reviewer CLI. The commands
 |---|---|---|
 | Create or audit an implementation plan | [planning-workflow](plugins/jig-planning/skills/planning-workflow/SKILL.md) | Evidence-backed plan or plan audit |
 | Trim scope or simplify an existing epic or plan | [scope-drill-workflow](plugins/jig-planning/skills/scope-drill-workflow/SKILL.md) | Scope recommendations; applies approved changes when requested |
-| Deliver a task batch across Herdr machines | [herdr-orchestrate](plugins/jig-orchestration/skills/herdr-orchestrate/SKILL.md) | Scoped task delivery through PRs, review, and acceptance |
 | Simplify code now | Language-specific `simplify` skills in [Rust](#jig-rust), [Swift](#jig-swift), or [TypeScript](#jig-typescript) | Code changes |
 | Get a behavior-preserving refactoring plan | Fowler refactoring in [Rust](#jig-rust) or [Ruby/Rails](#jig-ruby) | Prioritized plan |
 | Assess Rust module boundaries and ownership | [rust-architecture-review](plugins/jig-rust/skills/rust-architecture-review/SKILL.md) | Findings |
@@ -50,13 +49,13 @@ This example uses your Codex session without a second reviewer CLI. The commands
 
 ## Plugins
 
-The seven plugins contain 28 task skills. Click a skill name for its full workflow and supporting resources. “Findings” and “recommendations” mean analysis by default; “code changes” means the skill implements edits. Plan and audit outputs may be written to files when requested.
+The six plugins contain 27 task skills. Click a skill name for its full workflow and supporting resources. “Findings” and “recommendations” mean analysis by default; “code changes” means the skill implements edits. Plan and audit outputs may be written to files when requested.
 
 Automatic discovery matches skills to your task. It does not authorize extra reviews or edits whenever code changes. Specialist review, architecture, refactoring, abstraction, duplication, query-analysis, and panel-review skills are explicit-only in both hosts (`allow_implicit_invocation: false` in `agents/openai.yaml` for Codex, `disable-model-invocation: true` in `SKILL.md` for Claude Code); invoke the named skill when you want one. General-purpose editing skills and review-fix-loop remain discoverable. Review findings require a concrete consequence and consideration of existing safeguards; syntax and scanner scores are investigation leads. See the [behavioral evaluations](docs/skill-evaluations.md) for how these boundaries are tested through Codex.
 
 For marketplace installs, invoke `$plugin:skill` in Codex or `/plugin:skill` in Claude Code, followed by your request. For example: `$jig-rust:rust-simplify Simplify my current working changes.` or `/jig-rust:rust-simplify Simplify my current working changes.` Direct-copy installs use the [host-specific names](#direct-skill-copy) below.
 
-[Planning](#jig-planning) · [Orchestration](#jig-orchestration) · [Rust](#jig-rust) · [Ruby/Rails](#jig-ruby) · [Swift](#jig-swift) · [TypeScript/React](#jig-typescript) · [Multi-model review](#jig-review)
+[Planning](#jig-planning) · [Rust](#jig-rust) · [Ruby/Rails](#jig-ruby) · [Swift](#jig-swift) · [TypeScript/React](#jig-typescript) · [Multi-model review](#jig-review)
 
 ### Jig Planning
 
@@ -68,18 +67,6 @@ Plugin: `jig-planning` · [Browse files](plugins/jig-planning)
 | [scope-drill-workflow](plugins/jig-planning/skills/scope-drill-workflow/SKILL.md) | Audits an existing Beads epic or implementation plan through a focused interview, proposing Keep/Simplify/Defer/Remove decisions. | Scope recommendations; tracker changes only after approval |
 
 Light plans need only objective, scope, tasks, and focused verification. Structured task graphs and independent reviews are conditional; small local fixes and work with an executable plan do not trigger extra planning. The bundled Python validator checks canonical task structure and dependencies, not design correctness.
-
-### Jig Orchestration
-
-Plugin: `jig-orchestration` · [Browse files](plugins/jig-orchestration)
-
-| Skill | Use it for | Default result |
-|---|---|---|
-| [herdr-orchestrate](plugins/jig-orchestration/skills/herdr-orchestrate/SKILL.md) | Coordinates a named task set or epic across registered Herdr machines, with Beads Rust or Beadroll claims, isolated worktrees, GitHub PRs, review, and acceptance. | Delivery state and evidence; actions stay within recorded authority |
-
-The coordinator runs in Codex or Claude Code inside a genuine Herdr session. Each machine and agent profile needs the skills and authenticated tools for its assigned roles; SSH does not share the coordinator's installation. Review drivers in either host require the matching `jig-review` pair and its [host requirements](#requirements). The coordinator owns one authoritative state location. See [cross-machine installation](#cross-machine-orchestration-setup) before starting a run. Startup checks installations without upgrading them, and no background supervisor starts merely because the plugin is installed.
-
-Every run has a durable [message protocol](plugins/jig-orchestration/skills/herdr-orchestrate/references/communication.md) for coordinator and driver questions, replies, assignments and evidence. Inbox hints notify idle or done agents about unread addressed items; explicit host binding or rebinding also queues a recovery hint, even with an empty inbox. Isolation is a separate opt-in (`init --communication-mode enforced`): its backend supports one local Linux execution host, Bubblewrap, separate task clones with private Git metadata, and one gateway as the only agent route, with the trusted host owning administration and Herdr delivery. Remote SSH execution and macOS stay unconfined and cannot inherit an enforcement claim from a local probe.
 
 ### Jig Rust
 
@@ -141,7 +128,7 @@ Plugin: `jig-review` · [Browse files](plugins/jig-review)
 | [panel-review](plugins/jig-review/skills/panel-review/SKILL.md) | Runs independent reviews over the same Git changes and merges their findings. Claude plus Codex is the default; Cursor and Antigravity are opt-in. | Combined findings |
 | [review-fix-loop](plugins/jig-review/skills/review-fix-loop/SKILL.md) | Runs a persisted controller for ordinary review-and-fix requests, with a pinned task contract, one commit per repair round by default, local validation, and independent terminal reviews of the full fixed-base range. | Code changes and run record |
 
-Both skills run in Codex and Claude Code. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor workspace trust does not isolate project hooks, and Antigravity still loads the user's own global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
+Both skills run in Codex, Claude Code, and Antigravity. In Codex, the Codex reviewer defaults to a native subagent; in Claude Code and Antigravity, every reviewer, including Codex, runs as an independent CLI process. External reviewers require authenticated CLIs and consume provider usage. Reviews report coverage limitations; Cursor workspace trust does not isolate project hooks, and Antigravity still loads the user's own global customizations. See [panel review setup](docs/panel-review.md) and [review-fix loop usage](docs/review-fix-loop.md).
 
 ## Installation
 
@@ -154,7 +141,7 @@ codex plugin list --marketplace jig-skills --available --json
 codex plugin add jig-ruby@jig-skills
 ```
 
-Replace `jig-ruby` with any plugin ID in the catalog. Five plugins are marked `INSTALLED_BY_DEFAULT` and may be installed during startup; `jig-ruby`, `jig-planning`, and `jig-orchestration` are available for explicit installation. You can also select the plugin in the Codex plugin UI and install or enable it there.
+Replace `jig-ruby` with any plugin ID in the catalog. Four plugins are marked `INSTALLED_BY_DEFAULT` and may be installed during startup; `jig-ruby` and `jig-planning` are available for explicit installation. You can also select the plugin in the Codex plugin UI and install or enable it there.
 
 An SSH Git URL is an alternative marketplace source if your GitHub SSH access is configured:
 
@@ -184,11 +171,22 @@ Start a new session, then invoke a skill as `/plugin:skill` followed by your req
 /jig-rust:rust-error-handling-review Review my current working changes. Report findings with file locations; do not edit code.
 ```
 
-The Claude marketplace lists the same seven plugins as the Codex marketplace. Explicit-only skills appear in the `/` menu but do not trigger automatically. These commands were checked with Claude Code 2.1.296.
+The Claude marketplace lists the same six plugins as the Codex marketplace. Explicit-only skills appear in the `/` menu but do not trigger automatically. These commands were checked with Claude Code 2.1.296.
+
+### Install With Antigravity
+
+Install `jig-review` natively into Antigravity from a local clone or GitHub URL:
+
+```sh
+git clone https://github.com/bpcakes/jig-skills.git
+agy plugin install ./jig-skills/plugins/jig-review
+```
+
+Start a new Antigravity session in the project you want to review, then invoke `/panel-review` (explicit-only) or `/review-fix-loop` (or ask to review and fix). Antigravity's terminal sandbox blocks network access, provider credential homes, nested sandboxes, and `.git/` writes, so external reviewer adapters and mutating controller commands request unsandboxed execution approval. Even when invoked from Antigravity App 2.0 or Antigravity IDE, running Antigravity as a reviewer (including the balanced `review-fix-loop` default) requires an installed, authenticated `agy` CLI on `PATH`.
 
 ### Direct Skill Copy
 
-For direct installation into Codex or Claude Code, clone this repository and run the installer from its root:
+For direct installation into Codex, Claude Code, or Antigravity, clone this repository and run the installer from its root:
 
 ```sh
 git clone https://github.com/bpcakes/jig-skills.git
@@ -205,80 +203,42 @@ scripts/install.sh codex rust-error-handling-review
 scripts/install.sh claude rust-error-handling-review
 ```
 
+```sh
+scripts/install.sh antigravity panel-review
+```
+
 Omit the skill name to install every compatible skill, or pass multiple names to select several. The installer copies each complete skill directory and skips existing destinations unless `--force` is provided.
 
 | Host | Default destination | Invocation in the agent's composer |
 |---|---|---|
 | Codex | `${CODEX_HOME:-$HOME/.codex}/skills` | `$rust-error-handling-review Review my current working changes; do not edit code.` |
 | Claude Code | `${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/skills` | `/rust-error-handling-review Review my current working changes; do not edit code.` |
+| Antigravity | `${ANTIGRAVITY_CONFIG_DIR:-$HOME/.gemini/config}/skills` | `/panel-review --reviewers claude,codex` |
 
-The Claude Code default follows the profile Claude Code itself selects with `CLAUDE_CONFIG_DIR`; a legacy `CLAUDE_HOME` applies only when that is unset. Start a new agent session in the project you want to review after copying. Direct copies use the skill name without the plugin prefix. Claude's `/skill-name` syntax is documented in its [skills guide](https://code.claude.com/docs/en/skills).
+The Claude Code default follows the profile Claude Code itself selects with `CLAUDE_CONFIG_DIR`; a legacy `CLAUDE_HOME` applies only when that is unset. Antigravity installs into `~/.gemini/config/skills` rather than `~/.agents/skills` because Antigravity's terminal sandbox permits executing helper scripts from `~/.gemini/config/skills` while denying `~/.agents/skills`. Start a new agent session in the project you want to review after copying. Direct copies use the skill name without the plugin prefix. Claude's `/skill-name` syntax is documented in its [skills guide](https://code.claude.com/docs/en/skills).
 
-Selecting either review skill installs both matching skills so review-and-fix routing works; selecting `herdr-orchestrate` includes that pair and the Herdr skill exported by the local `herdr --skill` command. Existing dependencies must match their source: this checkout for bundled skills, or the installed Herdr release for `herdr`. Installing all skills without `--force` skips dependents of an incompatible existing copy, warns, and continues with unrelated skills. An explicit dependent selection fails before any copies change unless replacement of its dependency is also selected with `--force`. Each host can run the other as an external reviewer.
+Selecting either review skill installs both matching skills so review-and-fix routing works. Existing dependencies must match this checkout. Installing all skills without `--force` skips dependents of an incompatible existing copy, warns, and continues with unrelated skills. An explicit dependent selection fails before any copies change unless replacement of its dependency is also selected with `--force`. Each host can run the other as an external reviewer.
 
 The installer preserves automatic dependencies even with `--force`. To replace a differing dependency, select both explicitly: `scripts/install.sh codex --force panel-review review-fix-loop`. Use `--dest <directory>` before skill names to select a different skills directory; this also supports isolated installation checks without changing your agent configuration.
 
-### Cross-machine Orchestration Setup
-
-The remote execution instructions in this section apply to unconfined runs, the default. For an enforced run, follow [agent communication](plugins/jig-orchestration/skills/herdr-orchestrate/references/communication.md#enforced-runs), verify the local Linux host, and provision every model inside its assigned boundary. Unsupported hosts stop before admission; the runtime does not silently switch to the unconfined route.
-
-Install the Herdr binary using its own setup on the machines that run it. This installer does not download or install the binary; it exports the matching skill from the local `herdr --skill` command into the selected agent profile. The coordinator and any worker that controls Herdr need that skill. An implementation worker that only performs its assigned coding task does not.
-
-Install `jig-orchestration` in the coordinator's selected Codex or Claude Code profile and `jig-review` in every profile that drives review. Marketplace installation does not run this repository's installer or resolve these dependencies. Install both plugins where needed, then install the Herdr skill separately from your `jig-skills` checkout into the same profile. In Codex:
-
-```sh
-codex plugin add jig-review@jig-skills
-codex plugin add jig-orchestration@jig-skills
-scripts/install.sh codex --dest "$HOME/.codex-featherenvy/skills" herdr
-```
-
-In Claude Code, with that profile's `CLAUDE_CONFIG_DIR` selected:
-
-```sh
-claude plugin install jig-review@jig-skills
-claude plugin install jig-orchestration@jig-skills
-scripts/install.sh claude --dest "$HOME/.claude-featherenvy/skills" herdr
-```
-
-For a direct installation into a particular profile, selecting the orchestration skill also installs the Herdr skill and both review skills:
-
-```sh
-scripts/install.sh codex --dest "$HOME/.codex-featherenvy/skills" herdr-orchestrate
-scripts/install.sh claude --dest "$HOME/.claude-featherenvy/skills" herdr-orchestrate
-```
-
-Replace the example destination with the selected profile's skills directory. Without `--dest`, Codex installation uses `${CODEX_HOME:-$HOME/.codex}/skills` and Claude Code installation uses `${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/skills`. Run the installer on each assigned machine with its actual profile path. A review-only driver profile can select `review-fix-loop`; an implementation worker needs its task's skills and toolchain.
-
-Explicitly selecting `herdr` or `herdr-orchestrate` requires a working local `herdr --skill`; a missing or unusable command fails before any skill copies change. An all-skills installation warns and skips orchestration when that export is unavailable, while continuing with unrelated skills. No network access is needed for the export.
-
-An all-skills installation also preserves a differing existing Herdr skill and skips orchestration, including with `--force`; unrelated selected skills still update. Replace Herdr through an explicit selection when ready to update that dependency.
-
-Matching automatic dependencies are preserved, including with `--force herdr-orchestrate`. Differing dependencies require explicit replacement: use `--force herdr herdr-orchestrate` to replace the Herdr skill and orchestration skill, or `--force herdr herdr-orchestrate review-fix-loop panel-review` to replace all four, with the same destination. For a plugin installation, refresh only the exported Herdr skill with `scripts/install.sh codex --dest "$HOME/.codex-featherenvy/skills" --force herdr`, or `claude` with that profile's skills directory, after a Herdr upgrade.
-
-Orchestration registers each agent's native session identity, and its scheduler verifies the coordinator's. Herdr reports that identity only when its integration for the agent is installed in the agent's profile. Check `herdr integration status` with the profile selected (`CODEX_HOME` for Codex, `CLAUDE_CONFIG_DIR` for Claude Code), and install a missing integration with Herdr's own `herdr integration install codex` or `herdr integration install claude`. The integration adds Herdr's hook to that profile.
-
-Before admission, the skill checks the selected skill paths and versions, managed Herdr endpoint, review runtimes and authentication, tracker authority, GitHub access, and required SSH routes. A failed reverse route can require coordinator-mediated transitions; it does not prove the remote worker cannot execute. Setup or upgrades are separate operations, and active runs retain their working versions. These checks establish readiness, not permission for merges or deployment.
-
 ### Requirements
 
-Start with an authenticated Codex or Claude Code installation. Marketplace installation requires the `plugin` commands of Codex or Claude Code; direct copying requires Git and a POSIX shell. The extra runtimes below are needed only for the corresponding helpers or external reviewers, not for every skill.
+Start with an authenticated Codex, Claude Code, or Antigravity installation. Marketplace/plugin installation requires the `plugin` commands of Codex, Claude Code, or Antigravity (`agy`); direct copying requires Git and a POSIX shell. The extra runtimes below are needed only for the corresponding helpers or external reviewers, not for every skill.
 
 | Feature | Additional requirements |
 |---|---|
 | Planning canonical-schema validator (optional) | Python ≥ 3.10 |
-| Herdr orchestration | Python ≥ 3.10 on POSIX, a Codex or Claude Code coordinator, installed Herdr CLI and its matching skill on controlling profiles, Herdr's integration for each coordinator and worker agent, genuine managed Herdr sessions, Git and authenticated GitHub CLI, Beads Rust (`br`) or working Python Beadroll (`bead`), registered SSH routes for remote hosts, and the review requirements below on review drivers. |
-| Enforced orchestration (opt-in) | One local Linux execution host, Bubblewrap with working user/mount/network/PID namespaces, a successful `verify-host` receipt, private task clones, explicit provider/tool profiles and the matching review pair. macOS and remote execution remain unconfined. |
 | Rust abstraction-police collector | Python ≥ 3.11 |
 | Rust Fowler and duplication scanners | Python ≥ 3.10 |
 | Ruby/Rails scanner | Ruby; Minitest for its smoke tests |
 | TypeScript/React scanners | Node.js; use Node 22 or newer. The duplication scanner also needs an existing `typescript` package in the target repository or a global installation. |
-| Panel review and review-fix loop | Node.js ≥ 22, in Codex or Claude Code. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
+| Panel review and review-fix loop | Node.js ≥ 22, in Codex, Claude Code, or Antigravity. The native Codex reviewer needs Codex subagents. Linux, macOS, or Windows through WSL; native Windows is unsupported by the external adapters. |
 | Review-fix controller | Git ≥ 2.42; Linux `flock` or macOS Python 3. Uses the existing project's validation environment; isolated validation is opt-in. |
 | Claude pass in panel review | Installed, authenticated [Claude Code](https://claude.ai/code) CLI |
-| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
+| Codex CLI pass in panel review (`--codex-runtime cli`, and every Codex pass in Claude Code or Antigravity) | Installed, authenticated Codex CLI with file-based credentials (`auth.json`) in the selected home |
 | Account selection per launch (`--claude-launcher`, `--codex-launcher`) | [Jig](https://github.com/bpcakes/jig-sh) `jig` CLI from a release that includes `launch --auto` (newer than 0.8.0) |
 | Cursor pass in panel review | Installed, authenticated [Cursor Agent](https://cursor.com/) CLI |
-| Antigravity pass in panel review | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`). The optional sandboxed shell needs unprivileged user namespaces on Linux. |
+| Antigravity pass in panel review (and default balanced review-fix loop on Antigravity) | Installed, authenticated [Antigravity](https://antigravity.google/) CLI (`agy`) on `PATH`, including when invoked from Antigravity App 2.0 or IDE. The optional sandboxed shell needs unprivileged user namespaces on Linux. |
 
 Scanners generate investigation leads; the agent validates them against source and consumers. Project builds and tests require that project's own toolchain and dependencies. See individual skill documentation for scanner commands and constraints.
 
@@ -287,16 +247,6 @@ Scanners generate investigation leads; the agent validates them against source a
 Run skills from the project you want assessed. Name the scope in your request: current working changes, a feature branch, a base reference, or specific files and directories. For most focused diff reviews, current working changes means staged and unstaged changes; consult the selected skill for exclusions and other supported inputs.
 
 Enter these examples in Codex with the relevant plugins installed. In Claude Code, replace the leading `$` with `/`. Replace sample paths and branch names with yours.
-
-Deliver a selected batch across registered machines:
-
-```text
-$jig-orchestration:herdr-orchestrate Use Herdr to deliver tasks APP-12 and APP-13 through GitHub PRs to main. Use one execution slot on each of the registered local and remote profiles. Keep merges subject to our existing review policy; do not deploy.
-```
-
-Add "with enforced isolation on the verified local Linux host" to confine every agent on a single supported host.
-
-Run controls are distinct: “finish current” freezes admissions, “pause” fences new stages while active jobs settle, and “cancel active executions” requests and verifies termination. Resume preserves holds and consumed limits. Execution slots limit task pipelines; reviewer fanout is separate, and an optional unfinished-task cap also counts parked tasks. Dollar and token checkpoints cannot promise a hard spending ceiling.
 
 Create a plan for a cross-component change:
 
@@ -334,7 +284,7 @@ Review, fix, test, and freshly re-review working changes:
 $jig-review:review-fix-loop --base main
 ```
 
-The review example returns merged findings plus reviewer and coverage notes. The loop example appends a commit per repair round and reviews the full range from the pinned base. Use `--commit-mode none` to leave changes uncommitted. Repair defaults to `--fix-mode balanced`: diagnose the demonstrated cause and repair the responsible boundary, expanding scope when evidence warrants it. Use `--fix-mode comprehensive` for broader investigation of related mechanisms and recurrence risks, or `--fix-mode minimal` for focused investigation with the same causal-repair standard. See [panel-review usage](docs/panel-review.md) for branch scope, reviewer selection, and failure handling, and [review-fix-loop usage](docs/review-fix-loop.md) for convergence and stopping rules.
+The review example returns merged findings plus reviewer and coverage notes. The loop example appends a commit per repair round and reviews the full range from the pinned base. It defers unrelated pre-existing defects for separate tracking, even when they are worth fixing. Required validation still gates convergence. Use `--commit-mode none` to leave changes uncommitted. Repair defaults to `--fix-mode balanced`: diagnose the demonstrated cause and repair the responsible boundary, expanding scope when evidence warrants it. Use `--fix-mode comprehensive` for broader investigation of related mechanisms and recurrence risks, or `--fix-mode minimal` for focused investigation with the same causal-repair standard. See [panel-review usage](docs/panel-review.md) for branch scope, reviewer selection, and failure handling, and [review-fix-loop usage](docs/review-fix-loop.md) for convergence and stopping rules.
 
 Automatic selection follows the requested task. Abstraction, duplication, Fowler refactoring, and component API assessments require a request for that kind of design analysis; routine coding and general review do not start those audits. Natural-language requests work without naming the skill. Correctness reviews, simplification, and review orchestration retain their existing task boundaries.
 
@@ -394,7 +344,7 @@ git pull --ff-only
 scripts/install.sh codex --force rust-error-handling-review
 ```
 
-Use `claude` instead of `codex` for Claude Code. Omit the skill name to replace all compatible copies. `--force` replaces the entire destination skill directory, including local edits; preserve any customizations first. Restart the agent after updating.
+Use `claude` for Claude Code or `antigravity` for Antigravity instead of `codex`. Omit the skill name to replace all compatible copies. `--force` replaces the entire destination skill directory, including local edits; preserve any customizations first. Restart the agent after updating.
 
 ### An old or duplicate skill still appears
 

@@ -119,3 +119,23 @@ test("combined branch scope has deterministic normalization and index warnings",
   assert.match(output, /commit changes inside (?:each )?dirty submodule/);
   assert.match(output, /With complete zero-count inventories, omit staging advice and the committing warning/);
 });
+
+test("panel-review enforces discovery-only static analysis, 4-axis classification, and structural diagnosis", () => {
+  const skill = readFileSync(skillPath, "utf8");
+  const native = reference("native-reviewer");
+  const output = reference("review-output");
+  const handoff = reference("review-handoff");
+  assert.match(native, /do not suggest how to fix the code yet|without suggesting how to fix the code yet/i);
+  assert.match(skill, /static defect discovery without suggesting fixes yet/i);
+  assert.match(skill, /Must fix.*Worth fixing/s);
+  for (const token of [
+    "Newly introduced", "Pre-existing",
+    "happy-path", "level-1 failure condition", "level-N failure condition", "theoretical edge case",
+    "Must fix", "Worth fixing", "Questionable", "Diminishing returns", "Negative value",
+    "Structural diagnosis", "Non-blocking / deferred findings",
+  ]) {
+    assert.ok(output.includes(token), `review-output.md missing "${token}"`);
+  }
+  assert.match(handoff, /deferredFindings/);
+  assert.match(handoff, /structuralNotes/);
+});

@@ -13,13 +13,26 @@ export function storageLimits(value = {}) {
   if (limits.maxSourceBytes > limits.maxRunBytes || limits.maxRunBytes > limits.maxRetainedBytes) throw new Error("Storage limits require maxSourceBytes <= maxRunBytes <= maxRetainedBytes.");
   return limits;
 }
+// A publication interrupted before directory sync can still have two names.
+// Only a staging name linked to its own digest is safe to retire or count once.
+export function isBlobStagingLink(file) {
+  const blobs = path.dirname(file);
+  if (path.basename(blobs) !== "blobs") return false;
+  const match = /^([a-f0-9]{64})\.[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.tmp$/.exec(path.basename(file));
+  if (!match) return false;
+  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink < 2n) return false;
+  const blob = lstatSync(path.join(blobs, match[1]), { bigint: true, throwIfNoEntry: false });
+  return blob?.ino === stat.ino && blob.dev === stat.dev;
+}
+
 // Count logical bytes without following links or opening source contents. This
 // is admission accounting for controller allocations, not a filesystem quota
 // on arbitrary validation commands or unrelated processes.
 export function storedBytes(directory) {
   if (!existsSync(directory)) return 0;
   const stat = lstatSync(directory);
-  if (!stat.isDirectory()) return stat.size;
+  if (!stat.isDirectory()) return stat.nlink > 1 && isBlobStagingLink(directory) ? 0 : stat.size;
   return readdirSync(directory).reduce((sum, name) => sum + storedBytes(path.join(directory, name)), 0);
 }
 export function assertStorage(run, additionalBytes) {

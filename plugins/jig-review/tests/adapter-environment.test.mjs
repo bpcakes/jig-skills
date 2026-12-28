@@ -170,7 +170,7 @@ test("runAdapterSession validates inputs, prevents duplicate transcripts, awaits
   );
   assert.equal(executedMismatched, false);
 
-  // Caller env overrides passed to runGitCommand/gitText still pass through localGitEnvironment sanitization.
+  // Caller env overrides passed to runGitCommand/gitText still pass through gitEnvironment sanitization.
   const other = repository(directory, "other");
   const resolvedGitDir = await gitText(root, ["rev-parse", "--absolute-git-dir"], {
     env: { GIT_DIR: path.join(other, ".git"), GIT_OPTIONAL_LOCKS: "1", LC_ALL: "C" },

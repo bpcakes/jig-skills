@@ -106,6 +106,8 @@ test("complete CLI-backed review -> repair -> validation -> terminal quorum with
   assert.deepEqual([...new Set(assignments.map(a => a.repository))], [f.root]);
   for (const a of assignments) {
     assert.equal(a.findings, undefined); assert.equal(a.reports, undefined);
+    assert.match(a.instructions, /Do not execute project code, dependencies, or runtime probes/);
+    assert.doesNotMatch(a.instructions, /small (read-only|real) boundary probe/);
     assert.equal(hash(a.contract), run.contractHash);
     assert.deepEqual(a.resultSchema.oneOf[0].properties.findings.items.properties.severity.enum, ["critical", "high", "medium", "low"]);
   }
@@ -223,6 +225,15 @@ test("CLI init notes an omitted host inside a Claude Code session, beside a crea
     const named = init(fixture(t), env, ...args);
     assert.equal(named.status, 0, named.stderr); assert.equal(named.stderr, "", args.join(" "));
   }
+
+  const antigravitySession = { ...process.env, ANTIGRAVITY_AGENT: "1" };
+  const unnamedAntigravity = init(fixture(t), antigravitySession, "--codex-launcher", "none");
+  assert.equal(unnamedAntigravity.status, 0, unnamedAntigravity.stderr);
+  assert.equal(unnamedAntigravity.stderr, "review-fix-loop: note: ANTIGRAVITY_AGENT is set and --host was not given, so the Codex host is assumed. Pass --host antigravity if Antigravity is running this skill. This run keeps the Codex host's defaults.\n");
+  const namedAntigravity = init(fixture(t), antigravitySession, "--host", "antigravity");
+  assert.equal(namedAntigravity.status, 0, namedAntigravity.stderr);
+  assert.equal(namedAntigravity.stderr, "");
+  assert.deepEqual(loadRun(JSON.parse(namedAntigravity.stdout).run).options.review.reviewers, ["antigravity"]);
 });
 
 for (const mode of ["minimal", "balanced", "comprehensive"]) test(`CLI ${mode} repair policy survives native assignment boundaries and resume`, async t => {
@@ -251,6 +262,10 @@ for (const mode of ["minimal", "balanced", "comprehensive"]) test(`CLI ${mode} r
     }
     if (a.role === "review") {
       assert.equal(a.findings, undefined); assert.equal(a.reports, undefined);
+      assert.match(a.instructions, /Do not execute project code, dependencies, or runtime probes/);
+      assert.doesNotMatch(a.instructions, /small (read-only|real) boundary probe/);
+    } else {
+      assert.match(a.instructions, /inspect its implementation or run a small real boundary probe/);
     }
     const result = nativeResult(r);
     if (a.role === "review" && r.round === 0) result.findings = [{ key: "value", path: "value.cjs", severity: "medium", title: "Wrong value", evidence: "The export is 1, while the contract requires 2" }];

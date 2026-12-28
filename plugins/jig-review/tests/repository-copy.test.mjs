@@ -6,9 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { applyFile, entry, git, makeOverlay, pathsDifferFromIndex, readRegularFile, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
-import { storeBlob } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { hash, storeBlob } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { advance } from "../skills/review-fix-loop/scripts/review-fix-loop.mjs";
 import { createWorkingTreeRun as createRun } from "./fixtures/working-tree-loop.mjs";
+import { measureIO } from "./fixtures/store-io.mjs";
 import { gitEnvironment } from "../skills/panel-review/scripts/git-environment.mjs";
 import { assertCommitScope } from "../skills/review-fix-loop/scripts/round-commits.mjs";
 
@@ -129,6 +130,19 @@ for (const splitIndex of [false, true]) test(`copies preserve local conversion, 
   assert.deepEqual(readFileSync(path.join(run.root, ".git/index")), index);
   assert.deepEqual(sharedIndexes(), shared);
   assert.equal(existsSync(path.join(overlay, "global-ignored")), false);
+});
+
+test("a snapshot shares one private index without changing staged or unstaged diff identity", t => {
+  const { root } = fixture(t), file = path.join(root, "value"), index = path.join(root, ".git/index");
+  writeFileSync(file, "staged\n"); git(root, "add", "value");
+  writeFileSync(file, "working tree\n");
+  const before = readFileSync(index);
+  const args = ["--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"];
+  const expected = hash([git(root, "diff", ...args).toString("base64"), git(root, "diff", "--cached", ...args).toString("base64")]);
+  const counts = measureIO(() => assert.equal(snapshot(root).diffs[""], expected));
+  assert.equal(counts.copies, 1);
+  assert.equal(counts.copiedBytes, before.length);
+  assert.deepEqual(readFileSync(index), before);
 });
 
 for (const splitIndex of [false, true]) test(`private diff preserves racy-clean edits and copy parity (split index: ${splitIndex})`, t => {

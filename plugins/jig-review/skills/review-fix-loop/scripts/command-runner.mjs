@@ -11,11 +11,7 @@ import { TRANSCRIPT_FILE, TRANSCRIPT_VARIABLE } from "../../panel-review/scripts
 // The claiming worker publishes its identity before granting start over IPC.
 const directory = process.argv[2];
 const request = readJSON(path.join(directory, "request.json"));
-// The pinned boundary receives the immutable request, including the original
-// command. Every executable role passes here; it may never fall back on error.
-const argv = request.executionBoundary
-  ? [...request.executionBoundary, "--request", path.join(directory, "request.json")]
-  : request.command;
+const argv = request.command;
 let child, timer, killing, cancelTimer, drainTimer, stopReason, stopOutcome, output = "", stderr = "", settled = false;
 let started = false, spawned = false, exitFacts;
 const maxBytes = 2 * 1024 * 1024;
@@ -128,12 +124,10 @@ try {
   // command and can use the controller's existing bounded infrastructure retry.
   if (request.role === "validate") log = openSync(path.join(directory, "stdout.log"), "wx", 0o600);
   const environment = commandEnvironment(request);
-  // A reviewer or adjudicator command is told where to record its provider
-  // session. An execution boundary selects the environment itself and keeps
-  // its own record of the model's output, so none is named for it.
-  if (["review", "adjudicate"].includes(request.role) && !request.executionBoundary) environment[TRANSCRIPT_VARIABLE] = path.join(directory, TRANSCRIPT_FILE);
+  // A reviewer or adjudicator command is told where to record its provider session.
+  if (["review", "adjudicate"].includes(request.role)) environment[TRANSCRIPT_VARIABLE] = path.join(directory, TRANSCRIPT_FILE);
   const missing = (request.requiredEnvironment ?? []).filter(name => !environment[name]);
-  if (missing.length && !request.executionBoundary) throw new Error(`Required worker environment missing: ${missing.join(", ")}`);
+  if (missing.length) throw new Error(`Required worker environment missing: ${missing.join(", ")}`);
   child = spawn(argv[0], argv.slice(1), { cwd: request.cwd,
     env: environment,
     stdio: [request.role === "validate" ? "ignore" : "pipe", "pipe", "pipe"] });

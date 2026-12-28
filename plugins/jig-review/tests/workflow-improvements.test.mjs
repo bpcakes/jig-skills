@@ -259,7 +259,7 @@ test("review workers inherit every credential their provider CLI honors and noth
   assert.equal(claude.CODEX_API_KEY, undefined);
   // An API key travels with the endpoint it belongs to, and default credentials with their quota project.
   const google = { GEMINI_API_KEY: "gk", GOOGLE_GEMINI_BASE_URL: "https://gateway.example.invalid", AGY_ADC_AUTH: "true",
-    GOOGLE_CLOUD_QUOTA_PROJECT: "quota", GOOGLE_CLOUD_LOCATION: "global" };
+    ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP: "true", GOOGLE_CLOUD_QUOTA_PROJECT: "quota", GOOGLE_CLOUD_LOCATION: "global" };
   const antigravity = commandEnvironment({ role: "review", assignment: { provider: "antigravity" } }, { ...inherited, ...google });
   for (const [name, value] of Object.entries(google)) assert.equal(antigravity[name], value, name);
   for (const name of ["SECRET_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "CURSOR_API_KEY"]) assert.equal(antigravity[name], undefined, name);
@@ -351,6 +351,19 @@ test("a Claude Code host dispatches every reviewer through a bundled bridge", as
   // A custom command does not make a native runtime valid on this host.
   await assert.rejects(fixture(t).start({ reviewers: [{ id: "codex", runtime: "native", command: [process.execPath, "provider.mjs"] }] }, ["--host", "claude", "--reviewers", "codex"]), /Claude Code has no native Codex subagent/);
   const custom = await fixture(t).start({ reviewers: [{ id: "codex", runtime: "cli", command: [process.execPath, "provider.mjs"] }] }, ["--host", "claude", "--reviewers", "codex"]);
+  assert.deepEqual(custom.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["codex", "cli", undefined]]);
+});
+
+test("an Antigravity host dispatches every reviewer through a bundled bridge", async t => {
+  const balanced = await fixture(t).start({}, ["--host", "antigravity"]);
+  assert.deepEqual(balanced.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["antigravity", undefined, true]]);
+  const strict = await fixture(t).start({}, ["--host", "antigravity", "--review-policy", "strict"]);
+  assert.deepEqual(strict.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["claude", undefined, true], ["codex", "cli", true]]);
+  const configured = await fixture(t).start({ reviewers: [{ id: "codex" }] }, ["--host", "antigravity", "--reviewers", "codex"]);
+  assert.deepEqual(configured.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["codex", "cli", true]]);
+  await assert.rejects(fixture(t).start({ reviewers: [{ id: "codex", runtime: "native" }] }, ["--host", "antigravity", "--reviewers", "codex"]), /Antigravity has no native Codex subagent/);
+  await assert.rejects(fixture(t).start({ reviewers: [{ id: "codex", runtime: "native", command: [process.execPath, "provider.mjs"] }] }, ["--host", "antigravity", "--reviewers", "codex"]), /Antigravity has no native Codex subagent/);
+  const custom = await fixture(t).start({ reviewers: [{ id: "codex", runtime: "cli", command: [process.execPath, "provider.mjs"] }] }, ["--host", "antigravity", "--reviewers", "codex"]);
   assert.deepEqual(custom.config.reviewers.map(p => [p.id, p.runtime, p.bundled]), [["codex", "cli", undefined]]);
 });
 

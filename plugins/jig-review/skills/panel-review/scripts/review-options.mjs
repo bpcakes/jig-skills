@@ -16,7 +16,8 @@ const CODEX_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]
 const CODEX_CLI_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 const CODEX_RUNTIMES = new Set(["native", "cli"]);
 // The agent running the skill. Only Codex hosts a native Codex reviewer subagent.
-const HOSTS = new Set(["codex", "claude"]);
+const HOSTS = new Set(["codex", "claude", "antigravity"]);
+const HOST_LABELS = Object.freeze({ codex: "Codex", claude: "Claude Code", antigravity: "Antigravity" });
 const CURSOR_MODELS = Object.freeze({
   low: "cursor-grok-4.6-low",
   medium: "cursor-grok-4.6-medium",
@@ -199,15 +200,15 @@ function parseReviewers(value) {
 
 // Native Codex is the host's own subagent. The CLI runtime runs the codex-review
 // adapter as an independent process, which is the only form a Jig launcher can
-// start, so selecting a launcher selects the CLI runtime. A Claude Code host has
-// no Codex subagent, so the CLI runtime is its default and only choice.
+// start, so selecting a launcher selects the CLI runtime. Only a Codex host has
+// a Codex subagent; other hosts default to and require the CLI runtime.
 function codexEfforts(runtime) {
   return runtime === "cli" ? CODEX_CLI_EFFORTS : CODEX_EFFORTS;
 }
 
 function assertHostRuntime(host, runtime) {
-  if (host === "claude" && runtime === "native") {
-    throw new Error("Claude Code has no native Codex subagent; Codex reviews there use the cli runtime.");
+  if (host !== "codex" && runtime === "native") {
+    throw new Error(`${HOST_LABELS[host] ?? host} has no native Codex subagent; Codex reviews there use the cli runtime.`);
   }
 }
 
@@ -215,7 +216,7 @@ function assertHostRuntime(host, runtime) {
 // runtime, so the effort is only checked against the union here and validated
 // against the effective runtime once that is resolved.
 function codexOptions(raw, provided, host, { deferCodexEffort = false } = {}) {
-  let runtime = effort("--codex-runtime", raw.codexRuntime ?? (host === "claude" ? "cli" : "native"), CODEX_RUNTIMES);
+  let runtime = effort("--codex-runtime", raw.codexRuntime ?? (host === "codex" ? "native" : "cli"), CODEX_RUNTIMES);
   assertHostRuntime(host, runtime);
   const launcher = normalizeLauncher(raw.codexLauncher, "--codex-launcher");
   if (launcher !== "none") {
@@ -366,15 +367,30 @@ function parseArgs(argv, parseOptions = {}) {
   return resolved;
 }
 
-// CLAUDECODE marks a command started from a Claude Code session, where an
-// omitted --host most likely means the parent forgot it and is about to use the
-// Codex host's defaults. A Codex session started from such a shell inherits the
-// marker too, so it can neither choose the host nor be an error: it earns a
-// note beside the unchanged result.
+// CLAUDECODE and ANTIGRAVITY_AGENT (or ANTIGRAVITY_CONVERSATION_ID) mark a
+// command started from a Claude Code or Antigravity session, where an omitted
+// --host most likely means the parent forgot it and is about to use the Codex
+// host's defaults. A Codex session started from such a shell inherits those
+// markers too, so they can neither choose the host nor be an error: they earn
+// a note beside the unchanged result.
 function hostNote(argv, environment = process.env) {
-  return environment.CLAUDECODE && !argv.includes("--host")
-    ? "note: CLAUDECODE is set and --host was not given, so the Codex host is assumed. Pass --host claude if Claude Code is running this skill."
-    : null;
+  if (argv.includes("--host")) return null;
+  const claude = Boolean(environment.CLAUDECODE);
+  const antigravityMarker = environment.ANTIGRAVITY_AGENT
+    ? "ANTIGRAVITY_AGENT"
+    : environment.ANTIGRAVITY_CONVERSATION_ID
+      ? "ANTIGRAVITY_CONVERSATION_ID"
+      : null;
+  if (claude && antigravityMarker) {
+    return `note: CLAUDECODE and ${antigravityMarker} are set and --host was not given, so the Codex host is assumed. Pass --host claude or --host antigravity if that host is running this skill.`;
+  }
+  if (claude) {
+    return "note: CLAUDECODE is set and --host was not given, so the Codex host is assumed. Pass --host claude if Claude Code is running this skill.";
+  }
+  if (antigravityMarker) {
+    return `note: ${antigravityMarker} is set and --host was not given, so the Codex host is assumed. Pass --host antigravity if Antigravity is running this skill.`;
+  }
+  return null;
 }
 
 function main() {

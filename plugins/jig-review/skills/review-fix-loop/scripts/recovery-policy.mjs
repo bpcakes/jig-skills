@@ -60,11 +60,11 @@ export function recoveryDecision(run, decision, assignment, decisions, inThresho
     }
   }
   if (route === "follow-up" && findings.some(f => inThreshold(f)
-      && !decisions.some(d => d.id === f.id && d.status === "rejected" && !f.required))) {
+      && !decisions.some(d => d.id === f.id && ["rejected", "deferred"].includes(d.status) && !f.required))) {
     throw new Error("Reviewer noise cannot defer in-threshold defects or required acceptance/validation.");
   }
   if (route === "adjudicate" && (!findings.length || findings.some(f => f.required
-      || !f.history.some(item => item.status === "rejected")))) throw new Error("Adjudication requires disputed, previously rejected code findings; it cannot waive required gates.");
+      || !f.history.some(item => ["rejected", "deferred"].includes(item.status))))) throw new Error("Adjudication requires disputed, previously rejected or deferred code findings; it cannot waive required gates.");
   if (route === "adjudicate" && findings.some(f => currentAdjudication(run, f))) {
     throw new Error("An applicable adjudication is binding; changed code or claim evidence, or an explicit reopening, is required before another judge.");
   }
@@ -93,7 +93,7 @@ export function parkedRecovery(run, reason, code) {
     diagnosis: budget ? "budget" : "execution-blocked", route: "park", evidence: reason,
     nextAction: budget ? "Preserve this attempt; resume only within an explicitly extended cumulative budget."
       : "Inspect the retained evidence and route the diagnosed cause; do not replay uncertain execution.",
-    findingIds: Object.values(run.ledger).filter(f => !["fixed", "rejected"].includes(f.status)).map(f => f.id),
+    findingIds: Object.values(run.ledger).filter(f => !["fixed", "rejected", "deferred"].includes(f.status)).map(f => f.id),
     fingerprint: run.fingerprint.fingerprint, contentHash: run.expected.contentHash,
     round: run.round, pass: run.pass, signalIds: recoveryContext(run).signals.map(item => item.id) };
 }

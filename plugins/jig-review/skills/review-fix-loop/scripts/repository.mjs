@@ -1,28 +1,33 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
+import { promisify } from "node:util";
+import { BlobCapture, BlobRecoveryError, contentHash, copyBlob, hash, json, readBlob, readJSON, storeBlob, storeFile } from "./run-store.mjs";
 import { sameFile, streamFile, withRegularFile } from "./file-content.mjs";
 import { captureFingerprint } from "../../panel-review/scripts/scope-fingerprint.mjs";
 import { resolveReviewScope } from "../../panel-review/scripts/resolve-scope.mjs";
 import { isExcludedPath } from "../../panel-review/scripts/review-exclusions.mjs";
-import { localGitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
-import { gitStdio } from "../../panel-review/scripts/git-lease.mjs";
-import { nonExecutingGitArgs } from "../../panel-review/scripts/git-no-exec.mjs";
+import { gitEnvironment } from "../../panel-review/scripts/git-environment.mjs";
+import { gitSafetyArgs } from "../../panel-review/scripts/git-no-exec.mjs";
 import { assertCompleteFingerprint } from "../../panel-review/scripts/adapter-runtime.mjs";
 import { assertStorage, DEFAULT_STORAGE, storageLimit } from "./storage-budget.mjs";
 
+function executeGit(cwd, env, args) {
+  const options = { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30000, stdio: ["ignore", "pipe", "pipe"] };
+  return execFileSync("git", gitSafetyArgs(args), options);
+}
 export function git(cwd, ...args) {
-  const env = localGitEnvironment();
-  const options = { cwd, env, maxBuffer: 64 * 1024 * 1024, timeout: 30000, stdio: gitStdio(["ignore", "pipe", "pipe"]) };
-  const execute = argv => execFileSync("git", nonExecutingGitArgs(argv, options), options);
   let command = 0;
   while (args[command] === "-c") command += 2;
-  if (args[command] !== "diff") return execute(args);
+  if (args[command] !== "diff") return executeGit(cwd, gitEnvironment(), args);
+  return withDiffIndex(cwd, args.slice(0, command), diff => diff(...args.slice(command + 1)));
+}
+function withDiffIndex(cwd, config, action) {
   // Porcelain diff can refresh stat-only changes even with optional locks off.
   // Preserve its content-aware raw output while confining writes to a private index.
-  const index = execute(["rev-parse", "--path-format=absolute", "--git-path", "index"]).toString("utf8").trim();
+  const env = gitEnvironment();
+  const index = executeGit(cwd, env, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).toString("utf8").trim();
   const scratch = mkdtempSync(path.join(os.tmpdir(), "jig-diff-index-"));
   try {
     env.GIT_INDEX_FILE = path.join(scratch, "index");
@@ -34,7 +39,7 @@ export function git(cwd, ...args) {
       utimesSync(env.GIT_INDEX_FILE, stat.atime, new Date(Math.floor(stat.mtimeMs)));
     }
     // Read existing split indexes, but never write shared indexes in the source repository.
-    return execute([...args.slice(0, command), "-c", "core.splitIndex=false", ...args.slice(command)]);
+    return action((...args) => executeGit(cwd, env, [...config, "-c", "core.splitIndex=false", "diff", ...args]));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -244,8 +249,8 @@ export function pathsDifferFromIndex(root, paths, repositories) {
     // refreshing the index, and keep executable filters unsupported.
     assertSupportedAttributes(directory, [relative], {});
     const actual = withRegularFile(path.join(directory, relative), fd => {
-      const options = { cwd: directory, env: localGitEnvironment(), timeout: 30000, stdio: gitStdio([fd, "pipe", "pipe"]) };
-      return execFileSync("git", nonExecutingGitArgs(["hash-object", `--path=${relative}`, "--stdin"], options), options).toString("utf8").trim();
+      const options = { cwd: directory, env: gitEnvironment(), timeout: 30000, stdio: [fd, "pipe", "pipe"] };
+      return execFileSync("git", gitSafetyArgs(["hash-object", `--path=${relative}`, "--stdin"]), options).toString("utf8").trim();
     });
     return actual !== oid;
   });
@@ -293,10 +298,10 @@ function comparisonContext(directory, store, configuration) {
 function assertSupportedAttributes(directory, paths, configuration) {
   if (!paths.length) return;
   const options = {
-    cwd: directory, env: localGitEnvironment(), input: `${paths.join("\0")}\0`, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
-    stdio: gitStdio(["pipe", "pipe", "pipe"]),
+    cwd: directory, env: gitEnvironment(), input: `${paths.join("\0")}\0`, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+    stdio: ["pipe", "pipe", "pipe"],
   };
-  const values = names(execFileSync("git", nonExecutingGitArgs(["check-attr", "-z", "--stdin", "filter", "diff"], options), options));
+  const values = names(execFileSync("git", gitSafetyArgs(["check-attr", "-z", "--stdin", "filter", "diff"]), options));
   for (let i = 0; i < values.length; i += 3) {
     const [name, attribute, value] = values.slice(i, i + 3);
     if (["unspecified", "unset", "set"].includes(value)) continue;
@@ -307,12 +312,46 @@ function assertSupportedAttributes(directory, paths, configuration) {
 }
 function diffIdentity(directory) {
   const args = ["--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--no-textconv", "-z"];
-  return hash([git(directory, "diff", ...args).toString("base64"), git(directory, "diff", "--cached", ...args).toString("base64")]);
+  // Read the staged view before the working-tree diff can refresh stat data.
+  // Both see one private index. Preserve the existing fingerprint field order.
+  return withDiffIndex(directory, [], diff => {
+    const staged = diff("--cached", ...args).toString("base64");
+    return hash([diff(...args).toString("base64"), staged]);
+  });
 }
-export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
+// Synchronous inspection and capture share the controller's traversal and
+// publication order. Async callers can overlap the file syncs in each batch.
+export function snapshot(root, store, options) {
+  const steps = snapshotSteps(root, store, options);
+  try {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+      for (const fd of value) fsyncSync(fd);
+    }
+  } finally { steps.return(); }
+}
+export async function captureSnapshot(root, store, options) {
+  const steps = snapshotSteps(root, store, options), sync = promisify(fsync);
+  try {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+      // Drain the batch even on failure before closing any descriptor that
+      // libuv might still be using.
+      const results = await Promise.allSettled(value.map(fd => sync(fd)));
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw new BlobRecoveryError(failure.reason.message, { cause: failure.reason });
+    }
+  } finally { steps.return(); }
+}
+function* snapshotSteps(root, target, { maxBytes = DEFAULT_STORAGE.maxSourceBytes } = {}) {
+  const store = target && new BlobCapture(target);
   const files = Object.create(null), repositories = Object.create(null), diffs = Object.create(null);
   let sourceBytes = 0;
-  function visit(directory, prefix = "") {
+  function* visit(directory, prefix = "") {
+    // Each repository starts with up to five Git comparison blobs.
+    if (store && prefix) yield* store.flush();
     assertSupportedHistory(directory);
     const configuration = Object.create(null);
     for (const item of names(git(directory, "config", "-z", "--list"))) {
@@ -347,7 +386,7 @@ export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceByte
       // marker. Inspect each ancestor once, within this repository boundary.
       for (let parent = path.dirname(name); parent !== "."; parent = path.dirname(parent)) checkDirectory(parent);
       if (links.has(name)) {
-        if (existsSync(path.join(directory, name, ".git"))) visit(path.join(directory, name), `${prefix}${name}/`);
+        if (existsSync(path.join(directory, name, ".git"))) yield* visit(path.join(directory, name), `${prefix}${name}/`);
         continue;
       }
       let stat;
@@ -363,10 +402,17 @@ export function snapshot(root, store, { maxBytes = DEFAULT_STORAGE.maxSourceByte
       sourceBytes += stat?.size ?? 0;
       if (sourceBytes > maxBytes) throw storageLimit(`included source exceeds maxSourceBytes=${maxBytes} at ${prefix}${name}`);
       files[`${prefix}${name}`] = entry(directory, name, store, { expectedStat: stat ?? null });
+      if (store?.full) yield* store.flush();
     }
     diffs[prefix] = diffIdentity(directory);
   }
-  visit(root);
+  try {
+    yield* visit(root);
+    if (store) {
+      yield* store.flush();
+      store.finish();
+    }
+  } finally { store?.discardPending(); }
   return { files, repositories, diffs, sourceBytes, contentHash: contentHash(files), guard: hash({ files, repositories }) };
 }
 export async function resolveScope(cwd, options) {

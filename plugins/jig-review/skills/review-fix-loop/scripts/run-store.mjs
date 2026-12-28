@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { streamFile } from "./file-content.mjs";
-// V17 pins the execution boundary on every executable assignment. Controllers
-// that do not enforce it must reject these runs instead of launching on the host.
+import { streamFile, withFileContent } from "./file-content.mjs";
+import { isBlobStagingLink } from "./storage-budget.mjs";
+// V19 separates scope deferrals from low-value findings in the triage
+// contract, including the treatment of upheld pre-existing defects.
 // Older runs retain their original frozen instructions and controller.
-export const RUN_VERSION = 17;
+export const RUN_VERSION = 19;
 
 const canonical = value => value && typeof value === "object" && !Array.isArray(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
@@ -16,27 +17,186 @@ export const hash = value => createHash("sha256").update(typeof value === "strin
 export const contentHash = files => hash(Object.fromEntries(Object.entries(files).filter(([, value]) => value !== null)));
 export const dictionary = value => Object.assign(Object.create(null), value);
 export const readJSON = file => JSON.parse(readFileSync(file, "utf8"));
-export function storeBlob(directory, bytes) {
-  const digest = hash(bytes), file = path.join(directory, "blobs", digest);
-  if (!existsSync(file)) atomic(file, bytes);
+
+function blobDirectory(directory) {
+  const blobs = path.join(directory, "blobs");
+  const folder = lstatSync(blobs, { throwIfNoEntry: false });
+  if (!folder) mkdirSync(blobs, { recursive: true, mode: 0o700 });
+  if (!(folder ?? lstatSync(blobs)).isDirectory()) throw new Error("Invalid blob directory.");
+  return blobs;
+}
+function syncBlobDirectory(blobs) {
+  const fd = openSync(blobs, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+function removeStagingLink(file) {
+  try { unlinkSync(file); }
+  catch (error) { if (error.code !== "ENOENT") throw error; } // Another publisher finished first.
+}
+function stagingLinks(blobs) {
+  // Collect only staging names linked to their digest before the sync.
+  // A concurrent writer may still be filling any other temporary.
+  const pending = [];
+  const entries = opendirSync(blobs);
+  try {
+    for (let entry; (entry = entries.readSync());) {
+      if (!entry.name.endsWith(".tmp")) continue;
+      const file = path.join(blobs, entry.name);
+      if (isBlobStagingLink(file)) pending.push(file);
+    }
+  } finally { entries.closeSync(); }
+  return pending;
+}
+
+// Each locked controller operation loads a fresh run object. A prior v19
+// writer could have stopped between rename and directory sync, leaving a
+// single-link digest outside the checkpoint. Only trust the saved baseline
+// until a directory sync in this operation covers all earlier publications.
+const committed = new WeakMap();
+const directorySynced = new WeakSet();
+const linksChecked = new WeakSet();
+function inBaseline(run, digest) {
+  let known = committed.get(run);
+  if (!known) {
+    known = new Set();
+    for (const entry of Object.values(run.expected.files)) if (entry) known.add(entry.blob);
+    for (const repo of Object.values(run.expected.repositories)) {
+      for (const value of Object.values(repo.comparison)) if (typeof value === "string") known.add(value);
+    }
+    committed.set(run, known);
+  }
+  return known.has(digest);
+}
+export class BlobRecoveryError extends Error {}
+
+function finishBlobPublications(blobs, { run, scan, linked = [], forceSync }) {
+  try {
+    const pending = scan ? stagingLinks(blobs) : linked;
+    if (forceSync || linked.length || pending.length) {
+      syncBlobDirectory(blobs);
+      for (const file of pending) removeStagingLink(file);
+      if (run) directorySynced.add(run);
+    }
+    // The controller lock excludes other publishers for this operation. An
+    // empty scan says nothing about the durability of older v19 entries.
+    if (run && scan) linksChecked.add(run);
+  } catch (error) {
+    if (!run) throw error;
+    throw new BlobRecoveryError(error.message, { cause: error });
+  }
+}
+
+// Keep the original write descriptors through fsync. Closing and reopening
+// a file can lose a writeback error. Only synced files get digest names.
+export class BlobCapture {
+  staged = new Set();
+  pending = [];
+  linked = [];
+  scan = false;
+  forceSync = false;
+  constructor(store) {
+    this.run = typeof store === "string" ? null : store;
+    this.blobs = blobDirectory(this.run ? store.directory : store);
+  }
+  get full() { return this.pending.length >= 16; }
+  *flush() {
+    if (!this.pending.length) return;
+    yield this.pending.map(file => file.fd);
+    while (this.pending.length) {
+      const { fd, temporary, install } = this.pending.pop();
+      let linked = false;
+      try {
+        closeSync(fd);
+        linked = install();
+        if (linked) this.linked.push(temporary);
+      } finally { if (!linked) removeStagingLink(temporary); }
+    }
+  }
+  finish() {
+    finishBlobPublications(this.blobs, this);
+    this.linked.length = 0;
+  }
+  discardPending() {
+    // An aborted traversal may leave linked batches after a clean scan.
+    // A retry under this same lock must rediscover those staging links.
+    if (this.linked.length) linksChecked.delete(this.run);
+    let failure;
+    for (const { fd, temporary } of this.pending) {
+      try { closeSync(fd); } catch (error) { failure ??= error; }
+      try { removeStagingLink(temporary); } catch (error) { failure ??= error; }
+    }
+    if (failure) throw failure;
+  }
+}
+
+function publishBlob(store, digest, size, write) {
+  const capture = store instanceof BlobCapture ? store : null;
+  if (capture?.staged.has(digest)) return;
+  const run = capture ? capture.run : (typeof store === "string" ? null : store);
+  const blobs = capture?.blobs ?? blobDirectory(run ? run.directory : store);
+  const destination = path.join(blobs, digest);
+  const present = () => {
+    const stat = lstatSync(destination, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile() || stat.size !== size) throw new Error("Saved content changed.");
+    // A backup can also hold a hard link. Only matching staging names need
+    // recovery. Unlocked callers must check afresh for concurrent publications.
+    const scan = stat.nlink > 1 && !linksChecked.has(run);
+    const saved = run && (capture || !directorySynced.has(run)) && inBaseline(run, digest);
+    const forceSync = run && !saved && !directorySynced.has(run);
+    if (capture) {
+      // Check uncommitted leftovers before adoption, including same-size
+      // damage. Saved blobs are still verified on read or copy.
+      if (!saved && streamFile(destination, { expectedStat: stat }).blob !== digest) throw new Error("Saved content changed.");
+      capture.scan ||= scan;
+      if (forceSync) capture.forceSync = true;
+    } else if (scan || forceSync) finishBlobPublications(blobs, { run, scan, forceSync });
+    return true;
+  };
+  if (present()) return;
+  const temporary = path.join(blobs, `${digest}.${randomUUID()}.tmp`);
+  const install = () => {
+    // Install only a complete, synced inode. A concurrent winner owns its
+    // name permanently, even if a reader already has that inode open.
+    try { linkSync(temporary, destination); }
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      // The winner appeared after our lookup. A prior scan cannot cover it.
+      linksChecked.delete(run);
+      if (!present()) throw error;
+      return false;
+    }
+    return true;
+  };
+  const fd = openSync(temporary, "wx", 0o600);
+  if (capture) {
+    capture.pending.push({ fd, temporary, install });
+    write(fd);
+    capture.staged.add(digest);
+    return;
+  }
+  let published = false;
+  try {
+    try { write(fd); fsyncSync(fd); } finally { closeSync(fd); }
+    published = install();
+  } finally { if (!published) unlinkSync(temporary); }
+  // Keep the second link as a recovery signal until the directory sync succeeds.
+  // Ordinary hits can then use the link count from the existing stat check.
+  if (published) finishBlobPublications(blobs, { run, linked: [temporary] });
+}
+export function storeBlob(store, bytes) {
+  const digest = hash(bytes);
+  publishBlob(store, digest, Buffer.byteLength(bytes), fd => writeFileSync(fd, bytes));
   return digest;
 }
-export function storeFile(directory, file, options = {}) {
-  const blobs = path.join(directory, "blobs");
-  mkdirSync(blobs, { recursive: true, mode: 0o700 });
-  const temporary = path.join(blobs, `${randomUUID()}.tmp`);
-  try {
-    const fd = openSync(temporary, "wx", 0o600);
-    let value;
-    try { value = streamFile(file, { ...options, destination: fd }); fsyncSync(fd); }
-    finally { closeSync(fd); }
-    const destination = path.join(blobs, value.blob);
-    if (existsSync(destination)) unlinkSync(temporary);
-    else renameSync(temporary, destination);
-    const parent = openSync(blobs, "r");
-    try { fsyncSync(parent); } finally { closeSync(parent); }
+export function storeFile(store, file, options = {}) {
+  return withFileContent(file, (stream, size) => {
+    const value = stream();
+    publishBlob(store, value.blob, size, fd => {
+      if (stream(fd).blob !== value.blob) throw new Error(`File changed between reads: ${file}`);
+    });
     return value;
-  } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+  }, options);
 }
 export function copyBlob(directory, digest, destination) {
   if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid content reference.");
@@ -58,7 +218,23 @@ export function atomic(file, value) {
   const parent = openSync(path.dirname(file), "r");
   try { fsyncSync(parent); } finally { closeSync(parent); }
 }
-export const json = (file, value) => atomic(file, `${JSON.stringify(value, null, 2)}\n`);
+const formattedJSON = value => `${JSON.stringify(value, null, 2)}\n`;
+export const json = (file, value) => atomic(file, formattedJSON(value));
+
+// Only for repeatable projections under the controller lock. Check the actual
+// private file so a missing, stale or damaged projection is repaired on resume.
+export function jsonIfChanged(file, value) {
+  const text = formattedJSON(value);
+  try {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600 &&
+        stat.size === Buffer.byteLength(text) && streamFile(file, { expectedStat: stat }).blob === hash(text)) return;
+  } catch {
+    // An ACL can deny reads while the parent directory still allows replacement.
+    // Only the comparison is optional. Propagate any failure to publish below.
+  }
+  atomic(file, text);
+}
 // Large immutable snapshots stay outside hot workflow state. On resume they
 // are lazy: polling a pending job need not read or parse any file inventory.
 const manifestFields = { original: true, expected: true, preservationBaseline: true, sourceChanges: true, reconciledPaths: true, importedReview: true, pending: { before: true, metadata: true }, reviewQueue: { "*": { before: true, metadata: true } },
@@ -118,7 +294,7 @@ export function save(run, event, detail = {}) {
   json(path.join(run.directory, "run.json"), manifests(run, manifestFields, run.directory, false));
   // run.json is authoritative; replay repairs a crash between projection writes.
   atomic(path.join(run.directory, "events.jsonl"), run.events.map(entry => JSON.stringify(entry)).join("\n") + "\n");
-  json(path.join(run.directory, "validation.json"), run.validation);
+  jsonIfChanged(path.join(run.directory, "validation.json"), run.validation);
 }
 
 // The controller owns the open file description. A short-lived helper acquires
@@ -152,8 +328,8 @@ function loadVersionedRun(directory, versions) {
   return manifests(run, manifestFields, directory, true);
 }
 export const loadRun = directory => loadVersionedRun(directory, [RUN_VERSION]);
-// V4 through V13 share the readable journal and manifest schema. This reader is
+// Older versions share the readable journal and manifest schema. This reader is
 // exclusively for releasing a settled reference, never resuming old work.
-export const loadRunForRelease = directory => loadVersionedRun(directory, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, RUN_VERSION]);
+export const loadRunForRelease = directory => loadVersionedRun(directory, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, RUN_VERSION]);
 export function resultFile(run, id) { return path.join(run.directory, "assignments", id, "result.json"); }
 export function hasResult(run, id) { return existsSync(resultFile(run, id)); }
