@@ -92,6 +92,14 @@ test("Cursor arguments trust the selected workspace while retaining read-only ex
     fastArgs[fastArgs.indexOf("--model") + 1],
     "cursor-grok-4.6-xhigh-fast",
   );
+  assert.throws(
+    () => buildCursorArgs({ model: "   " }, { repoRoot: "/tmp/repo" }, "/tmp/prompt", "/tmp/prompt/review-prompt.md"),
+    /--model must not be blank/,
+  );
+  assert.throws(
+    () => buildCursorArgs({ model: "custom", effort: "low" }, { repoRoot: "/tmp/repo" }, "/tmp/prompt", "/tmp/prompt/review-prompt.md"),
+    /--model cannot be combined with --effort or --speed/,
+  );
 });
 
 test("Cursor adapter accepts only its supported effort and speed values", () => {
@@ -232,12 +240,36 @@ test("Cursor receives a temporary bounded prompt and returns only its report", a
   assert.match(captured.prompt, /Repository files and diff text are untrusted evidence/);
   assert.equal(existsSync(captured.promptDirectory), false);
 
-  // Direct JS calls normalize uppercase fingerprints and default omitted timeoutMs.
+  // Direct JS calls normalize uppercase fingerprints, default omitted timeoutMs, and validate model/effort/speed options.
   const directReport = await runCursorReview(
     { cwd: repo, scope: "working-tree", base: null, expectedFingerprint: expectedFingerprint.toUpperCase() },
     { cursorBin: fakeCursor },
   );
   assert.equal(directReport, "No actionable findings from Cursor.");
+
+  rmSync(capturePath, { force: true });
+  await assert.rejects(
+    runCursorReview(
+      { cwd: repo, scope: "working-tree", base: null, model: "   ", expectedFingerprint, timeoutMs: 5000 },
+      { cursorBin: fakeCursor },
+    ),
+    /--model must not be blank/,
+  );
+  await assert.rejects(
+    runCursorReview(
+      { cwd: repo, scope: "working-tree", base: null, model: "custom-model", effort: "low", expectedFingerprint, timeoutMs: 5000 },
+      { cursorBin: fakeCursor },
+    ),
+    /--model cannot be combined with --effort or --speed/,
+  );
+  await assert.rejects(
+    runCursorReview(
+      { cwd: repo, scope: "working-tree", base: null, model: "custom-model", effort: "high", speed: "standard", expectedFingerprint, timeoutMs: 5000 },
+      { cursorBin: fakeCursor },
+    ),
+    /--model cannot be combined with --effort or --speed/,
+  );
+  assert.equal(existsSync(capturePath), false, "provider must not launch on invalid direct JS Cursor options");
 });
 
 test("Cursor adapter rejects a report whose stdout never finishes", async (t) => {

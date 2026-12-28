@@ -116,6 +116,9 @@ function assertOutsideRepository(directory, repoRoot) {
   }
 }
 
+const OUTSIDE_WORK_TREE_PATTERN =
+  /^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point [^\r\n]+(?:\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.)?)$/;
+
 // The same holds for any other Git work tree around the private directory, such
 // as the main checkout of a reviewed linked worktree or a superproject: its
 // .agents configuration would configure the session.
@@ -127,7 +130,7 @@ async function assertOutsideWorkTrees(directory, options) {
       env: { LC_ALL: "C", LANGUAGE: "" },
     });
   } catch (error) {
-    if (error.exitCode === 128 && /^fatal: not a git repository\b/m.test(error.stderr ?? "")) return;
+    if (error.exitCode === 128 && OUTSIDE_WORK_TREE_PATTERN.test(error.stderr ?? "")) return;
     if (error.exitCode === 128) {
       throw isolationError(
         `Could not confirm the temporary directory ${JSON.stringify(path.dirname(directory))} is outside a Git work tree (${error.stderr || error.message}). Set TMPDIR outside every checkout.`,

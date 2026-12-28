@@ -281,7 +281,7 @@ async function runGitCommand(cwd, args, options = {}) {
   const maxBuffer = options.maxBuffer ?? MAX_METADATA_BYTES;
   const settings = {
     cwd,
-    env: options.env ? { ...gitEnvironment(), ...options.env } : gitEnvironment(),
+    env: gitEnvironment(options.env ? { ...process.env, ...options.env } : process.env),
     maxBuffer,
     overflow: options.overflow ?? "error",
     killGraceMs: options.killGraceMs,

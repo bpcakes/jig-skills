@@ -134,18 +134,25 @@ test("runCliMain catches synchronous startup errors, disposes on non-Error throw
     `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
     'runCliMain(import.meta.url, { subject: "t", before: () => { throw new Error("startup boom"); }, formatError: (e) => `demo failed: ${e.message}`, run: async () => "ok" });',
   ].join("\n"));
-  const beforeResult = spawnSync(process.execPath, [beforeFail], { encoding: "utf8" });
+  const beforeResult = spawnSync(process.execPath, [beforeFail], { encoding: "utf8", timeout: 15_000 });
   assert.equal(beforeResult.status, 1);
   assert.equal(beforeResult.stderr, "demo failed: startup boom\n");
 
   const nullThrow = path.join(dir, "null-throw.mjs");
   writeFileSync(nullThrow, [
-    `import { runCliMain } from ${JSON.stringify(moduleUrl)};`,
-    'runCliMain(import.meta.url, { subject: "t", formatError: (e) => `demo failed: ${e.message}`, run: async () => { throw null; } });',
+    `import { CANCELLATION_SIGNALS, runCliMain } from ${JSON.stringify(moduleUrl)};`,
+    "const totalListeners = () => CANCELLATION_SIGNALS.reduce((sum, name) => sum + process.listenerCount(name), 0);",
+    "const before = totalListeners();",
+    "let during = -1;",
+    'process.on("beforeExit", () => { process.stdout.write(JSON.stringify({ before, during, after: totalListeners() })); });',
+    'runCliMain(import.meta.url, { subject: "t", formatError: (e) => `demo failed: ${e.message}`, run: async () => { during = totalListeners(); throw null; } });',
   ].join("\n"));
-  const nullResult = spawnSync(process.execPath, [nullThrow], { encoding: "utf8" });
+  const nullResult = spawnSync(process.execPath, [nullThrow], { encoding: "utf8", timeout: 15_000 });
   assert.equal(nullResult.status, 1);
   assert.equal(nullResult.stderr, "demo failed: null\n");
+  const counts = JSON.parse(nullResult.stdout);
+  assert.equal(counts.during, counts.before + CANCELLATION_SIGNALS.length);
+  assert.equal(counts.after, counts.before);
 
   const { parseScopedArgs } = await import("../skills/panel-review/scripts/git-runtime.mjs");
   assert.throws(
@@ -169,4 +176,70 @@ test("every panel-review script can be imported from stdin without an argv[1] fi
   );
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.trim(), String(files.length));
+});
+
+test("withSignalCancellation aborts async work on SIGTERM and restores default signal termination before sync work", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "jig-with-sig-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Case 1: SIGTERM during the async phase aborts the signal, skips post-phase work, and re-raises SIGTERM.
+  const asyncPhase = path.join(dir, "async-phase.mjs");
+  writeFileSync(asyncPhase, [
+    `import { withSignalCancellation } from ${JSON.stringify(moduleUrl)};`,
+    'await withSignalCancellation("demo", async (signal) => {',
+    "  const active = setInterval(() => {}, 1000);",
+    '  console.log("async-ready");',
+    '  await new Promise((resolve) => signal.addEventListener("abort", () => { clearInterval(active); console.log("aborted"); resolve(); }, { once: true }));',
+    '});',
+    'console.log("post-sync-ran");',
+  ].join("\n"));
+  const child1 = spawn(process.execPath, [asyncPhase], { stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (child1.exitCode === null && child1.signalCode === null) child1.kill("SIGKILL"); });
+  const lines1 = [];
+  const rl1 = createInterface({ input: child1.stdout });
+  rl1.on("line", (line) => lines1.push(line));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out waiting for async-ready")), 10_000);
+    rl1.on("line", (line) => { if (line === "async-ready") { clearTimeout(timer); resolve(); } });
+    child1.once("exit", () => { clearTimeout(timer); reject(new Error("exited before async-ready")); });
+  });
+  child1.kill("SIGTERM");
+  const [code1, sig1] = await once(child1, "exit");
+  assert.deepEqual([code1, sig1], [null, "SIGTERM"]);
+  assert.ok(lines1.includes("aborted"));
+  assert.equal(lines1.includes("post-sync-ran"), false);
+
+  // Case 2: Once withSignalCancellation settles, default OS SIGTERM terminates a blocking sync phase immediately.
+  const syncPhase = path.join(dir, "sync-phase.mjs");
+  writeFileSync(syncPhase, [
+    `import { CANCELLATION_SIGNALS, withSignalCancellation } from ${JSON.stringify(moduleUrl)};`,
+    "const total = () => CANCELLATION_SIGNALS.reduce((sum, name) => sum + process.listenerCount(name), 0);",
+    "const before = total();",
+    "let during = -1;",
+    'await withSignalCancellation("demo", async () => { during = total(); });',
+    "const after = total();",
+    'console.log(JSON.stringify({ before, during, after }));',
+    'console.log("sync-ready");',
+    "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10_000);",
+    'console.log("post-sync-completed");',
+  ].join("\n"));
+  const child2 = spawn(process.execPath, [syncPhase], { stdio: ["ignore", "pipe", "pipe"] });
+  t.after(() => { if (child2.exitCode === null && child2.signalCode === null) child2.kill("SIGKILL"); });
+  const lines2 = [];
+  const rl2 = createInterface({ input: child2.stdout });
+  rl2.on("line", (line) => lines2.push(line));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out waiting for sync-ready")), 10_000);
+    rl2.on("line", (line) => { if (line === "sync-ready") { clearTimeout(timer); resolve(); } });
+    child2.once("exit", () => { clearTimeout(timer); reject(new Error("exited before sync-ready")); });
+  });
+  const startedAt = Date.now();
+  child2.kill("SIGTERM");
+  const [code2, sig2] = await once(child2, "exit");
+  assert.deepEqual([code2, sig2], [null, "SIGTERM"]);
+  assert.ok(Date.now() - startedAt < 5_000, "OS default SIGTERM must interrupt synchronous phase promptly");
+  const counts2 = JSON.parse(lines2[0]);
+  assert.equal(counts2.during, counts2.before + CANCELLATION_SIGNALS.length);
+  assert.equal(counts2.after, counts2.before);
+  assert.equal(lines2.includes("post-sync-completed"), false);
 });
