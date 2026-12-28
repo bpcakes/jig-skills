@@ -14,7 +14,7 @@ For new content, the controller rereads the same open source and checks file ide
 
 On Linux, `fsync(2)` covers each file's data and metadata, and the directory sync covers the new names. On macOS, Node's libuv requests `F_FULLFSYNC` and falls back to `F_BARRIERFSYNC` or `fsync` where necessary. Plain macOS `fsync` alone cannot guarantee a drive cache flush. Each staging link remains until the directory sync succeeds. If a writer stops after linking, the extra link signals that recovery must sync the directory before reusing the digest.
 
-Recovery removes only staging names that point to the same inode as their digest. Storage admission counts the two names once. A separate incomplete temporary still counts toward the limit and is never used as a blob. If the directory sync or staging cleanup fails, the controller preserves the last checkpoint. Retrying can finish publication without rewriting the blob.
+Recovery removes only staging names that point to the same inode as their digest. Storage admission counts the two names once. A separate incomplete temporary still counts toward the limit and is never used as a blob. If a file sync, the directory sync or staging cleanup fails during a checkout capture, the controller preserves the last checkpoint so the operation can be retried. After a failed file sync, the retry writes that batch again from the source. After a failed directory sync or cleanup, it can finish publication without rewriting the blobs.
 
 A backup can also hold hard links to saved blobs. The controller checks for matching staging names once per locked operation when it encounters extra links. Backup links alone require no sync. If another writer wins a publication race, the controller checks the winner again.
 

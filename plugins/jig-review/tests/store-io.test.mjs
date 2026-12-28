@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { git, snapshot } from "../skills/review-fix-loop/scripts/repository.mjs";
 import { cancelJob, claimJob } from "../skills/review-fix-loop/scripts/job-runtime.mjs";
-import { hash, json, jsonIfChanged, loadRun, readBlob, readJSON, RUN_VERSION, save, storeBlob, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
+import { BlobRecoveryError, hash, json, jsonIfChanged, loadRun, readBlob, readJSON, RUN_VERSION, save, storeBlob, storeFile } from "../skills/review-fix-loop/scripts/run-store.mjs";
 import { measureIO } from "./fixtures/store-io.mjs";
 
 function fixture(t) {
@@ -64,6 +64,19 @@ test("a capture aborted after linking invalidates an earlier backup scan under t
   assert.equal(retry.syncs, 1);
   assert.equal(retry.writtenBytes, 0);
   assert.ok(readdirSync(blobs).every(name => !name.endsWith(".tmp")));
+});
+
+test("a synchronous capture reports a failed file sync as retryable only for a run", t => {
+  const { directory, root } = checkout(t);
+  const run = { directory, expected: snapshot(root, directory) };
+  writeFileSync(path.join(root, "new"), "new content");
+  const sync = fs.fsyncSync, failure = new Error("Cannot sync file");
+  fs.fsyncSync = () => { throw failure; };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => snapshot(root, run), error => error instanceof BlobRecoveryError && error.cause === failure);
+    assert.throws(() => snapshot(root, directory), error => error === failure);
+  } finally { fs.fsyncSync = sync; syncBuiltinESMExports(); }
 });
 
 test("a capture rejects damaged digest names outside the saved snapshot", t => {
