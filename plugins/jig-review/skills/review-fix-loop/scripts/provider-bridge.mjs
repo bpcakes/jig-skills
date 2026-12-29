@@ -19,13 +19,52 @@ const RUNNERS = Object.freeze({ claude: runClaudeReview, codex: runCodexReview, 
 function reportError(message) {
   return Object.assign(new Error(message), { providerError: "", reportError: true });
 }
+
+// Track arrays too so a nested result cannot stand in for its invalid wrapper.
+function* containers(text) {
+  let start, depth = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (char === "\\") i++;
+      else if (char === '"') quoted = false;
+    } else if (char === "{" || char === "[") {
+      if (depth++ === 0) start = i;
+    } else if (depth && char === '"') {
+      quoted = true;
+    } else if (depth && (char === "}" || char === "]")) {
+      if (--depth === 0) yield text.slice(start, i + 1);
+    }
+  }
+}
+
+function recoverReport(assignment, text, syntaxError) {
+  let result, invalid;
+  for (const candidate of containers(text)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    try {
+      result = assertResult(assignment, parsed);
+    } catch (error) {
+      invalid = error;
+    }
+  }
+  if (result) return result;
+  if (invalid) throw reportError(invalid.message);
+  throw reportError(`Provider report is not JSON: no complete JSON object found. ${syntaxError.message}`);
+}
+
 export function parseReport(assignment, report) {
   const text = report.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1");
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    throw reportError(`Provider report is not JSON: ${error.message}`);
+    return recoverReport(assignment, text, error);
   }
   try {
     return assertResult(assignment, parsed);

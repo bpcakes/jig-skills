@@ -128,6 +128,41 @@ for (const provider of ["claude", "cursor", "antigravity"]) test(`${provider} br
   }
 });
 
+const assignment = { id: "001-review", role: "review", fingerprint: "pinned",
+  contract: { acceptanceCriteria: [{ id: "value" }], requiredValidation: [{ id: "unit" }] } };
+const report = vote(assignment), json = JSON.stringify(report);
+for (const [name, text] of [
+  ["prose before JSON", "Review complete.\n\n" + json],
+  ["prose before fenced JSON", "Review complete.\n```json\n" + json + "\n```"],
+  ["a trailing sentence", json + "\nThat concludes the review."],
+  ["two objects where only the last is a report", '{"example":true}\n' + json],
+]) test(`bridge recovers a report with ${name}`, () => {
+  assert.deepEqual(parseReport(assignment, text), report);
+});
+
+test("bridge ignores braces and escaped quotes inside report strings", () => {
+  const expected = vote(assignment);
+  expected.acceptance[0].evidence = 'Checked "}" and trailing backslash \\';
+  assert.deepEqual(parseReport(assignment, "Result: " + JSON.stringify(expected)), expected);
+});
+
+test("bridge identifies missing JSON as a retryable report error after searching prose", () => {
+  assert.throws(() => parseReport(assignment, "No review available."), {
+    message: /^Provider report is not JSON: no complete JSON object found/i, reportError: true, providerError: "",
+  });
+});
+
+test("bridge selects the last matching report and skips malformed or unrelated results", () => {
+  const first = vote(assignment);
+  first.acceptance[0].evidence = "Earlier review";
+  const wrong = JSON.stringify({ ...report, fingerprint: "other" });
+  assert.deepEqual(parseReport(assignment, [JSON.stringify(first), json, "{oops}", wrong].join("\n")), report);
+  for (const text of [wrong, "Result: " + wrong, 'Result: {"nested":' + json + '}', "Result: [" + json + "]"]) {
+    assert.throws(() => parseReport(assignment, text), /Malformed review/);
+  }
+  assert.deepEqual(parseReport(assignment, "```json\n" + json + "\n```"), report);
+});
+
 test("bridge input is decoded as a whole, however its characters are split across chunks", async () => {
   const text = JSON.stringify({ provider: "claude", log: "✔ unit — passed 𝒳", repository: "/répertoire/dépôt" });
   // One byte per chunk ends a chunk inside every multi-byte character.
