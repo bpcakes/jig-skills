@@ -148,7 +148,7 @@ test("bridge ignores braces and escaped quotes inside report strings", () => {
 
 test("bridge identifies missing JSON as a retryable report error after searching prose", () => {
   assert.throws(() => parseReport(assignment, "No review available."), {
-    message: /^Provider report is not JSON: no complete JSON object found/i, reportError: true, providerError: "",
+    message: /^Provider report is not JSON: no complete JSON report found/i, reportError: true, providerError: "",
   });
 });
 
@@ -176,8 +176,26 @@ test("bridge skips prose punctuation without promoting array elements", () => {
 test("bridge recovers reports without treating quoted provider errors as instructions to stop", () => {
   const error = { error: "example", retryable: false }, example = JSON.stringify(error);
   assert.deepEqual(parseReport(assignment, json + "\nExample: " + example), report);
-  assert.throws(() => parseReport(assignment, "Example: " + example), { reportError: true, providerError: "" });
+  assert.throws(() => parseReport(assignment, "Example: " + example), {
+    message: /no complete JSON report found/i, reportError: true, providerError: "",
+  });
   assert.deepEqual(parseReport(assignment, example), error);
+});
+
+test("bridge separates prose punctuation from standalone and wrapped reports", () => {
+  for (const [prefix, suffix] of [
+    ["Checked [0, 10).\nResult: ", "\nAlso checked (10, 20]."],
+    ["For [0, 10), ", ""],
+    ['Draft: {"a": 1\nFinal report:\n', ""],
+    ["Opening `{` checked.\n", "\nClosing `}` checked."],
+    ['Checked `"` handling: ', ""],
+    ['Checked "[" then ', ""],
+  ]) assert.deepEqual(parseReport(assignment, prefix + json + suffix), report);
+  assert.throws(() => parseReport(assignment, 'Checked "[" then {"nested":' + json + '}'), /Malformed review/);
+  assert.throws(() => parseReport(assignment, '[oops, ' + json + ']'), /Provider report is not JSON/);
+  for (const wrapper of ['{"nested":\n' + json + '\n}', '["x",\n' + json + '\n]']) {
+    assert.throws(() => parseReport(assignment, 'Note: odd " here ' + wrapper), /Malformed review/);
+  }
 });
 
 test("bridge input is decoded as a whole, however its characters are split across chunks", async () => {
