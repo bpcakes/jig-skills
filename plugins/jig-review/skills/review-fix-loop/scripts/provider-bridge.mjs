@@ -13,19 +13,83 @@ import { assertResult } from "./assignment-schema.mjs";
 import { reviewAdapterTimeout } from "./review-timeouts.mjs";
 
 const RUNNERS = Object.freeze({ claude: runClaudeReview, codex: runCodexReview, cursor: runCursorReview, antigravity: runAntigravityReview });
-// A report that is not valid JSON, or not a valid result, is a formatting
+// A response without a usable report is a formatting
 // failure of one attempt, not a provider error: its text (which may quote
 // repository content) must not drive permanent-failure classification.
 function reportError(message) {
   return Object.assign(new Error(message), { providerError: "", reportError: true });
 }
+
+// Only tokenize inside a candidate. Quotes in prose need no partner, and a
+// half-open range such as [0, 10) stops looking like JSON at the parenthesis.
+function* containers(text) {
+  // Keep a bare word before a comma inside its malformed array. JSON.parse
+  // will reject the array as a whole, including any sample report after it.
+  const token = /"(?:[^"\\\r\n]|\\.)*"|true|false|null|[a-zA-Z]+(?=\s*,)|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[:,]/y;
+  const stack = [];
+  let start, previous;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "{" || char === "[") {
+      if (!stack.length && text[i - 1] === '"' && text[i + 1] === '"') continue;
+      // Keep even truncated wrappers from exposing an example as a report.
+      const nested = stack.at(-1) === "{" ? previous === ":" : previous === "[" || previous === ",";
+      if (!stack.length || !nested) {
+        stack.length = 0;
+        start = i;
+      }
+      stack.push(char);
+      previous = char;
+    } else if (!stack.length || /\s/.test(char)) {
+      continue;
+    } else if (char === "}" || char === "]") {
+      if (stack.at(-1) === (char === "}" ? "{" : "[")) {
+        stack.pop();
+        if (!stack.length) yield text.slice(start, i + 1);
+      }
+      previous = char;
+    } else {
+      token.lastIndex = i;
+      if (!token.test(text)) {
+        stack.length = 0;
+        continue;
+      }
+      previous = char;
+      i = token.lastIndex - 1;
+    }
+  }
+}
+
+function recoverReport(assignment, text, syntaxError) {
+  let result, invalid;
+  for (const candidate of containers(text)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    try {
+      const validated = assertResult(assignment, parsed);
+      // Only a whole response may signal a provider failure. Prose can quote
+      // an error envelope that would otherwise disable retries.
+      if (!Object.hasOwn(validated, "error")) result = validated;
+    } catch (error) {
+      invalid = error;
+    }
+  }
+  if (result) return result;
+  if (invalid) throw reportError(invalid.message);
+  throw reportError(`Provider report is not JSON: no complete JSON report found for this assignment. ${syntaxError.message}`);
+}
+
 export function parseReport(assignment, report) {
   const text = report.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1");
   let parsed;
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    throw reportError(`Provider report is not JSON: ${error.message}`);
+    return recoverReport(assignment, text, error);
   }
   try {
     return assertResult(assignment, parsed);
