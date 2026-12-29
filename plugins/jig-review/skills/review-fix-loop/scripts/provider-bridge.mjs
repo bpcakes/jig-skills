@@ -13,28 +13,35 @@ import { assertResult } from "./assignment-schema.mjs";
 import { reviewAdapterTimeout } from "./review-timeouts.mjs";
 
 const RUNNERS = Object.freeze({ claude: runClaudeReview, codex: runCodexReview, cursor: runCursorReview, antigravity: runAntigravityReview });
-// A report that is not valid JSON, or not a valid result, is a formatting
+// A response without a usable report is a formatting
 // failure of one attempt, not a provider error: its text (which may quote
 // repository content) must not drive permanent-failure classification.
 function reportError(message) {
   return Object.assign(new Error(message), { providerError: "", reportError: true });
 }
 
-// Track arrays too so a nested result cannot stand in for its invalid wrapper.
+// Pair delimiters before selecting outer spans. Prose can contain an unmatched
+// opener (for example a half-open range), and arrays can contain sample reports.
 function* containers(text) {
-  let start, depth = 0, quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (quoted) {
-      if (char === "\\") i++;
-      else if (char === '"') quoted = false;
-    } else if (char === "{" || char === "[") {
-      if (depth++ === 0) start = i;
-    } else if (depth && char === '"') {
-      quoted = true;
-    } else if (depth && (char === "}" || char === "]")) {
-      if (--depth === 0) yield text.slice(start, i + 1);
+  const stack = [], spans = [];
+  for (const { 0: token, index } of text.matchAll(/"(?:[^"\\\r\n]|\\.)*"|[{}[\]]/g)) {
+    if (token === "{" || token === "[") {
+      // Even if a wrapper is truncated, its value is not a standalone report.
+      let before = index - 1;
+      while (before >= 0 && /\s/.test(text[before])) before--;
+      const nested = stack.length > 0 && ["[", ":", ","].includes(text[before]);
+      const span = { start: index, close: token === "{" ? "}" : "]", nested };
+      stack.push(span);
+      spans.push(span);
+    } else if (token === stack.at(-1)?.close) {
+      stack.pop().end = index + 1;
     }
+  }
+  let next = 0;
+  for (const { start, end, nested } of spans) {
+    if (start < next || !end) continue;
+    if (!nested) yield text.slice(start, end);
+    next = end;
   }
 }
 
@@ -48,14 +55,17 @@ function recoverReport(assignment, text, syntaxError) {
       continue;
     }
     try {
-      result = assertResult(assignment, parsed);
+      const validated = assertResult(assignment, parsed);
+      // Only a whole response may signal a provider failure. Prose can quote
+      // an error envelope that would otherwise disable retries.
+      if (!Object.hasOwn(validated, "error")) result = validated;
     } catch (error) {
       invalid = error;
     }
   }
   if (result) return result;
   if (invalid) throw reportError(invalid.message);
-  throw reportError(`Provider report is not JSON: no complete JSON object found. ${syntaxError.message}`);
+  throw reportError(`Provider report is not JSON: no complete JSON object found for this assignment. ${syntaxError.message}`);
 }
 
 export function parseReport(assignment, report) {

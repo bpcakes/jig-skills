@@ -156,11 +156,28 @@ test("bridge selects the last matching report and skips malformed or unrelated r
   const first = vote(assignment);
   first.acceptance[0].evidence = "Earlier review";
   const wrong = JSON.stringify({ ...report, fingerprint: "other" });
-  assert.deepEqual(parseReport(assignment, [JSON.stringify(first), json, "{oops}", wrong].join("\n")), report);
+  assert.deepEqual(parseReport(assignment, [JSON.stringify(first), "{oops}", json, wrong].join("\n")), report);
   for (const text of [wrong, "Result: " + wrong, 'Result: {"nested":' + json + '}', "Result: [" + json + "]"]) {
     assert.throws(() => parseReport(assignment, text), /Malformed review/);
   }
   assert.deepEqual(parseReport(assignment, "```json\n" + json + "\n```"), report);
+});
+
+test("bridge skips prose punctuation without promoting array elements", () => {
+  for (const prefix of ['Expected "{" here.', "The range is [0, 10).", "The character was `[`."]) {
+    assert.deepEqual(parseReport(assignment, prefix + "\n" + json), report);
+    assert.throws(() => parseReport(assignment, prefix + '\n["}",' + json + ']'), /Malformed review/);
+  }
+  for (const text of ["[1}," + json + "]", "[" + json, '{"nested":' + json]) {
+    assert.throws(() => parseReport(assignment, "Result: " + text), /Provider report is not JSON/);
+  }
+});
+
+test("bridge recovers reports without treating quoted provider errors as instructions to stop", () => {
+  const error = { error: "example", retryable: false }, example = JSON.stringify(error);
+  assert.deepEqual(parseReport(assignment, json + "\nExample: " + example), report);
+  assert.throws(() => parseReport(assignment, "Example: " + example), { reportError: true, providerError: "" });
+  assert.deepEqual(parseReport(assignment, example), error);
 });
 
 test("bridge input is decoded as a whole, however its characters are split across chunks", async () => {
